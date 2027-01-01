@@ -1,0 +1,353 @@
+export module argo.build.fuzz;
+
+import std;
+import argo.build.engine;
+import argo.build.ops;
+import argo.build.plan;
+import argo.fs;
+import argo.manifest;
+import argo.pool;
+import argo.process;
+import argo.scanner;
+import argo.toolchain;
+
+// ---------------------------------------------------------------------------
+// Public API (`argo.build.fuzz`)
+// First-class libFuzzer target discovery (`fuzz/*.cpp`), sanitizer/fuzzer
+// compile option synthesis, incremental compilation/linking, and execution.
+// ---------------------------------------------------------------------------
+
+export namespace argo::build {
+
+struct FuzzTarget {
+    std::string name;
+    std::filesystem::path source_path;
+};
+
+struct FuzzOptions {
+    std::optional<std::size_t> max_total_time = std::nullopt; // -> `-max_total_time=<N>`
+    std::optional<std::size_t> runs = std::nullopt;           // -> `-runs=<N>`
+    std::optional<std::filesystem::path> corpus_dir = std::nullopt;
+    std::vector<std::string> extra_args = {};
+    bool list_only = false;
+    bool build_only = false;
+};
+
+struct FuzzRunResult {
+    std::string target_name;
+    std::filesystem::path executable;
+    std::filesystem::path corpus_dir;
+    std::filesystem::path artifact_dir;
+    int exit_code = 0;
+};
+
+// Discovers direct `.cpp` files in `<project_dir>/fuzz` (non-recursive so
+// `fuzz/corpus/` and `fuzz/artifacts/` subdirectories are ignored), sorted
+// lexicographically by target name (file stem). Returns an empty vector if
+// `<project_dir>/fuzz` does not exist.
+[[nodiscard]] std::expected<std::vector<FuzzTarget>, std::string>
+discover_fuzz_targets(const std::filesystem::path& project_dir);
+
+// Synthesizes libFuzzer + ASan + UBSan compile and link options from `base`:
+// - Ensures `opt_level >= 1` and `debug = true`
+// - Appends deduplicated `-fsanitize=fuzzer-no-link,address,undefined` and
+//   `-fno-omit-frame-pointer` to `flags`
+// - Appends deduplicated `-fsanitize=fuzzer,address,undefined` to `link_flags`
+// - On non-Apple platforms with `libc++`, appends deduplicated `-Wl,-lstdc++`
+//   to `link_flags` so Clang's `libclang_rt.fuzzer` links cleanly.
+[[nodiscard]] argo::toolchain::CompileOptions
+build_fuzz_compile_options(const argo::toolchain::CompileOptions& base,
+                           std::string_view stdlib_name = "libc++");
+
+// Builds library artifacts with libFuzzer instrumentation under the `fuzz`
+// profile subdir, compiles & links the selected `fuzz/<target>.cpp` harness,
+// prepares corpus & artifact directories, and runs the fuzzer (unless
+// `fopts.build_only` is true).
+[[nodiscard]] std::expected<FuzzRunResult, std::string>
+fuzz_project(const std::filesystem::path& project_dir, std::string_view target_name,
+             const FuzzOptions& fopts, const argo::toolchain::Toolchain& toolchain,
+             argo::process::ProcessRunner& runner,
+             std::size_t jobs = argo::pool::default_job_count(),
+             const BuildExecOptions& exec = {});
+
+} // namespace argo::build
+
+// ---------------------------------------------------------------------------
+// Module-private helpers & implementations
+// ---------------------------------------------------------------------------
+
+namespace argo::build {
+
+namespace {
+
+void append_unique(std::vector<std::string>& vec, std::string_view val) {
+    if (std::ranges::find(vec, val) == vec.end()) {
+        vec.emplace_back(val);
+    }
+}
+
+[[nodiscard]] std::string format_target_list(std::span<const FuzzTarget> targets) {
+    std::string out;
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        if (i > 0) {
+            out += ", ";
+        }
+        out += targets[i].name;
+    }
+    return out;
+}
+
+[[nodiscard]] std::expected<FuzzTarget, std::string>
+select_fuzz_target(std::span<const FuzzTarget> targets, std::string_view target_name) {
+    if (!target_name.empty()) {
+        for (const auto& t : targets) {
+            if (t.name == target_name) {
+                return t;
+            }
+        }
+        return std::unexpected(std::format("fuzz target '{}' not found (available targets: {})",
+                                           target_name, format_target_list(targets)));
+    }
+    if (targets.size() == 1) {
+        return targets.front();
+    }
+    return std::unexpected(
+        std::format("multiple fuzz targets found; specify <target> (available targets: {})",
+                    format_target_list(targets)));
+}
+
+} // namespace
+
+std::expected<std::vector<FuzzTarget>, std::string>
+discover_fuzz_targets(const std::filesystem::path& project_dir) {
+    const auto fuzz_dir = project_dir / "fuzz";
+    const auto is_dir = argo::fs::is_directory(fuzz_dir);
+    if (!is_dir) {
+        return std::unexpected(is_dir.error());
+    }
+    if (!*is_dir) {
+        return std::vector<FuzzTarget>{};
+    }
+
+    std::vector<FuzzTarget> targets;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(fuzz_dir, ec), end; it != end && !ec;
+         it.increment(ec)) {
+        std::error_code entry_ec;
+        if (!it->is_regular_file(entry_ec) || entry_ec) {
+            continue;
+        }
+        const auto& path = it->path();
+        if (path.extension() == ".cpp") {
+            targets.push_back(FuzzTarget{
+                .name = path.stem().string(),
+                .source_path = path,
+            });
+        }
+    }
+    if (ec) {
+        return std::unexpected(
+            std::format("failed to scan fuzz directory '{}': {}", fuzz_dir.string(), ec.message()));
+    }
+
+    std::ranges::sort(targets, {}, &FuzzTarget::name);
+    return targets;
+}
+
+argo::toolchain::CompileOptions
+build_fuzz_compile_options(const argo::toolchain::CompileOptions& base,
+                           std::string_view stdlib_name) {
+    argo::toolchain::CompileOptions opts = base;
+    opts.opt_level = std::max(base.opt_level, 1);
+    opts.debug = true;
+
+    append_unique(opts.flags, "-fsanitize=fuzzer-no-link,address,undefined");
+    append_unique(opts.flags, "-fno-omit-frame-pointer");
+    append_unique(opts.link_flags, "-fsanitize=fuzzer,address,undefined");
+
+#ifndef __APPLE__
+    if (stdlib_name == "libc++") {
+        append_unique(opts.link_flags, "-Wl,-lstdc++");
+    }
+#else
+    (void)stdlib_name;
+#endif
+    return opts;
+}
+
+std::expected<FuzzRunResult, std::string>
+fuzz_project(const std::filesystem::path& project_dir, std::string_view target_name,
+             const FuzzOptions& fopts, const argo::toolchain::Toolchain& toolchain,
+             argo::process::ProcessRunner& runner, std::size_t jobs, const BuildExecOptions& exec) {
+    if (toolchain.module_extension() != ".pcm") {
+        return std::unexpected(
+            "argo fuzz requires the Clang toolchain (libFuzzer is not supported by GCC)");
+    }
+
+    const auto manifest = argo::manifest::load_manifest(project_dir);
+    if (!manifest) {
+        return std::unexpected(manifest.error());
+    }
+
+    const auto targets = discover_fuzz_targets(project_dir);
+    if (!targets) {
+        return std::unexpected(targets.error());
+    }
+    if (targets->empty()) {
+        return std::unexpected(std::format(
+            "no fuzz targets found in '{}'; create a libFuzzer harness at fuzz/<name>.cpp "
+            "defining `extern \"C\" int LLVMFuzzerTestOneInput(const std::uint8_t*, std::size_t)`",
+            (project_dir / "fuzz").string()));
+    }
+
+    const auto selected = select_fuzz_target(*targets, target_name);
+    if (!selected) {
+        return std::unexpected(selected.error());
+    }
+
+    const auto base_opts =
+        exec.compile_opts_override
+            ? *exec.compile_opts_override
+            : resolve_compile_options(*manifest, argo::toolchain::BuildProfile::Debug, project_dir);
+
+    BuildExecOptions fuzz_exec = exec;
+    fuzz_exec.include_binaries = false;
+    fuzz_exec.profile_subdir_override = "fuzz";
+    fuzz_exec.sync_compdb = false;
+    fuzz_exec.compile_opts_override =
+        build_fuzz_compile_options(base_opts, toolchain.stdlib_name());
+    if (!manifest->dev_dependencies.empty() || !manifest->features.empty() ||
+        !exec.feature_selection.requested_features.empty() || exec.feature_selection.all_features ||
+        exec.feature_selection.no_default_features) {
+        fuzz_exec.include_dev = !manifest->dev_dependencies.empty() || exec.include_dev;
+        fuzz_exec.use_resolver = true;
+    }
+
+    const auto built = build_project_artifacts(project_dir, argo::toolchain::BuildProfile::Debug,
+                                               toolchain, runner, jobs, fuzz_exec);
+    if (!built) {
+        return std::unexpected(built.error());
+    }
+
+    std::map<std::string, std::filesystem::path, std::less<>> pcm_by_mod;
+    for (const auto& mod : built->modules) {
+        pcm_by_mod.emplace(mod.name, mod.pcm);
+    }
+
+    const auto scan_cache_path = built->profile_dir / ".scan_cache";
+    auto scan_cache = load_scan_cache(scan_cache_path);
+    const auto deps = scan_file_cached(selected->source_path, &scan_cache);
+    if (!deps) {
+        return std::unexpected(deps.error());
+    }
+    save_scan_cache(scan_cache_path, scan_cache);
+
+    for (const auto& imp : deps->imports) {
+        if (!pcm_by_mod.contains(imp)) {
+            return std::unexpected(std::format("'{}' imports unknown module '{}'",
+                                               selected->source_path.string(), imp));
+        }
+    }
+
+    const auto fuzz_pkg_dir = built->profile_dir / "fuzz" / manifest->package.name;
+    const auto fuzz_obj_dir = fuzz_pkg_dir / "obj";
+    if (auto r = argo::fs::create_directories(fuzz_obj_dir); !r) {
+        return std::unexpected(r.error());
+    }
+
+    const auto obj_path = fuzz_obj_dir / (selected->name + ".o");
+    const auto exe_path = fuzz_pkg_dir / selected->name;
+    const auto compile_inputs =
+        collect_input_paths(selected->source_path, deps->imports, pcm_by_mod);
+    const auto fuzz_compile_opts = with_target_include_dirs(built->effective_opts, project_dir);
+
+    const bool need_compile =
+        built->flags_changed || !argo::fs::is_up_to_date(obj_path, compile_inputs);
+    if (need_compile) {
+        if (auto r = toolchain.compile_source(selected->source_path, obj_path, built->modules,
+                                              fuzz_compile_opts, runner);
+            !r) {
+            return std::unexpected(r.error());
+        }
+    }
+
+    std::vector<std::filesystem::path> link_objs;
+    link_objs.reserve(built->lib_objects.size() + 1);
+    link_objs.push_back(obj_path);
+    for (const auto& obj : built->lib_objects) {
+        link_objs.push_back(obj);
+    }
+
+    const bool need_link =
+        need_compile || built->flags_changed || !argo::fs::is_up_to_date(exe_path, link_objs);
+    if (need_link) {
+        if (auto r = toolchain.link_executable(link_objs, exe_path, built->effective_opts, runner);
+            !r) {
+            return std::unexpected(r.error());
+        }
+    }
+
+    const auto corpus_dir =
+        fopts.corpus_dir.value_or(project_dir / "fuzz" / "corpus" / selected->name);
+    const auto artifact_dir = built->profile_dir / "fuzz" / "artifacts" / selected->name;
+    if (auto r = argo::fs::create_directories(corpus_dir); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = argo::fs::create_directories(artifact_dir); !r) {
+        return std::unexpected(r.error());
+    }
+
+    if (fopts.build_only) {
+        return FuzzRunResult{
+            .target_name = selected->name,
+            .executable = exe_path,
+            .corpus_dir = corpus_dir,
+            .artifact_dir = artifact_dir,
+            .exit_code = 0,
+        };
+    }
+
+    std::vector<std::filesystem::path> extra_dirs;
+    if (built->cdylib_path) {
+        extra_dirs.push_back(built->cdylib_path->parent_path());
+    }
+    const auto run_env = inject_runtime_library_paths(
+        exec.env_overrides, built->effective_opts.link_dirs, extra_dirs);
+
+    std::string artifact_prefix = artifact_dir.string();
+    if (!artifact_prefix.ends_with('/') && !artifact_prefix.ends_with('\\')) {
+        artifact_prefix.push_back('/');
+    }
+
+    argo::process::CommandSpec spec;
+    spec.args.reserve(std::size_t{5} + fopts.extra_args.size());
+    spec.args.push_back(exe_path.string());
+    spec.args.push_back(corpus_dir.string());
+    spec.args.push_back("-artifact_prefix=" + artifact_prefix);
+    if (fopts.max_total_time) {
+        spec.args.push_back(std::format("-max_total_time={}", *fopts.max_total_time));
+    }
+    if (fopts.runs) {
+        spec.args.push_back(std::format("-runs={}", *fopts.runs));
+    }
+    for (const auto& extra : fopts.extra_args) {
+        spec.args.push_back(extra);
+    }
+    spec.capture_output = false;
+    spec.env_overrides = run_env;
+
+    const auto run_res = runner.run(spec);
+    if (!run_res) {
+        return std::unexpected(run_res.error());
+    }
+
+    return FuzzRunResult{
+        .target_name = selected->name,
+        .executable = exe_path,
+        .corpus_dir = corpus_dir,
+        .artifact_dir = artifact_dir,
+        .exit_code = run_res->exit_code,
+    };
+}
+
+} // namespace argo::build

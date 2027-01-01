@@ -1,0 +1,9 @@
+/build/
+/target/
+/.cache/
+/.zed/
+/compile_commands.json
+/fuzz/corpus/
+/fuzz/artifacts/
+*.profraw
+*.profdata

@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux-x86_64:
+    name: Build & Publish Linux x86_64 Release
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang 21, libc++, lld, Ninja, and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg lsb-release ninja-build pkg-config git python3-pip binutils
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-21.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-21 clang-tools-21 libclang-rt-21-dev libc++-21-dev libc++abi-21-dev lld-21 llvm-21
+
+      - name: Install CMake 4.2+
+        run: |
+          python3 -m pip install --break-system-packages "cmake>=4.2"
+
+      - name: Build Portable Release Binary (Static libc++ / libc++abi)
+        run: |
+          cmake --preset release -DARGO_STATIC_LIBCXX=ON
+          cmake --build --preset release --target argo
+          strip build/release/argo
+          ./build/release/argo --version
+          ldd build/release/argo
+          if ldd build/release/argo | grep -E 'libc\+\+\.so|libc\+\+abi\.so'; then
+            echo "ERROR: release binary still dynamically links libc++!"
+            exit 1
+          fi
+
+      - name: Package Tarball & SHA-256 Checksum
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          PKG="argo-${TAG}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/${PKG}"
+          cp build/release/argo "dist/${PKG}/argo"
+          cp README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          PKG="argo-${TAG}-x86_64-unknown-linux-gnu"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "dist/${PKG}.tar.gz" "dist/${PKG}.tar.gz.sha256" --clobber
+          else
+            gh release create "${TAG}" \
+              "dist/${PKG}.tar.gz" \
+              "dist/${PKG}.tar.gz.sha256" \
+              --title "Argo ${TAG}" \
+              --notes-file CHANGELOG.md
+          fi

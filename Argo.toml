@@ -1,0 +1,39 @@
+[workspace]
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "23"
+license = "MIT OR Apache-2.0"
+description = "Cargo-like C++23 module build tool and package manager"
+
+[workspace.dependencies]
+argo-core = { path = "crates/argo-core" }
+argo-toml = { path = "crates/argo-toml" }
+argo-semver = { path = "crates/argo-semver" }
+argo-resolver = { path = "crates/argo-resolver" }
+
+[package]
+name = "argo"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+description = { workspace = true }
+
+[build]
+flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type"]
+
+[profile.dev]
+opt_level = 0
+debug = true
+flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+
+[profile.release]
+opt_level = 3
+debug = false
+
+[dependencies]
+argo-core = { workspace = true }
+argo-toml = { workspace = true }
+argo-semver = { workspace = true }
+argo-resolver = { workspace = true }

@@ -1,0 +1,9 @@
+[package]
+name = "argo-core"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+description = "Core filesystem, DAG, thread pool, process, SHA-256, JSON, TTY UI, and test primitives for Argo"
+
+[build]
+flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type"]

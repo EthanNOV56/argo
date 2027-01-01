@@ -1,0 +1,1467 @@
+export module argo.manifest;
+
+import std;
+import argo.fs;
+import argo.toml;
+
+// ---------------------------------------------------------------------------
+// Public API (exported from `argo.manifest`)
+// Strongly typed representation of `Argo.toml` (package + workspace manifest).
+// ---------------------------------------------------------------------------
+
+export namespace argo::manifest {
+
+struct Package {
+    std::string name;
+    std::string version;
+    std::string edition;
+    std::string description = {};
+    std::string license = {};
+    std::optional<std::string> build_script = std::nullopt;
+    bool build_disabled = false;
+    bool inherit_version = false;
+    bool inherit_edition = false;
+    bool inherit_description = false;
+    bool inherit_license = false;
+};
+
+struct LibConfig {
+    std::string name = {};
+    std::vector<std::string> crate_types = {"lib"};
+    std::filesystem::path path = {};
+
+    [[nodiscard]] bool has_crate_type(std::string_view kind) const noexcept {
+        return std::ranges::find(crate_types, kind) != crate_types.end();
+    }
+};
+
+struct ProfileConfig {
+    int opt_level = 0; // Allowed values: 0, 1, 2, 3
+    bool debug = true;
+    std::vector<std::string> flags = {};
+    std::string lto = {}; // "" | "off" | "thin" | "fat"
+    std::vector<std::string> link_flags = {};
+};
+
+struct BuildConfig {
+    std::vector<std::string> flags = {};
+    std::vector<std::string> include_dirs = {};
+    std::vector<std::string> defines = {};
+    std::vector<std::string> links = {};
+    std::vector<std::string> pkg_config = {};
+    std::vector<std::string> pkg_config_paths = {};
+    std::vector<std::string> xrepo = {};
+    std::vector<std::string> sources = {};
+    std::string scanner = "auto"; // "auto" | "fast" | "clang-scan-deps"
+    bool cas = false;
+    std::size_t cas_max_mb = 2048;
+    std::vector<std::string> link_dirs = {};
+    std::vector<std::string> link_flags = {};
+    bool rpath = false;
+};
+
+struct TargetSpec {
+    std::string name;
+    std::filesystem::path path;
+};
+
+enum class DependencyKind {
+    Path,
+    Git,
+    Registry,
+    Workspace,
+};
+
+struct Dependency {
+    std::string name;
+    std::filesystem::path path = {};
+    DependencyKind kind = DependencyKind::Path;
+    std::string version_req = {};
+    std::string registry = {};
+    std::string git_url = {};
+    std::string git_tag = {};
+    std::string git_branch = {};
+    std::string git_rev = {};
+    std::string package_name = {};
+    std::vector<std::string> features = {};
+    bool default_features = true;
+    bool optional = false;
+    // Optional bare-dependency build metadata (applied when a Git/Path dep has no `Argo.toml`).
+    std::vector<std::string> include_dirs = {};
+    std::vector<std::string> sources = {};
+    std::vector<std::string> defines = {};
+    std::vector<std::string> flags = {};
+    std::vector<std::string> links = {};
+    std::vector<std::string> link_dirs = {};
+    std::vector<std::string> link_flags = {};
+    bool rpath = false;
+    bool has_bare_config = false;
+};
+
+struct WorkspacePackageDefaults {
+    std::optional<std::string> version = std::nullopt;
+    std::optional<std::string> edition = std::nullopt;
+    std::optional<std::string> description = std::nullopt;
+    std::optional<std::string> license = std::nullopt;
+};
+
+struct WorkspaceConfig {
+    std::vector<std::string> members = {};
+    std::vector<std::string> exclude = {};
+    std::vector<std::string> default_members = {};
+    WorkspacePackageDefaults package_defaults = {};
+    std::vector<Dependency> dependencies = {};
+    std::optional<ProfileConfig> dev_profile = std::nullopt;
+    std::optional<ProfileConfig> release_profile = std::nullopt;
+};
+
+struct Manifest {
+    Package package = {};
+    ProfileConfig dev_profile{0, true, {}, {}};
+    ProfileConfig release_profile{3, false, {}, {}};
+    bool has_dev_profile = false;
+    bool has_release_profile = false;
+    BuildConfig build = {};
+    std::vector<Dependency> dependencies = {};
+    std::vector<Dependency> dev_dependencies = {};
+    std::vector<Dependency> build_dependencies = {};
+    std::vector<TargetSpec> bins = {};
+    std::vector<TargetSpec> examples = {};
+    std::vector<TargetSpec> benches = {};
+    std::optional<WorkspaceConfig> workspace = std::nullopt;
+    bool has_package = true;
+    std::map<std::string, std::string, std::less<>> registries = {};
+    LibConfig lib = {};
+    std::map<std::string, std::vector<std::string>, std::less<>> features = {};
+    std::vector<std::string> warnings = {};
+    bool is_synthesized = false;
+};
+
+// Parses raw `Argo.toml` text into a validated `Manifest`.
+// Rules:
+// - Must contain at least one of `[package]` or `[workspace]`.
+// - `[package]`: `name` required non-empty; `version` required non-empty string or
+//   `{ workspace = true }`; `edition` defaults to `"23"` (only `"23"` or `{ workspace = true }`).
+// - `[profile.dev]` / `[profile.release]`: optional (`opt_level` 0..3, `debug` bool, `flags`).
+// - `[build]`: optional (`flags`, `include_dirs`, `defines`, `links`, `pkg_config`, `scanner`).
+// - `[dependencies]` / `[dev-dependencies]` / `[build-dependencies]`: registry shorthand,
+//   detailed registry table, git table (at most one of tag/branch/rev), path table, or
+//   `{ workspace = true }`.
+// - `[[bin]]` / `[[example]]` / `[[bench]]`: explicit target specs (`name`, `path`).
+// - `[workspace]` / `[workspace.package]` / `[workspace.dependencies]`: workspace configuration.
+// - `[registries.<name>]`: registry index URLs.
+[[nodiscard]] std::expected<Manifest, std::string> parse_manifest(std::string_view toml_text);
+
+// Reads `<project_dir>/Argo.toml` and parses it into a `Manifest`.
+[[nodiscard]] std::expected<Manifest, std::string>
+load_manifest(const std::filesystem::path& project_dir);
+
+// Materializes `{ workspace = true }` package fields and dependencies on `member`
+// using the workspace root's `WorkspaceConfig` and `ws_root` directory.
+[[nodiscard]] std::expected<void, std::string>
+resolve_workspace_inheritance(Manifest& member, const WorkspaceConfig& ws,
+                              const std::filesystem::path& ws_root);
+
+// Synthesizes a virtual `Manifest` for a bare third-party Git/Path dependency
+// whose checkout directory `dep_dir` does not contain an `Argo.toml`.
+// Auto-detects `include/` or `single_include/` when `dep.include_dirs` is empty.
+[[nodiscard]] Manifest synthesize_bare_manifest(const Dependency& dep,
+                                                const std::filesystem::path& dep_dir);
+
+} // namespace argo::manifest
+
+// ---------------------------------------------------------------------------
+// Module-private helpers & public API implementations
+// ---------------------------------------------------------------------------
+
+namespace argo::manifest {
+
+namespace {
+
+[[nodiscard]] bool is_workspace_true_table(const argo::toml::Value& val) noexcept {
+    const auto* tbl = val.as_table();
+    if (tbl == nullptr || tbl->size() != 1) {
+        return false;
+    }
+    const auto it = tbl->find("workspace");
+    if (it == tbl->end()) {
+        return false;
+    }
+    const auto b = it->second.as_bool();
+    return b.has_value() && *b;
+}
+
+[[nodiscard]] std::expected<std::vector<std::string>, std::string>
+parse_optional_string_array(const argo::toml::Document& doc, const argo::toml::Table& tbl,
+                            std::string_view section, std::string_view key) {
+    if (!tbl.contains(key)) {
+        return std::vector<std::string>{};
+    }
+    const auto* arr = doc.get_string_array(section, key);
+    if (arr == nullptr) {
+        return std::unexpected(
+            std::format("invalid '{}.{}' (expected array of strings)", section, key));
+    }
+    return *arr;
+}
+
+[[nodiscard]] std::expected<Package, std::string>
+parse_package_section(const argo::toml::Table& pkg_tbl) {
+    Package pkg;
+
+    // name (always required, never workspace-inherited)
+    const auto name_it = pkg_tbl.find("name");
+    if (name_it == pkg_tbl.end()) {
+        return std::unexpected("Argo.toml is missing required non-empty 'package.name'");
+    }
+    const auto name = name_it->second.as_string();
+    if (!name || name->empty()) {
+        return std::unexpected("Argo.toml is missing required non-empty 'package.name'");
+    }
+    pkg.name = std::string(*name);
+
+    // version (required non-empty string or { workspace = true })
+    const auto ver_it = pkg_tbl.find("version");
+    if (ver_it == pkg_tbl.end()) {
+        return std::unexpected("Argo.toml is missing required non-empty 'package.version'");
+    }
+    if (const auto ver = ver_it->second.as_string()) {
+        if (ver->empty()) {
+            return std::unexpected("Argo.toml is missing required non-empty 'package.version'");
+        }
+        pkg.version = std::string(*ver);
+    } else if (is_workspace_true_table(ver_it->second)) {
+        pkg.inherit_version = true;
+    } else {
+        return std::unexpected(
+            "Argo.toml has invalid 'package.version' (expected string or { workspace = true })");
+    }
+
+    // edition (defaults to "23"; accepts "23" or { workspace = true })
+    pkg.edition = "23";
+    if (const auto ed_it = pkg_tbl.find("edition"); ed_it != pkg_tbl.end()) {
+        if (const auto ed = ed_it->second.as_string()) {
+            if (*ed != "23") {
+                return std::unexpected(
+                    "Argo.toml has unsupported 'package.edition' (only \"23\" is supported)");
+            }
+            pkg.edition = std::string(*ed);
+        } else if (is_workspace_true_table(ed_it->second)) {
+            pkg.edition.clear();
+            pkg.inherit_edition = true;
+        } else {
+            return std::unexpected("Argo.toml has unsupported 'package.edition' (expected \"23\" "
+                                   "or { workspace = true })");
+        }
+    }
+
+    // description (optional string or { workspace = true })
+    if (const auto desc_it = pkg_tbl.find("description"); desc_it != pkg_tbl.end()) {
+        if (const auto desc = desc_it->second.as_string()) {
+            pkg.description = std::string(*desc);
+        } else if (is_workspace_true_table(desc_it->second)) {
+            pkg.inherit_description = true;
+        } else {
+            return std::unexpected(
+                "invalid 'package.description' (expected string or { workspace = true })");
+        }
+    }
+
+    // license (optional string or { workspace = true })
+    if (const auto lic_it = pkg_tbl.find("license"); lic_it != pkg_tbl.end()) {
+        if (const auto lic = lic_it->second.as_string()) {
+            pkg.license = std::string(*lic);
+        } else if (is_workspace_true_table(lic_it->second)) {
+            pkg.inherit_license = true;
+        } else {
+            return std::unexpected(
+                "invalid 'package.license' (expected string or { workspace = true })");
+        }
+    }
+
+    // build (optional bool or non-empty script path string)
+    if (const auto build_it = pkg_tbl.find("build"); build_it != pkg_tbl.end()) {
+        if (const auto b = build_it->second.as_bool()) {
+            pkg.build_disabled = !(*b);
+        } else if (const auto s = build_it->second.as_string()) {
+            if (s->empty()) {
+                return std::unexpected("invalid 'package.build' (path cannot be empty)");
+            }
+            pkg.build_script = std::string(*s);
+            pkg.build_disabled = false;
+        } else {
+            return std::unexpected(
+                "invalid 'package.build' (expected boolean or non-empty script path)");
+        }
+    }
+
+    return pkg;
+}
+
+// Parses an optional `[profile.*]` section, starting from `defaults`.
+[[nodiscard]] std::expected<ProfileConfig, std::string>
+parse_profile(const argo::toml::Document& doc, std::string_view section, ProfileConfig defaults) {
+    const auto* tbl = doc.get_table(section);
+    if (tbl == nullptr) {
+        return defaults;
+    }
+    ProfileConfig cfg = std::move(defaults);
+    if (tbl->contains("opt_level")) {
+        const auto opt = doc.get_int(section, "opt_level");
+        if (!opt || *opt < 0 || *opt > 3) {
+            return std::unexpected(
+                std::format("invalid '{}.opt_level' (expected integer 0..3)", section));
+        }
+        cfg.opt_level = static_cast<int>(*opt);
+    }
+
+    if (tbl->contains("debug")) {
+        const auto dbg = doc.get_bool(section, "debug");
+        if (!dbg) {
+            return std::unexpected(std::format("invalid '{}.debug' (expected boolean)", section));
+        }
+        cfg.debug = *dbg;
+    }
+
+    auto flags = parse_optional_string_array(doc, *tbl, section, "flags");
+    if (!flags) {
+        return std::unexpected(flags.error());
+    }
+    cfg.flags = std::move(*flags);
+
+    auto link_flags = parse_optional_string_array(doc, *tbl, section, "link_flags");
+    if (!link_flags) {
+        return std::unexpected(link_flags.error());
+    }
+    cfg.link_flags = std::move(*link_flags);
+
+    if (const auto lto_it = tbl->find("lto"); lto_it != tbl->end()) {
+        if (const auto b = lto_it->second.as_bool()) {
+            cfg.lto = *b ? "fat" : "off";
+        } else if (const auto s = lto_it->second.as_string()) {
+            if (*s != "off" && *s != "thin" && *s != "fat") {
+                return std::unexpected(
+                    std::format("invalid '{}.lto' (expected false, true, \"off\", \"thin\", or "
+                                "\"fat\")",
+                                section));
+            }
+            cfg.lto = std::string(*s);
+        } else {
+            return std::unexpected(std::format(
+                "invalid '{}.lto' (expected boolean or \"off\"|\"thin\"|\"fat\")", section));
+        }
+    }
+
+    return cfg;
+}
+
+[[nodiscard]] bool is_valid_feature_name_token(std::string_view name) noexcept {
+    if (name.empty()) {
+        return false;
+    }
+    const auto is_start = [](char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_';
+    };
+    if (!is_start(name.front())) {
+        return false;
+    }
+    for (std::size_t i = 1; i < name.size(); ++i) {
+        const char c = name[i];
+        if (!is_start(c) && c != '-' && c != '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool is_valid_registry_index_url(std::string_view idx) noexcept {
+    if (idx.empty()) {
+        return false;
+    }
+    if (idx.starts_with("sparse+")) {
+        constexpr std::array<std::string_view, 3> kSparsePrefixes = {
+            "sparse+https://",
+            "sparse+http://",
+            "sparse+file://",
+        };
+        for (const auto prefix : kSparsePrefixes) {
+            if (idx.starts_with(prefix) && idx.size() > prefix.size()) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+// Parses an optional `[lib]` section.
+[[nodiscard]] std::expected<LibConfig, std::string>
+parse_lib_config(const argo::toml::Document& doc) {
+    const auto* tbl = doc.get_table("lib");
+    if (tbl == nullptr) {
+        return LibConfig{};
+    }
+
+    LibConfig cfg;
+    if (tbl->contains("name")) {
+        const auto name = doc.get_string("lib", "name");
+        if (!name || name->empty()) {
+            return std::unexpected("invalid 'lib.name' (expected non-empty string)");
+        }
+        cfg.name = std::string(*name);
+    }
+
+    if (tbl->contains("path")) {
+        const auto path = doc.get_string("lib", "path");
+        if (!path || path->empty()) {
+            return std::unexpected("invalid 'lib.path' (expected non-empty string)");
+        }
+        cfg.path = std::filesystem::path(*path);
+    }
+
+    const bool has_hyphen = tbl->contains("crate-type");
+    const bool has_underscore = tbl->contains("crate_types");
+    if (has_hyphen && has_underscore) {
+        return std::unexpected("invalid [lib]: cannot specify both 'crate-type' and 'crate_types'");
+    }
+    if (has_hyphen || has_underscore) {
+        const std::string_view key = has_hyphen ? "crate-type" : "crate_types";
+        const auto* arr = doc.get_string_array("lib", key);
+        if (arr == nullptr || arr->empty()) {
+            return std::unexpected(
+                std::format("invalid 'lib.{}' (expected non-empty array of strings)", key));
+        }
+        std::set<std::string, std::less<>> seen;
+        std::vector<std::string> types;
+        types.reserve(arr->size());
+        for (const auto& entry : *arr) {
+            if (entry != "lib" && entry != "staticlib" && entry != "cdylib") {
+                return std::unexpected(
+                    std::format("invalid 'lib.{}' entry '{}' (expected \"lib\", \"staticlib\", "
+                                "or \"cdylib\")",
+                                key, entry));
+            }
+            if (!seen.insert(entry).second) {
+                return std::unexpected(std::format("duplicate 'lib.{}' entry '{}'", key, entry));
+            }
+            types.push_back(entry);
+        }
+        cfg.crate_types = std::move(types);
+    }
+
+    return cfg;
+}
+
+// Parses an optional `[features]` section.
+[[nodiscard]] std::expected<std::map<std::string, std::vector<std::string>, std::less<>>,
+                            std::string>
+parse_features_section(const argo::toml::Document& doc) {
+    std::map<std::string, std::vector<std::string>, std::less<>> features;
+    const auto* tbl = doc.get_table("features");
+    if (tbl == nullptr) {
+        return features;
+    }
+
+    for (const auto& [feat_name, val] : *tbl) {
+        if (!is_valid_feature_name_token(feat_name)) {
+            return std::unexpected(
+                std::format("invalid feature name '{}' in [features]", feat_name));
+        }
+        const auto* arr = val.as_string_array();
+        if (arr == nullptr) {
+            return std::unexpected(
+                std::format("invalid 'features.{}' (expected array of strings)", feat_name));
+        }
+        for (const auto& item : *arr) {
+            if (item.empty()) {
+                return std::unexpected(
+                    std::format("invalid 'features.{}' (entries cannot be empty)", feat_name));
+            }
+        }
+        features.emplace(feat_name, *arr);
+    }
+    return features;
+}
+
+// Parses an optional `[build]` section.
+[[nodiscard]] std::expected<BuildConfig, std::string>
+parse_build_config(const argo::toml::Document& doc) {
+    const auto* tbl = doc.get_table("build");
+    if (tbl == nullptr) {
+        return BuildConfig{};
+    }
+
+    BuildConfig cfg;
+    auto flags = parse_optional_string_array(doc, *tbl, "build", "flags");
+    if (!flags) {
+        return std::unexpected(flags.error());
+    }
+    auto include_dirs = parse_optional_string_array(doc, *tbl, "build", "include_dirs");
+    if (!include_dirs) {
+        return std::unexpected(include_dirs.error());
+    }
+    auto defines = parse_optional_string_array(doc, *tbl, "build", "defines");
+    if (!defines) {
+        return std::unexpected(defines.error());
+    }
+    auto links = parse_optional_string_array(doc, *tbl, "build", "links");
+    if (!links) {
+        return std::unexpected(links.error());
+    }
+    auto link_libs = parse_optional_string_array(doc, *tbl, "build", "link_libs");
+    if (!link_libs) {
+        return std::unexpected(link_libs.error());
+    }
+    auto link_search = parse_optional_string_array(doc, *tbl, "build", "link_search");
+    if (!link_search) {
+        return std::unexpected(link_search.error());
+    }
+    auto link_dirs = parse_optional_string_array(doc, *tbl, "build", "link_dirs");
+    if (!link_dirs) {
+        return std::unexpected(link_dirs.error());
+    }
+    auto link_flags = parse_optional_string_array(doc, *tbl, "build", "link_flags");
+    if (!link_flags) {
+        return std::unexpected(link_flags.error());
+    }
+    auto pkg_config = parse_optional_string_array(doc, *tbl, "build", "pkg_config");
+    if (!pkg_config) {
+        return std::unexpected(pkg_config.error());
+    }
+    auto pkg_config_paths = parse_optional_string_array(doc, *tbl, "build", "pkg_config_paths");
+    if (!pkg_config_paths) {
+        return std::unexpected(pkg_config_paths.error());
+    }
+    auto pkg_config_dirs = parse_optional_string_array(doc, *tbl, "build", "pkg_config_dirs");
+    if (!pkg_config_dirs) {
+        return std::unexpected(pkg_config_dirs.error());
+    }
+    auto xrepo = parse_optional_string_array(doc, *tbl, "build", "xrepo");
+    if (!xrepo) {
+        return std::unexpected(xrepo.error());
+    }
+    auto sources = parse_optional_string_array(doc, *tbl, "build", "sources");
+    if (!sources) {
+        return std::unexpected(sources.error());
+    }
+
+    if (tbl->contains("scanner")) {
+        const auto scanner = doc.get_string("build", "scanner");
+        if (!scanner ||
+            (*scanner != "auto" && *scanner != "fast" && *scanner != "clang-scan-deps")) {
+            return std::unexpected("invalid 'build.scanner' (expected \"auto\", \"fast\", or "
+                                   "\"clang-scan-deps\")");
+        }
+        cfg.scanner = std::string(*scanner);
+    }
+
+    if (tbl->contains("rpath")) {
+        const auto rpath = doc.get_bool("build", "rpath");
+        if (!rpath) {
+            return std::unexpected("invalid 'build.rpath' (expected boolean)");
+        }
+        cfg.rpath = *rpath;
+    }
+
+    if (tbl->contains("cas")) {
+        const auto cas = doc.get_bool("build", "cas");
+        if (!cas) {
+            return std::unexpected("invalid 'build.cas' (expected boolean)");
+        }
+        cfg.cas = *cas;
+    }
+
+    if (tbl->contains("cas_max_mb")) {
+        const auto mb = doc.get_int("build", "cas_max_mb");
+        if (!mb || *mb < 16) {
+            return std::unexpected("invalid 'build.cas_max_mb' (expected integer >= 16)");
+        }
+        cfg.cas_max_mb = static_cast<std::size_t>(*mb);
+    }
+
+    cfg.flags = std::move(*flags);
+    cfg.include_dirs = std::move(*include_dirs);
+    cfg.defines = std::move(*defines);
+    cfg.links = std::move(*links);
+    cfg.links.insert(cfg.links.end(), std::make_move_iterator(link_libs->begin()),
+                     std::make_move_iterator(link_libs->end()));
+    cfg.link_dirs = std::move(*link_search);
+    cfg.link_dirs.insert(cfg.link_dirs.end(), std::make_move_iterator(link_dirs->begin()),
+                         std::make_move_iterator(link_dirs->end()));
+    cfg.link_flags = std::move(*link_flags);
+    cfg.pkg_config = std::move(*pkg_config);
+    cfg.pkg_config_paths = std::move(*pkg_config_paths);
+    cfg.pkg_config_paths.insert(cfg.pkg_config_paths.end(),
+                                std::make_move_iterator(pkg_config_dirs->begin()),
+                                std::make_move_iterator(pkg_config_dirs->end()));
+    cfg.xrepo = std::move(*xrepo);
+    cfg.sources = std::move(*sources);
+    return cfg;
+}
+
+[[nodiscard]] std::expected<std::vector<TargetSpec>, std::string>
+parse_target_specs(const argo::toml::Document& doc, std::string_view kind_name) {
+    const auto* arr = doc.get_table_array(kind_name);
+    if (arr == nullptr) {
+        return std::vector<TargetSpec>{};
+    }
+
+    std::vector<TargetSpec> targets;
+    targets.reserve(arr->size());
+    std::set<std::string, std::less<>> seen_names;
+
+    for (std::size_t i = 0; i < arr->size(); ++i) {
+        const auto& tbl = (*arr)[i];
+        const auto name_it = tbl.find("name");
+        const auto name = (name_it != tbl.end()) ? name_it->second.as_string() : std::nullopt;
+        if (!name || name->empty()) {
+            return std::unexpected(
+                std::format("[[{}]][{}] is missing required non-empty 'name'", kind_name, i));
+        }
+
+        const auto path_it = tbl.find("path");
+        const auto path = (path_it != tbl.end()) ? path_it->second.as_string() : std::nullopt;
+        if (!path || path->empty()) {
+            return std::unexpected(
+                std::format("[[{}]] '{}' is missing required non-empty 'path'", kind_name, *name));
+        }
+
+        if (!seen_names.emplace(*name).second) {
+            return std::unexpected(
+                std::format("duplicate [[{}]] target name '{}'", kind_name, *name));
+        }
+        targets.push_back(TargetSpec{std::string(*name), std::filesystem::path(*path)});
+    }
+    return targets;
+}
+
+[[nodiscard]] std::expected<Dependency, std::string>
+parse_dependency_entry(std::string_view name, const argo::toml::Value& val, bool allow_workspace,
+                       bool allow_optional, std::string_view section) {
+    // Form 1: Registry shorthand `foo = "^1.2"`.
+    if (const auto ver = val.as_string()) {
+        if (ver->empty()) {
+            return std::unexpected(
+                std::format("dependency '{}' version requirement cannot be empty", name));
+        }
+        Dependency dep;
+        dep.name = std::string(name);
+        dep.kind = DependencyKind::Registry;
+        dep.version_req = std::string(*ver);
+        return dep;
+    }
+
+    const auto* tbl = val.as_table();
+    if (tbl == nullptr) {
+        return std::unexpected(
+            std::format("dependency '{}' must be a version string or dependency table", name));
+    }
+
+    Dependency dep;
+    dep.name = std::string(name);
+
+    // Optional package rename (`package = "real-name"`).
+    if (const auto pkg_it = tbl->find("package"); pkg_it != tbl->end()) {
+        const auto pkg_str = pkg_it->second.as_string();
+        if (!pkg_str || pkg_str->empty()) {
+            return std::unexpected(
+                std::format("dependency '{}'.package must be a non-empty string", name));
+        }
+        dep.package_name = std::string(*pkg_str);
+    }
+
+    // Optional `features = [...]`.
+    if (const auto feat_it = tbl->find("features"); feat_it != tbl->end()) {
+        const auto* feat_arr = feat_it->second.as_string_array();
+        if (feat_arr == nullptr) {
+            return std::unexpected(
+                std::format("dependency '{}'.features must be an array of strings", name));
+        }
+        for (const auto& f : *feat_arr) {
+            if (f.empty()) {
+                return std::unexpected(
+                    std::format("dependency '{}'.features cannot contain empty strings", name));
+            }
+        }
+        dep.features = *feat_arr;
+    }
+
+    // Optional `default-features` or `default_features`.
+    const auto def_hyphen = tbl->find("default-features");
+    const auto def_under = tbl->find("default_features");
+    if (def_hyphen != tbl->end() && def_under != tbl->end()) {
+        return std::unexpected(std::format(
+            "dependency '{}' cannot specify both 'default-features' and 'default_features'", name));
+    }
+    if (def_hyphen != tbl->end() || def_under != tbl->end()) {
+        const auto it = (def_hyphen != tbl->end()) ? def_hyphen : def_under;
+        const auto b = it->second.as_bool();
+        if (!b) {
+            return std::unexpected(
+                std::format("dependency '{}'.{} must be a boolean", name, it->first));
+        }
+        dep.default_features = *b;
+    }
+
+    // Optional `optional = true|false` (only allowed in `[dependencies]`).
+    if (const auto opt_it = tbl->find("optional"); opt_it != tbl->end()) {
+        if (!allow_optional) {
+            return std::unexpected(
+                std::format("dependency '{}' in [{}] cannot specify 'optional'", name, section));
+        }
+        const auto b = opt_it->second.as_bool();
+        if (!b) {
+            return std::unexpected(std::format("dependency '{}'.optional must be a boolean", name));
+        }
+        dep.optional = *b;
+    }
+
+    // Optional bare-dependency build metadata (`include_dirs`, `sources`, `defines`,
+    // `flags`, `links`/`link_libs`, `link_search`/`link_dirs`, `link_flags`, `rpath`).
+    auto parse_dep_str_array = [&](std::string_view key,
+                                   std::vector<std::string>& dest) -> std::expected<void, std::string> {
+        const auto it = tbl->find(key);
+        if (it == tbl->end()) {
+            return {};
+        }
+        const auto* arr = it->second.as_string_array();
+        if (arr == nullptr) {
+            return std::unexpected(
+                std::format("dependency '{}.{}' must be an array of strings", name, key));
+        }
+        for (const auto& item : *arr) {
+            if (item.empty()) {
+                return std::unexpected(
+                    std::format("dependency '{}.{}' cannot contain empty strings", name, key));
+            }
+            dest.push_back(item);
+        }
+        dep.has_bare_config = true;
+        return {};
+    };
+    if (auto r = parse_dep_str_array("include_dirs", dep.include_dirs); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = parse_dep_str_array("sources", dep.sources); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = parse_dep_str_array("defines", dep.defines); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = parse_dep_str_array("flags", dep.flags); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = parse_dep_str_array("links", dep.links); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = parse_dep_str_array("link_libs", dep.links); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = parse_dep_str_array("link_search", dep.link_dirs); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = parse_dep_str_array("link_dirs", dep.link_dirs); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = parse_dep_str_array("link_flags", dep.link_flags); !r) {
+        return std::unexpected(r.error());
+    }
+    if (const auto rpath_it = tbl->find("rpath"); rpath_it != tbl->end()) {
+        const auto b = rpath_it->second.as_bool();
+        if (!b) {
+            return std::unexpected(std::format("dependency '{}'.rpath must be a boolean", name));
+        }
+        dep.rpath = *b;
+        dep.has_bare_config = true;
+    }
+
+    const bool has_ws = tbl->contains("workspace");
+    const bool has_path = tbl->contains("path");
+    const bool has_git = tbl->contains("git");
+    const bool has_version = tbl->contains("version");
+    const bool has_registry = tbl->contains("registry");
+    const bool has_tag = tbl->contains("tag");
+    const bool has_branch = tbl->contains("branch");
+    const bool has_rev = tbl->contains("rev");
+
+    if (has_ws) {
+        if (!allow_workspace) {
+            return std::unexpected(std::format(
+                "workspace dependency '{}' cannot itself specify 'workspace = true'", name));
+        }
+        const auto ws_flag = tbl->at("workspace").as_bool();
+        if (!ws_flag || !(*ws_flag)) {
+            return std::unexpected(std::format("dependency '{}'.workspace must be true", name));
+        }
+        if (has_path || has_git || has_version || has_registry || has_tag || has_branch ||
+            has_rev) {
+            return std::unexpected(std::format(
+                "dependency '{}' with 'workspace = true' cannot combine source fields", name));
+        }
+        dep.kind = DependencyKind::Workspace;
+        return dep;
+    }
+
+    if (has_path) {
+        if (has_git || has_tag || has_branch || has_rev) {
+            return std::unexpected(
+                std::format("dependency '{}' cannot specify both 'path' and git options", name));
+        }
+        const auto path_str = tbl->at("path").as_string();
+        if (!path_str || path_str->empty()) {
+            return std::unexpected(
+                std::format("dependency '{}'.path must be a non-empty string", name));
+        }
+        dep.kind = DependencyKind::Path;
+        dep.path = std::filesystem::path(*path_str);
+        if (has_version) {
+            const auto ver_str = tbl->at("version").as_string();
+            if (!ver_str || ver_str->empty()) {
+                return std::unexpected(
+                    std::format("dependency '{}'.version must be a non-empty string", name));
+            }
+            dep.version_req = std::string(*ver_str);
+        }
+        return dep;
+    }
+
+    if (has_git) {
+        if (has_registry) {
+            return std::unexpected(
+                std::format("dependency '{}' cannot specify both 'git' and 'registry'", name));
+        }
+        const auto git_str = tbl->at("git").as_string();
+        if (!git_str || git_str->empty()) {
+            return std::unexpected(
+                std::format("dependency '{}'.git must be a non-empty string", name));
+        }
+
+        int ref_count = 0;
+        if (has_tag) {
+            ++ref_count;
+            const auto s = tbl->at("tag").as_string();
+            if (!s || s->empty()) {
+                return std::unexpected(
+                    std::format("dependency '{}'.tag must be a non-empty string", name));
+            }
+            dep.git_tag = std::string(*s);
+        }
+        if (has_branch) {
+            ++ref_count;
+            const auto s = tbl->at("branch").as_string();
+            if (!s || s->empty()) {
+                return std::unexpected(
+                    std::format("dependency '{}'.branch must be a non-empty string", name));
+            }
+            dep.git_branch = std::string(*s);
+        }
+        if (has_rev) {
+            ++ref_count;
+            const auto s = tbl->at("rev").as_string();
+            if (!s || s->empty()) {
+                return std::unexpected(
+                    std::format("dependency '{}'.rev must be a non-empty string", name));
+            }
+            dep.git_rev = std::string(*s);
+        }
+        if (ref_count > 1) {
+            return std::unexpected(std::format(
+                "git dependency '{}' may specify at most one of 'tag', 'branch', or 'rev'", name));
+        }
+
+        dep.kind = DependencyKind::Git;
+        dep.git_url = std::string(*git_str);
+        return dep;
+    }
+
+    if (has_tag || has_branch || has_rev) {
+        return std::unexpected(
+            std::format("dependency '{}' specifies 'tag'/'branch'/'rev' without 'git'", name));
+    }
+
+    if (has_version) {
+        const auto ver_str = tbl->at("version").as_string();
+        if (!ver_str || ver_str->empty()) {
+            return std::unexpected(
+                std::format("dependency '{}'.version must be a non-empty string", name));
+        }
+        dep.kind = DependencyKind::Registry;
+        dep.version_req = std::string(*ver_str);
+        if (has_registry) {
+            const auto reg_str = tbl->at("registry").as_string();
+            if (!reg_str || reg_str->empty()) {
+                return std::unexpected(
+                    std::format("dependency '{}'.registry must be a non-empty string", name));
+            }
+            dep.registry = std::string(*reg_str);
+        }
+        return dep;
+    }
+
+    return std::unexpected(std::format(
+        "dependency '{}' must specify one of 'path', 'git', 'version', or 'workspace = true'",
+        name));
+}
+
+[[nodiscard]] std::expected<std::vector<Dependency>, std::string>
+parse_dependencies_section(const argo::toml::Document& doc, std::string_view section,
+                           bool allow_workspace, bool allow_optional) {
+    const auto* deps_tbl = doc.get_table(section);
+    if (deps_tbl == nullptr) {
+        return std::vector<Dependency>{};
+    }
+
+    std::vector<Dependency> deps;
+    deps.reserve(deps_tbl->size());
+    for (const auto& [name, val] : *deps_tbl) {
+        auto dep = parse_dependency_entry(name, val, allow_workspace, allow_optional, section);
+        if (!dep) {
+            return std::unexpected(dep.error());
+        }
+        deps.push_back(std::move(*dep));
+    }
+    return deps;
+}
+
+[[nodiscard]] std::expected<std::optional<WorkspaceConfig>, std::string>
+parse_workspace_section(const argo::toml::Document& doc) {
+    const auto* ws_tbl = doc.get_table("workspace");
+    if (ws_tbl == nullptr) {
+        return std::optional<WorkspaceConfig>{std::nullopt};
+    }
+
+    WorkspaceConfig ws;
+    auto members = parse_optional_string_array(doc, *ws_tbl, "workspace", "members");
+    if (!members) {
+        return std::unexpected(members.error());
+    }
+    auto exclude = parse_optional_string_array(doc, *ws_tbl, "workspace", "exclude");
+    if (!exclude) {
+        return std::unexpected(exclude.error());
+    }
+    auto default_members =
+        parse_optional_string_array(doc, *ws_tbl, "workspace", "default-members");
+    if (!default_members) {
+        return std::unexpected(default_members.error());
+    }
+
+    ws.members = std::move(*members);
+    ws.exclude = std::move(*exclude);
+    ws.default_members = std::move(*default_members);
+
+    if (const auto* ws_pkg = doc.get_table("workspace.package")) {
+        if (ws_pkg->contains("version")) {
+            const auto v = doc.get_string("workspace.package", "version");
+            if (!v || v->empty()) {
+                return std::unexpected(
+                    "invalid 'workspace.package.version' (expected non-empty string)");
+            }
+            ws.package_defaults.version = std::string(*v);
+        }
+        if (ws_pkg->contains("edition")) {
+            const auto e = doc.get_string("workspace.package", "edition");
+            if (!e || *e != "23") {
+                return std::unexpected(
+                    "invalid 'workspace.package.edition' (only \"23\" is supported)");
+            }
+            ws.package_defaults.edition = std::string(*e);
+        }
+        if (ws_pkg->contains("description")) {
+            const auto d = doc.get_string("workspace.package", "description");
+            if (!d) {
+                return std::unexpected("invalid 'workspace.package.description' (expected string)");
+            }
+            ws.package_defaults.description = std::string(*d);
+        }
+        if (ws_pkg->contains("license")) {
+            const auto l = doc.get_string("workspace.package", "license");
+            if (!l) {
+                return std::unexpected("invalid 'workspace.package.license' (expected string)");
+            }
+            ws.package_defaults.license = std::string(*l);
+        }
+    }
+
+    auto ws_deps = parse_dependencies_section(doc, "workspace.dependencies", false, false);
+    if (!ws_deps) {
+        return std::unexpected(ws_deps.error());
+    }
+    ws.dependencies = std::move(*ws_deps);
+
+    return std::optional<WorkspaceConfig>{std::move(ws)};
+}
+
+[[nodiscard]] std::expected<std::map<std::string, std::string, std::less<>>, std::string>
+parse_registries_section(const argo::toml::Document& doc) {
+    std::map<std::string, std::string, std::less<>> regs;
+    const auto* regs_tbl = doc.get_table("registries");
+    if (regs_tbl == nullptr) {
+        return regs;
+    }
+
+    for (const auto& [name, val] : *regs_tbl) {
+        const auto* tbl = val.as_table();
+        if (tbl == nullptr) {
+            return std::unexpected(
+                std::format("invalid 'registries.{}' (expected table with 'index')", name));
+        }
+        const auto it = tbl->find("index");
+        const auto idx = (it != tbl->end()) ? it->second.as_string() : std::nullopt;
+        if (!idx || !is_valid_registry_index_url(*idx)) {
+            return std::unexpected(
+                std::format("registry '{}' has missing or invalid 'index' (sparse URLs must use "
+                            "sparse+https://, sparse+http://, or sparse+file://)",
+                            name));
+        }
+        regs.emplace(name, std::string(*idx));
+    }
+    return regs;
+}
+
+[[nodiscard]] std::expected<void, std::string>
+resolve_dep_list(std::vector<Dependency>& deps, const WorkspaceConfig& ws,
+                 const std::filesystem::path& ws_root) {
+    for (auto& dep : deps) {
+        if (dep.kind != DependencyKind::Workspace) {
+            continue;
+        }
+        const auto it = std::ranges::find_if(
+            ws.dependencies, [&dep](const Dependency& wd) { return wd.name == dep.name; });
+        if (it == ws.dependencies.end()) {
+            return std::unexpected(
+                std::format("dependency '{}' uses workspace = true, but is not defined in "
+                            "[workspace.dependencies]",
+                            dep.name));
+        }
+        const auto member_alias = dep.name;
+        const auto member_pkg_override = dep.package_name;
+        const auto member_features = dep.features;
+        const bool member_default_features = dep.default_features;
+        const bool member_optional = dep.optional;
+        const auto member_include_dirs = dep.include_dirs;
+        const auto member_sources = dep.sources;
+        const auto member_defines = dep.defines;
+        const auto member_flags = dep.flags;
+        const auto member_links = dep.links;
+        const auto member_link_dirs = dep.link_dirs;
+        const auto member_link_flags = dep.link_flags;
+        const bool member_rpath = dep.rpath;
+        const bool member_has_bare = dep.has_bare_config;
+
+        dep = *it;
+        dep.name = member_alias;
+        if (!member_pkg_override.empty()) {
+            dep.package_name = member_pkg_override;
+        }
+        for (const auto& f : member_features) {
+            if (std::ranges::find(dep.features, f) == dep.features.end()) {
+                dep.features.push_back(f);
+            }
+        }
+        dep.default_features = dep.default_features && member_default_features;
+        dep.optional = member_optional;
+        if (member_has_bare) {
+            dep.has_bare_config = true;
+            if (!member_include_dirs.empty()) {
+                dep.include_dirs = member_include_dirs;
+            }
+            if (!member_sources.empty()) {
+                dep.sources = member_sources;
+            }
+            dep.defines.insert(dep.defines.end(), member_defines.begin(), member_defines.end());
+            dep.flags.insert(dep.flags.end(), member_flags.begin(), member_flags.end());
+            dep.links.insert(dep.links.end(), member_links.begin(), member_links.end());
+            dep.link_dirs.insert(dep.link_dirs.end(), member_link_dirs.begin(),
+                                 member_link_dirs.end());
+            dep.link_flags.insert(dep.link_flags.end(), member_link_flags.begin(),
+                                  member_link_flags.end());
+            dep.rpath = dep.rpath || member_rpath;
+        }
+        if (dep.kind == DependencyKind::Path && dep.path.is_relative()) {
+            dep.path = (ws_root / dep.path).lexically_normal();
+        }
+    }
+    return {};
+}
+
+void warn_unknown_keys(const argo::toml::Table& tbl, std::string_view section,
+                       std::span<const std::string_view> known_keys,
+                       std::vector<std::string>& warnings) {
+    for (const auto& entry : tbl) {
+        const std::string_view key = entry.first;
+        if (std::ranges::find(known_keys, key) == known_keys.end()) {
+            if (section.empty()) {
+                warnings.push_back(std::format("unknown key '{}' in Argo.toml", key));
+            } else {
+                warnings.push_back(std::format("unknown key '{}.{}' in Argo.toml", section, key));
+            }
+        }
+    }
+}
+
+[[nodiscard]] std::vector<std::string>
+collect_unknown_key_warnings(const argo::toml::Document& doc) {
+    std::vector<std::string> warnings;
+
+    static constexpr std::array<std::string_view, 13> kTopLevelKeys = {
+        "package",      "workspace",   "profile",          "build",
+        "lib",          "features",    "dependencies",     "dev-dependencies",
+        "build-dependencies", "bin",   "example",          "bench",
+        "registries",
+    };
+    warn_unknown_keys(doc.root, "", kTopLevelKeys, warnings);
+
+    if (const auto* tbl = doc.get_table("package")) {
+        static constexpr std::array<std::string_view, 6> kPackageKeys = {
+            "name", "version", "edition", "description", "license", "build",
+        };
+        warn_unknown_keys(*tbl, "package", kPackageKeys, warnings);
+    }
+
+    if (const auto* tbl = doc.get_table("build")) {
+        static constexpr std::array<std::string_view, 17> kBuildKeys = {
+            "flags",      "include_dirs",     "defines",         "links",
+            "link_libs",  "link_dirs",        "link_search",     "link_flags",
+            "rpath",      "pkg_config",       "pkg_config_paths", "pkg_config_dirs",
+            "xrepo",      "sources",          "scanner",         "cas",
+            "cas_max_mb",
+        };
+        warn_unknown_keys(*tbl, "build", kBuildKeys, warnings);
+    }
+
+    if (const auto* tbl = doc.get_table("profile")) {
+        static constexpr std::array<std::string_view, 2> kProfileSubtables = {"dev", "release"};
+        warn_unknown_keys(*tbl, "profile", kProfileSubtables, warnings);
+    }
+
+    static constexpr std::array<std::string_view, 5> kProfileKeys = {
+        "opt_level", "debug", "flags", "link_flags", "lto",
+    };
+    if (const auto* tbl = doc.get_table("profile.dev")) {
+        warn_unknown_keys(*tbl, "profile.dev", kProfileKeys, warnings);
+    }
+    if (const auto* tbl = doc.get_table("profile.release")) {
+        warn_unknown_keys(*tbl, "profile.release", kProfileKeys, warnings);
+    }
+
+    if (const auto* tbl = doc.get_table("lib")) {
+        static constexpr std::array<std::string_view, 4> kLibKeys = {
+            "name", "path", "crate-type", "crate_types",
+        };
+        warn_unknown_keys(*tbl, "lib", kLibKeys, warnings);
+    }
+
+    if (const auto* tbl = doc.get_table("workspace")) {
+        static constexpr std::array<std::string_view, 5> kWorkspaceKeys = {
+            "members", "exclude", "default-members", "package", "dependencies",
+        };
+        warn_unknown_keys(*tbl, "workspace", kWorkspaceKeys, warnings);
+    }
+
+    if (const auto* tbl = doc.get_table("workspace.package")) {
+        static constexpr std::array<std::string_view, 4> kWorkspacePackageKeys = {
+            "version", "edition", "description", "license",
+        };
+        warn_unknown_keys(*tbl, "workspace.package", kWorkspacePackageKeys, warnings);
+    }
+
+    static constexpr std::array<std::string_view, 2> kTargetKeys = {"name", "path"};
+    for (const std::string_view kind : {"bin", "example", "bench"}) {
+        if (const auto* arr = doc.get_table_array(kind)) {
+            for (const auto& entry : *arr) {
+                warn_unknown_keys(entry, kind, kTargetKeys, warnings);
+            }
+        }
+    }
+
+    static constexpr std::array<std::string_view, 23> kDepKeys = {
+        "version",          "path",     "git",      "tag",
+        "branch",           "rev",      "registry", "package",
+        "features",         "default-features",     "default_features",
+        "optional",         "workspace",
+        "include_dirs",     "sources",  "defines",  "flags",
+        "links",            "link_libs", "link_search", "link_dirs",
+        "link_flags",       "rpath",
+    };
+    for (const std::string_view dep_section :
+         {"dependencies", "dev-dependencies", "build-dependencies", "workspace.dependencies"}) {
+        if (const auto* deps_tbl = doc.get_table(dep_section)) {
+            for (const auto& [dep_name, val] : *deps_tbl) {
+                if (const auto* dep_tbl = val.as_table()) {
+                    const std::string full_sec = std::format("{}.{}", dep_section, dep_name);
+                    warn_unknown_keys(*dep_tbl, full_sec, kDepKeys, warnings);
+                }
+            }
+        }
+    }
+
+    if (const auto* regs_tbl = doc.get_table("registries")) {
+        static constexpr std::array<std::string_view, 1> kRegistryKeys = {"index"};
+        for (const auto& [reg_name, val] : *regs_tbl) {
+            if (const auto* reg_tbl = val.as_table()) {
+                const std::string full_sec = std::format("registries.{}", reg_name);
+                warn_unknown_keys(*reg_tbl, full_sec, kRegistryKeys, warnings);
+            }
+        }
+    }
+
+    return warnings;
+}
+
+} // namespace
+
+std::expected<Manifest, std::string> parse_manifest(std::string_view toml_text) {
+    const auto doc = argo::toml::parse(toml_text);
+    if (!doc) {
+        return std::unexpected(std::format("invalid Argo.toml: {}", doc.error()));
+    }
+
+    const auto* pkg_tbl = doc->get_table("package");
+    auto workspace = parse_workspace_section(*doc);
+    if (!workspace) {
+        return std::unexpected(workspace.error());
+    }
+
+    if (pkg_tbl == nullptr && !workspace->has_value()) {
+        return std::unexpected("Argo.toml is missing required [package] or [workspace] section");
+    }
+
+    Manifest manifest;
+    manifest.has_package = (pkg_tbl != nullptr);
+    manifest.workspace = std::move(*workspace);
+
+    if (pkg_tbl != nullptr) {
+        auto pkg = parse_package_section(*pkg_tbl);
+        if (!pkg) {
+            return std::unexpected(pkg.error());
+        }
+        manifest.package = std::move(*pkg);
+    }
+
+    auto dev_profile = parse_profile(*doc, "profile.dev", ProfileConfig{0, true, {}, {}});
+    if (!dev_profile) {
+        return std::unexpected(dev_profile.error());
+    }
+    auto release_profile = parse_profile(*doc, "profile.release", ProfileConfig{3, false, {}, {}});
+    if (!release_profile) {
+        return std::unexpected(release_profile.error());
+    }
+    auto build_cfg = parse_build_config(*doc);
+    if (!build_cfg) {
+        return std::unexpected(build_cfg.error());
+    }
+    auto lib_cfg = parse_lib_config(*doc);
+    if (!lib_cfg) {
+        return std::unexpected(lib_cfg.error());
+    }
+    auto features = parse_features_section(*doc);
+    if (!features) {
+        return std::unexpected(features.error());
+    }
+    auto deps = parse_dependencies_section(*doc, "dependencies", true, true);
+    if (!deps) {
+        return std::unexpected(deps.error());
+    }
+    auto dev_deps = parse_dependencies_section(*doc, "dev-dependencies", true, false);
+    if (!dev_deps) {
+        return std::unexpected(dev_deps.error());
+    }
+    auto build_deps = parse_dependencies_section(*doc, "build-dependencies", true, false);
+    if (!build_deps) {
+        return std::unexpected(build_deps.error());
+    }
+    auto bins = parse_target_specs(*doc, "bin");
+    if (!bins) {
+        return std::unexpected(bins.error());
+    }
+    auto examples = parse_target_specs(*doc, "example");
+    if (!examples) {
+        return std::unexpected(examples.error());
+    }
+    auto benches = parse_target_specs(*doc, "bench");
+    if (!benches) {
+        return std::unexpected(benches.error());
+    }
+    auto registries = parse_registries_section(*doc);
+    if (!registries) {
+        return std::unexpected(registries.error());
+    }
+
+    manifest.dev_profile = std::move(*dev_profile);
+    manifest.release_profile = std::move(*release_profile);
+    manifest.has_dev_profile = (doc->get_table("profile.dev") != nullptr);
+    manifest.has_release_profile = (doc->get_table("profile.release") != nullptr);
+    if (manifest.workspace.has_value()) {
+        if (manifest.has_dev_profile) {
+            manifest.workspace->dev_profile = manifest.dev_profile;
+        }
+        if (manifest.has_release_profile) {
+            manifest.workspace->release_profile = manifest.release_profile;
+        }
+    }
+    manifest.build = std::move(*build_cfg);
+    manifest.lib = std::move(*lib_cfg);
+    manifest.features = std::move(*features);
+    manifest.dependencies = std::move(*deps);
+    manifest.dev_dependencies = std::move(*dev_deps);
+    manifest.build_dependencies = std::move(*build_deps);
+    manifest.bins = std::move(*bins);
+    manifest.examples = std::move(*examples);
+    manifest.benches = std::move(*benches);
+    manifest.registries = std::move(*registries);
+    manifest.warnings = collect_unknown_key_warnings(*doc);
+    return manifest;
+}
+
+std::expected<Manifest, std::string> load_manifest(const std::filesystem::path& project_dir) {
+    return argo::fs::read_text_file(project_dir / "Argo.toml").and_then(parse_manifest);
+}
+
+std::expected<void, std::string>
+resolve_workspace_inheritance(Manifest& member, const WorkspaceConfig& ws,
+                              const std::filesystem::path& ws_root) {
+    if (member.has_package) {
+        if (member.package.inherit_version) {
+            if (!ws.package_defaults.version) {
+                return std::unexpected(
+                    "package.version inherits from workspace, but [workspace.package].version is "
+                    "not defined");
+            }
+            member.package.version = *ws.package_defaults.version;
+            member.package.inherit_version = false;
+        }
+        if (member.package.inherit_edition) {
+            if (!ws.package_defaults.edition) {
+                return std::unexpected(
+                    "package.edition inherits from workspace, but [workspace.package].edition is "
+                    "not defined");
+            }
+            member.package.edition = *ws.package_defaults.edition;
+            member.package.inherit_edition = false;
+        }
+        if (member.package.inherit_description) {
+            if (!ws.package_defaults.description) {
+                return std::unexpected("package.description inherits from workspace, but "
+                                       "[workspace.package].description is not defined");
+            }
+            member.package.description = *ws.package_defaults.description;
+            member.package.inherit_description = false;
+        }
+        if (member.package.inherit_license) {
+            if (!ws.package_defaults.license) {
+                return std::unexpected(
+                    "package.license inherits from workspace, but [workspace.package].license is "
+                    "not defined");
+            }
+            member.package.license = *ws.package_defaults.license;
+            member.package.inherit_license = false;
+        }
+    }
+
+    if (auto r = resolve_dep_list(member.dependencies, ws, ws_root); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = resolve_dep_list(member.dev_dependencies, ws, ws_root); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = resolve_dep_list(member.build_dependencies, ws, ws_root); !r) {
+        return std::unexpected(r.error());
+    }
+
+    // Per Cargo semantics, workspace root `[profile.dev]` / `[profile.release]` govern all
+    // workspace members. Warn if a non-root member defines its own `[profile.*]` and apply
+    // the workspace root profile when configured.
+    if (!member.workspace.has_value()) {
+        bool warned_non_root_profile = false;
+        auto warn_once = [&]() {
+            if (!warned_non_root_profile) {
+                member.warnings.push_back(
+                    "profiles for the non root package will be ignored, specify profiles at the "
+                    "workspace root");
+                warned_non_root_profile = true;
+            }
+        };
+        if (ws.dev_profile.has_value()) {
+            if (member.has_dev_profile) {
+                warn_once();
+            }
+            member.dev_profile = *ws.dev_profile;
+            member.has_dev_profile = true;
+        }
+        if (ws.release_profile.has_value()) {
+            if (member.has_release_profile) {
+                warn_once();
+            }
+            member.release_profile = *ws.release_profile;
+            member.has_release_profile = true;
+        }
+    }
+    return {};
+}
+
+Manifest synthesize_bare_manifest(const Dependency& dep, const std::filesystem::path& dep_dir) {
+    Manifest m;
+    m.has_package = true;
+    m.is_synthesized = true;
+    m.package.name = dep.package_name.empty() ? dep.name : dep.package_name;
+    m.package.edition = "23";
+    m.package.build_disabled = true;
+
+    // Best-effort semver extraction from git tag (e.g. `v3.11.3` -> `3.11.3`).
+    std::string ver = "0.0.0";
+    if (!dep.git_tag.empty()) {
+        std::string_view sv = dep.git_tag;
+        if (sv.starts_with('v') || sv.starts_with('V')) {
+            sv.remove_prefix(1);
+        }
+        int dots = 0;
+        bool valid_xyz = !sv.empty();
+        bool prev_dot = true;
+        for (const char c : sv) {
+            if (c == '.') {
+                if (prev_dot) {
+                    valid_xyz = false;
+                    break;
+                }
+                ++dots;
+                prev_dot = true;
+            } else if (c >= '0' && c <= '9') {
+                prev_dot = false;
+            } else {
+                valid_xyz = false;
+                break;
+            }
+        }
+        if (valid_xyz && !prev_dot && dots == 2) {
+            ver = std::string(sv);
+        }
+    }
+    m.package.version = std::move(ver);
+
+    if (!dep.include_dirs.empty()) {
+        m.build.include_dirs = dep.include_dirs;
+    } else if (!dep_dir.empty()) {
+        const auto inc_dir = dep_dir / "include";
+        const auto single_inc_dir = dep_dir / "single_include";
+        if (const auto is_inc = argo::fs::is_directory(inc_dir); is_inc && *is_inc) {
+            m.build.include_dirs.emplace_back("include");
+        } else if (const auto is_single = argo::fs::is_directory(single_inc_dir);
+                   is_single && *is_single) {
+            m.build.include_dirs.emplace_back("single_include");
+        } else {
+            m.build.include_dirs.emplace_back(".");
+        }
+    }
+
+    m.build.sources = dep.sources;
+    m.build.defines = dep.defines;
+    m.build.flags = dep.flags;
+    m.build.links = dep.links;
+    m.build.link_dirs = dep.link_dirs;
+    m.build.link_flags = dep.link_flags;
+    m.build.rpath = dep.rpath;
+    return m;
+}
+
+} // namespace argo::manifest

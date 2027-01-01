@@ -1,0 +1,803 @@
+import std;
+import argo.test;
+import argo.cmd.scaffold;
+import argo.manifest;
+
+int main() {
+    argo::test::Context ctx;
+
+    // 1. Valid Argo.toml
+    {
+        constexpr std::string_view kValid = "[package]\n"
+                                            "name = \"hello\"\n"
+                                            "version = \"0.2.0\"\n"
+                                            "edition = \"23\"\n";
+        const auto res = argo::manifest::parse_manifest(kValid);
+        ctx.expect(res.has_value(), "valid manifest parses");
+        if (res) {
+            ctx.expect(res->has_package, "has_package == true");
+            ctx.expect(!res->workspace.has_value(), "no workspace by default");
+            ctx.expect_eq(res->package.name, std::string("hello"), "package.name");
+            ctx.expect_eq(res->package.version, std::string("0.2.0"), "package.version");
+            ctx.expect_eq(res->package.edition, std::string("23"), "package.edition");
+            ctx.expect_eq(res->dev_profile.opt_level, 0, "default dev opt_level == 0");
+            ctx.expect(res->dev_profile.debug, "default dev debug == true");
+            ctx.expect_eq(res->release_profile.opt_level, 3, "default release opt_level == 3");
+            ctx.expect(!res->release_profile.debug, "default release debug == false");
+            ctx.expect_eq(res->build.scanner, std::string("auto"), "default scanner == auto");
+        }
+    }
+
+    // 1b. Custom [profile.dev] and [profile.release] overrides
+    {
+        constexpr std::string_view kProfiles = "[package]\n"
+                                               "name = \"tuned\"\n"
+                                               "version = \"0.1.0\"\n"
+                                               "\n"
+                                               "[profile.dev]\n"
+                                               "opt_level = 1\n"
+                                               "debug = true\n"
+                                               "\n"
+                                               "[profile.release]\n"
+                                               "opt_level = 2\n"
+                                               "debug = true\n";
+        const auto res = argo::manifest::parse_manifest(kProfiles);
+        ctx.expect(res.has_value(), "manifest with custom profiles parses");
+        if (res) {
+            ctx.expect_eq(res->dev_profile.opt_level, 1, "custom dev opt_level == 1");
+            ctx.expect(res->dev_profile.debug, "custom dev debug == true");
+            ctx.expect_eq(res->release_profile.opt_level, 2, "custom release opt_level == 2");
+            ctx.expect(res->release_profile.debug, "custom release debug == true");
+        }
+
+        // Invalid profile values
+        ctx.expect(
+            !argo::manifest::parse_manifest(
+                 "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[profile.dev]\nopt_level = 4\n")
+                 .has_value(),
+            "opt_level > 3 is rejected");
+        ctx.expect(
+            !argo::manifest::parse_manifest(
+                 "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[profile.dev]\nopt_level = -1\n")
+                 .has_value(),
+            "opt_level < 0 is rejected");
+        ctx.expect(
+            !argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = "
+                                            "\"0.1.0\"\n[profile.release]\ndebug = \"yes\"\n")
+                 .has_value(),
+            "non-bool profile.debug is rejected");
+    }
+
+    // 1c. [dependencies] with local path inline tables & registry shorthand
+    {
+        constexpr std::string_view kWithDeps = "[package]\n"
+                                               "name = \"app\"\n"
+                                               "version = \"0.1.0\"\n"
+                                               "\n"
+                                               "[dependencies]\n"
+                                               "math_lib = { path = \"../math_lib\" }\n"
+                                               "util = { path = \"./vendor/util\" }\n";
+        const auto res = argo::manifest::parse_manifest(kWithDeps);
+        ctx.expect(res.has_value(), "manifest with [dependencies] parses");
+        if (res) {
+            ctx.expect_eq(res->dependencies.size(), std::size_t{2}, "parsed 2 dependencies");
+            if (res->dependencies.size() == 2) {
+                ctx.expect_eq(res->dependencies[0].name, std::string("math_lib"), "dep[0].name");
+                ctx.expect_eq(res->dependencies[0].path.string(), std::string("../math_lib"),
+                              "dep[0].path");
+                ctx.expect(res->dependencies[0].kind == argo::manifest::DependencyKind::Path,
+                           "dep[0].kind == Path");
+                ctx.expect_eq(res->dependencies[1].name, std::string("util"), "dep[1].name");
+                ctx.expect_eq(res->dependencies[1].path.string(), std::string("./vendor/util"),
+                              "dep[1].path");
+            }
+        }
+
+        // Registry shorthand parses cleanly as DependencyKind::Registry
+        const auto reg_short = argo::manifest::parse_manifest(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[dependencies]\nfoo = \"^1.2\"\n");
+        ctx.expect(reg_short.has_value(), "registry shorthand string dependency parses");
+        if (reg_short && reg_short->dependencies.size() == 1) {
+            ctx.expect(reg_short->dependencies[0].kind == argo::manifest::DependencyKind::Registry,
+                       "shorthand is Registry kind");
+            ctx.expect_eq(reg_short->dependencies[0].version_req, std::string("^1.2"),
+                          "shorthand version_req");
+        }
+
+        // Invalid dependency declarations
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[dependencies]\nfoo = 123\n")
+                        .has_value(),
+                   "non-string/non-table dependency is rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[dependencies]\nfoo = \"\"\n")
+                        .has_value(),
+                   "empty string dependency is rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[dependencies]\nfoo = {}\n")
+                        .has_value(),
+                   "dependency missing source field is rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[dependencies]\nfoo = { path = \"\" }\n")
+                        .has_value(),
+                   "dependency with empty path is rejected");
+    }
+
+    // 2. Omitted edition defaults to "23"
+    {
+        constexpr std::string_view kDefaultEdition = "[package]\n"
+                                                     "name = \"hello\"\n"
+                                                     "version = \"0.1.0\"\n";
+        const auto res = argo::manifest::parse_manifest(kDefaultEdition);
+        ctx.expect(res.has_value(), "manifest without edition succeeds");
+        if (res) {
+            ctx.expect_eq(res->package.edition, std::string("23"), "default edition is 23");
+        }
+    }
+
+    // 3. Invalid manifests
+    {
+        ctx.expect(!argo::manifest::parse_manifest("name = \"hello\"\n").has_value(),
+                   "missing [package] and [workspace] is rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nversion = \"0.1.0\"\n").has_value(),
+                   "missing package.name is rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"\"\nversion = \"0.1.0\"\n")
+                        .has_value(),
+                   "empty package.name is rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\n").has_value(),
+                   "missing package.version is rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"20\"\n")
+                        .has_value(),
+                   "unsupported edition string is rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = 23\n")
+                        .has_value(),
+                   "non-string edition is rejected");
+    }
+
+    // 4. Integration with `new_project` + `load_manifest`
+    {
+        auto tmp = argo::test::TempDir::create("manifest");
+        ctx.expect(tmp.has_value(), "TempDir created for manifest_test");
+        if (tmp) {
+            const auto proj = tmp->path() / "demo_app";
+            const auto created = argo::cmd::new_project(proj, argo::cmd::ProjectKind::Bin);
+            ctx.expect(created.has_value(), "new_project creates Argo.toml");
+
+            const auto loaded = argo::manifest::load_manifest(proj);
+            ctx.expect(loaded.has_value(), "load_manifest reads scaffolded Argo.toml");
+            if (loaded) {
+                ctx.expect_eq(loaded->package.name, std::string("demo_app"), "loaded name");
+                ctx.expect_eq(loaded->package.version, std::string("0.1.0"), "loaded version");
+                ctx.expect_eq(loaded->package.edition, std::string("23"), "loaded edition");
+            }
+
+            const auto missing = argo::manifest::load_manifest(tmp->path() / "no_such_proj");
+            ctx.expect(!missing.has_value(), "load_manifest fails when Argo.toml is missing");
+        }
+    }
+
+    // 5. `[build]` (`pkg_config`, `scanner`, etc.) and `[profile.*].flags`
+    {
+        const auto res =
+            argo::manifest::parse_manifest("[package]\n"
+                                           "name = \"app\"\n"
+                                           "version = \"0.1.0\"\n"
+                                           "description = \"Cargo-like C++23 tool\"\n"
+                                           "license = \"MIT\"\n"
+                                           "build = \"scripts/gen.cpp\"\n"
+                                           "[build]\n"
+                                           "flags = [\"-Wall\", \"-Wextra\"]\n"
+                                           "include_dirs = [\"include\"]\n"
+                                           "defines = [\"APP_VERSION=1\"]\n"
+                                           "links = [\"m\", \"sqlite3\"]\n"
+                                           "pkg_config = [\"zlib\", \"openssl\"]\n"
+                                           "scanner = \"clang-scan-deps\"\n"
+                                           "[profile.dev]\n"
+                                           "flags = [\"-fsanitize=address,undefined\"]\n");
+        ctx.expect(res.has_value(), "manifest with extended [package] and [build] parses");
+        if (res) {
+            ctx.expect_eq(res->package.description, std::string("Cargo-like C++23 tool"),
+                          "package.description");
+            ctx.expect_eq(res->package.license, std::string("MIT"), "package.license");
+            ctx.expect(res->package.build_script == std::optional<std::string>("scripts/gen.cpp"),
+                       "package.build custom script");
+            ctx.expect(!res->package.build_disabled, "build not disabled");
+            ctx.expect_eq(res->build.flags.size(), std::size_t{2}, "2 build.flags");
+            ctx.expect_eq(res->build.include_dirs.size(), std::size_t{1}, "1 build.include_dirs");
+            ctx.expect_eq(res->build.defines.size(), std::size_t{1}, "1 build.defines");
+            ctx.expect_eq(res->build.links.size(), std::size_t{2}, "2 build.links");
+            ctx.expect_eq(res->build.pkg_config.size(), std::size_t{2}, "2 build.pkg_config");
+            ctx.expect_eq(res->build.scanner, std::string("clang-scan-deps"), "build.scanner");
+            ctx.expect_eq(res->dev_profile.flags.size(), std::size_t{1}, "1 dev_profile.flags");
+        }
+
+        // build = false disables build script
+        const auto no_build = argo::manifest::parse_manifest(
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nbuild = false\n");
+        ctx.expect(no_build.has_value() && no_build->package.build_disabled &&
+                       !no_build->package.build_script.has_value(),
+                   "package.build = false sets build_disabled");
+
+        // Invalid build fields
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nbuild = \"\"\n")
+                        .has_value(),
+                   "empty package.build string rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[build]\nflags = \"-W\"\n")
+                        .has_value(),
+                   "non-array build.flags rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[build]\nscanner = \"unknown\"\n")
+                        .has_value(),
+                   "invalid build.scanner rejected");
+    }
+
+    // 6. All 5 dependency forms across [dependencies], [dev-dependencies], [build-dependencies],
+    //    explicit targets ([[bin]], [[example]], [[bench]]), and [registries.<name>]
+    {
+        constexpr std::string_view kFull =
+            "[package]\n"
+            "name = \"my-app\"\n"
+            "version = \"0.1.0\"\n"
+            "\n"
+            "[[bin]]\n"
+            "name = \"custom-cli\"\n"
+            "path = \"src/cli_entry.cpp\"\n"
+            "\n"
+            "[[example]]\n"
+            "name = \"demo\"\n"
+            "path = \"examples/demo.cpp\"\n"
+            "\n"
+            "[[bench]]\n"
+            "name = \"parse_bench\"\n"
+            "path = \"benches/parse_bench.cpp\"\n"
+            "\n"
+            "[dependencies]\n"
+            "json-mod = \"^1.2\"\n"
+            "math-mod = { version = \"~2.0.1\", registry = \"my-reg\", package = \"real-math\" }\n"
+            "net-mod = { git = \"https://example.com/net.git\", tag = \"v0.4.0\" }\n"
+            "local-util = { path = \"../local-util\" }\n"
+            "argo-toml = { workspace = true }\n"
+            "\n"
+            "[dev-dependencies]\n"
+            "test-kit = { git = \"https://example.com/tk.git\", branch = \"main\" }\n"
+            "\n"
+            "[build-dependencies]\n"
+            "codegen = { git = \"https://example.com/cg.git\", rev = \"deadbeef\" }\n"
+            "\n"
+            "[registries.my-reg]\n"
+            "index = \"file:///tmp/reg/index\"\n";
+
+        const auto res = argo::manifest::parse_manifest(kFull);
+        ctx.expect(res.has_value(), "full Cargo-parity manifest parses cleanly");
+        if (res) {
+            ctx.expect_eq(res->bins.size(), std::size_t{1}, "1 [[bin]]");
+            ctx.expect_eq(res->bins[0].name, std::string("custom-cli"), "bin[0].name");
+            ctx.expect_eq(res->bins[0].path.string(), std::string("src/cli_entry.cpp"),
+                          "bin[0].path");
+            ctx.expect_eq(res->examples.size(), std::size_t{1}, "1 [[example]]");
+            ctx.expect_eq(res->benches.size(), std::size_t{1}, "1 [[bench]]");
+
+            ctx.expect_eq(res->dependencies.size(), std::size_t{5}, "5 dependencies");
+            ctx.expect_eq(res->dev_dependencies.size(), std::size_t{1}, "1 dev-dependency");
+            ctx.expect_eq(res->build_dependencies.size(), std::size_t{1}, "1 build-dependency");
+
+            // Sorted by key in std::map: argo-toml, json-mod, local-util, math-mod, net-mod
+            ctx.expect(res->dependencies[0].name == "argo-toml" &&
+                           res->dependencies[0].kind == argo::manifest::DependencyKind::Workspace,
+                       "workspace dep parsed");
+            ctx.expect(res->dependencies[1].name == "json-mod" &&
+                           res->dependencies[1].kind == argo::manifest::DependencyKind::Registry &&
+                           res->dependencies[1].version_req == "^1.2",
+                       "registry shorthand dep parsed");
+            ctx.expect(res->dependencies[2].name == "local-util" &&
+                           res->dependencies[2].kind == argo::manifest::DependencyKind::Path &&
+                           res->dependencies[2].path == "../local-util",
+                       "path dep parsed");
+            ctx.expect(res->dependencies[3].name == "math-mod" &&
+                           res->dependencies[3].kind == argo::manifest::DependencyKind::Registry &&
+                           res->dependencies[3].version_req == "~2.0.1" &&
+                           res->dependencies[3].registry == "my-reg" &&
+                           res->dependencies[3].package_name == "real-math",
+                       "detailed registry dep with rename parsed");
+            ctx.expect(res->dependencies[4].name == "net-mod" &&
+                           res->dependencies[4].kind == argo::manifest::DependencyKind::Git &&
+                           res->dependencies[4].git_url == "https://example.com/net.git" &&
+                           res->dependencies[4].git_tag == "v0.4.0",
+                       "git tag dep parsed");
+            ctx.expect(res->dev_dependencies[0].git_branch == "main", "dev git branch dep parsed");
+            ctx.expect(res->build_dependencies[0].git_rev == "deadbeef",
+                       "build git rev dep parsed");
+
+            ctx.expect(res->registries.contains("my-reg") &&
+                           res->registries.at("my-reg") == "file:///tmp/reg/index",
+                       "registry index parsed");
+        }
+
+        // Validation errors on git / targets / registries
+        ctx.expect(
+            !argo::manifest::parse_manifest(
+                 "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                 "[dependencies]\ng = { git = \"https://x\", tag = \"v1\", branch = \"b\" }\n")
+                 .has_value(),
+            "git dep with both tag and branch is rejected");
+        ctx.expect(
+            !argo::manifest::parse_manifest(
+                 "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                 "[dependencies]\ng = { git = \"https://x\", branch = \"b\", rev = \"abc\" }\n")
+                 .has_value(),
+            "git dep with both branch and rev is rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[dependencies]\nw = { workspace = true, path = \"../x\" }\n")
+                        .has_value(),
+                   "workspace = true combined with path is rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[[bin]]\nname = \"dup\"\npath = \"a.cpp\"\n"
+                                                   "[[bin]]\nname = \"dup\"\npath = \"b.cpp\"\n")
+                        .has_value(),
+                   "duplicate [[bin]] target name rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[registries.bad]\nindex = \"\"\n")
+                        .has_value(),
+                   "empty registry index rejected");
+    }
+
+    // 7. Virtual workspace + workspace inheritance resolution
+    {
+        constexpr std::string_view kWorkspaceRoot = "[workspace]\n"
+                                                    "members = [\"crates/*\", \"tools/helper\"]\n"
+                                                    "exclude = [\"crates/experimental\"]\n"
+                                                    "default-members = [\"crates/argo-cli\"]\n"
+                                                    "\n"
+                                                    "[workspace.package]\n"
+                                                    "version = \"0.2.0\"\n"
+                                                    "edition = \"23\"\n"
+                                                    "description = \"Shared description\"\n"
+                                                    "license = \"Apache-2.0\"\n"
+                                                    "\n"
+                                                    "[workspace.dependencies]\n"
+                                                    "argo-toml = { path = \"crates/argo-toml\" }\n"
+                                                    "fmt-mod = \"^1.2\"\n";
+
+        const auto ws_res = argo::manifest::parse_manifest(kWorkspaceRoot);
+        ctx.expect(ws_res.has_value(), "virtual workspace manifest parses without [package]");
+        if (ws_res) {
+            ctx.expect(!ws_res->has_package, "virtual workspace has_package == false");
+            ctx.expect(ws_res->workspace.has_value(), "workspace config present");
+            if (ws_res->workspace) {
+                const auto& ws = *ws_res->workspace;
+                ctx.expect_eq(ws.members.size(), std::size_t{2}, "2 workspace members");
+                ctx.expect_eq(ws.exclude.size(), std::size_t{1}, "1 workspace exclude");
+                ctx.expect_eq(ws.default_members.size(), std::size_t{1}, "1 default-member");
+                ctx.expect(ws.package_defaults.version == std::optional<std::string>("0.2.0"),
+                           "workspace.package.version");
+                ctx.expect_eq(ws.dependencies.size(), std::size_t{2}, "2 workspace deps");
+
+                // Member inheriting package metadata + workspace deps
+                constexpr std::string_view kMember = "[package]\n"
+                                                     "name = \"argo-cli\"\n"
+                                                     "version = { workspace = true }\n"
+                                                     "edition = { workspace = true }\n"
+                                                     "description = { workspace = true }\n"
+                                                     "license = { workspace = true }\n"
+                                                     "\n"
+                                                     "[dependencies]\n"
+                                                     "argo-toml = { workspace = true }\n"
+                                                     "fmt-mod = { workspace = true }\n";
+
+                auto mem = argo::manifest::parse_manifest(kMember);
+                ctx.expect(mem.has_value(), "workspace member manifest parses");
+                if (mem) {
+                    ctx.expect(mem->package.inherit_version && mem->package.inherit_edition &&
+                                   mem->package.inherit_description && mem->package.inherit_license,
+                               "member inheritance flags set");
+
+                    const auto resolved = argo::manifest::resolve_workspace_inheritance(
+                        *mem, ws, std::filesystem::path("/repo/root"));
+                    ctx.expect(resolved.has_value(), "resolve_workspace_inheritance succeeds");
+                    ctx.expect_eq(mem->package.version, std::string("0.2.0"), "inherited version");
+                    ctx.expect_eq(mem->package.edition, std::string("23"), "inherited edition");
+                    ctx.expect_eq(mem->package.description, std::string("Shared description"),
+                                  "inherited description");
+                    ctx.expect_eq(mem->package.license, std::string("Apache-2.0"),
+                                  "inherited license");
+                    ctx.expect(!mem->package.inherit_version && !mem->package.inherit_edition,
+                               "inheritance flags cleared after resolution");
+
+                    ctx.expect(mem->dependencies[0].kind == argo::manifest::DependencyKind::Path &&
+                                   mem->dependencies[0].path == "/repo/root/crates/argo-toml",
+                               "inherited path dep resolved relative to workspace root");
+                    ctx.expect(mem->dependencies[1].kind ==
+                                       argo::manifest::DependencyKind::Registry &&
+                                   mem->dependencies[1].version_req == "^1.2",
+                               "inherited registry dep resolved");
+                }
+
+                // Missing workspace dependency produces error
+                auto bad_mem = argo::manifest::parse_manifest(
+                    "[package]\nname = \"x\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\nunknown = { workspace = true }\n");
+                ctx.expect(bad_mem.has_value(), "bad_mem parses before inheritance resolution");
+                if (bad_mem) {
+                    ctx.expect(!argo::manifest::resolve_workspace_inheritance(
+                                    *bad_mem, ws, std::filesystem::path("/repo/root"))
+                                    .has_value(),
+                               "missing workspace dep fails resolve_workspace_inheritance");
+                }
+            }
+        }
+
+        // [workspace.dependencies] cannot itself use workspace = true
+        ctx.expect(
+            !argo::manifest::parse_manifest("[workspace]\nmembers = []\n"
+                                            "[workspace.dependencies]\na = { workspace = true }\n")
+                 .has_value(),
+            "workspace.dependencies cannot specify workspace = true");
+    }
+
+    // 8. v0.4/v0.5 additions: [lib], [features], dep features/default-features/optional,
+    //    [profile.*].lto, [build].cas/cas_max_mb, and sparse+ registry URLs
+    {
+        constexpr std::string_view kV04V05 =
+            "[package]\n"
+            "name = \"modern-lib\"\n"
+            "version = \"0.4.0\"\n"
+            "\n"
+            "[lib]\n"
+            "name = \"modern_c_abi\"\n"
+            "path = \"src/lib.cppm\"\n"
+            "crate-type = [\"lib\", \"staticlib\", \"cdylib\"]\n"
+            "\n"
+            "[features]\n"
+            "default = [\"json\"]\n"
+            "json = [\"dep:simd-json\"]\n"
+            "tls = [\"net-mod/tls\"]\n"
+            "diag = [\"net-mod?/verbose\"]\n"
+            "\n"
+            "[dependencies]\n"
+            "net-mod = { version = \"^1.0\", default-features = false, features = [\"ipv6\"] }\n"
+            "simd-json = { version = \"^0.4\", optional = true }\n"
+            "util-mod = { path = \"../util\", default_features = false }\n"
+            "\n"
+            "[profile.dev]\n"
+            "lto = false\n"
+            "\n"
+            "[profile.release]\n"
+            "lto = \"thin\"\n"
+            "\n"
+            "[build]\n"
+            "cas = true\n"
+            "cas_max_mb = 4096\n"
+            "\n"
+            "[registries.sparse-https]\n"
+            "index = \"sparse+https://index.example.org/\"\n"
+            "\n"
+            "[registries.sparse-http]\n"
+            "index = \"sparse+http://localhost:8080/index/\"\n"
+            "\n"
+            "[registries.sparse-file]\n"
+            "index = \"sparse+file:///tmp/sparse-index/\"\n";
+
+        const auto res = argo::manifest::parse_manifest(kV04V05);
+        ctx.expect(res.has_value(), "v0.4/v0.5 manifest parses cleanly");
+        if (res) {
+            ctx.expect_eq(res->lib.name, std::string("modern_c_abi"), "lib.name");
+            ctx.expect_eq(res->lib.path.string(), std::string("src/lib.cppm"), "lib.path");
+            ctx.expect_eq(res->lib.crate_types.size(), std::size_t{3}, "3 crate_types");
+            ctx.expect(res->lib.has_crate_type("lib") && res->lib.has_crate_type("staticlib") &&
+                           res->lib.has_crate_type("cdylib"),
+                       "lib has all 3 crate types");
+
+            ctx.expect_eq(res->features.size(), std::size_t{4}, "4 [features] entries");
+            ctx.expect(res->features.contains("default") &&
+                           res->features.at("default") == std::vector<std::string>{"json"},
+                       "default feature parsed");
+            ctx.expect(res->features.contains("json") &&
+                           res->features.at("json") == std::vector<std::string>{"dep:simd-json"},
+                       "dep: feature parsed");
+
+            // Dependencies sorted by key: net-mod, simd-json, util-mod
+            ctx.expect_eq(res->dependencies.size(), std::size_t{3}, "3 deps");
+            if (res->dependencies.size() == 3) {
+                ctx.expect_eq(res->dependencies[0].name, std::string("net-mod"), "dep[0] net-mod");
+                ctx.expect(!res->dependencies[0].default_features,
+                           "net-mod default-features == false");
+                ctx.expect(!res->dependencies[0].optional, "net-mod optional == false");
+                ctx.expect(res->dependencies[0].features == std::vector<std::string>{"ipv6"},
+                           "net-mod features == [ipv6]");
+
+                ctx.expect_eq(res->dependencies[1].name, std::string("simd-json"),
+                              "dep[1] simd-json");
+                ctx.expect(res->dependencies[1].default_features,
+                           "simd-json default-features defaults to true");
+                ctx.expect(res->dependencies[1].optional, "simd-json optional == true");
+
+                ctx.expect_eq(res->dependencies[2].name, std::string("util-mod"),
+                              "dep[2] util-mod");
+                ctx.expect(!res->dependencies[2].default_features,
+                           "util-mod default_features == false");
+            }
+
+            ctx.expect_eq(res->dev_profile.lto, std::string("off"), "dev lto = false -> off");
+            ctx.expect_eq(res->release_profile.lto, std::string("thin"), "release lto == thin");
+            ctx.expect(res->build.cas, "build.cas == true");
+            ctx.expect_eq(res->build.cas_max_mb, std::size_t{4096}, "build.cas_max_mb == 4096");
+            ctx.expect_eq(res->registries.at("sparse-https"),
+                          std::string("sparse+https://index.example.org/"), "sparse+https URL");
+            ctx.expect_eq(res->registries.at("sparse-http"),
+                          std::string("sparse+http://localhost:8080/index/"), "sparse+http URL");
+            ctx.expect_eq(res->registries.at("sparse-file"),
+                          std::string("sparse+file:///tmp/sparse-index/"), "sparse+file URL");
+        }
+
+        // Default [lib], [build].cas/cas_max_mb, and [profile.*].lto values
+        const auto defaults =
+            argo::manifest::parse_manifest("[package]\nname = \"d\"\nversion = \"0.1.0\"\n");
+        ctx.expect(defaults.has_value(), "minimal manifest defaults parse");
+        if (defaults) {
+            ctx.expect(defaults->lib.crate_types == std::vector<std::string>{"lib"},
+                       "default crate_types == {lib}");
+            ctx.expect(!defaults->build.cas, "default build.cas == false");
+            ctx.expect_eq(defaults->build.cas_max_mb, std::size_t{2048},
+                          "default build.cas_max_mb == 2048");
+            ctx.expect(defaults->dev_profile.lto.empty() && defaults->release_profile.lto.empty(),
+                       "default profile lto is empty");
+        }
+
+        // crate_types underscore alias & lto = true -> "fat"
+        const auto alias_res =
+            argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                           "[lib]\ncrate_types = [\"staticlib\"]\n"
+                                           "[profile.release]\nlto = true\n");
+        ctx.expect(alias_res.has_value(), "crate_types alias & lto = true parse");
+        if (alias_res) {
+            ctx.expect(alias_res->lib.crate_types == std::vector<std::string>{"staticlib"},
+                       "crate_types alias parsed");
+            ctx.expect_eq(alias_res->release_profile.lto, std::string("fat"),
+                          "lto = true maps to fat");
+        }
+
+        // Workspace inheritance merges member features additively & preserves optional
+        const auto ws_base =
+            argo::manifest::parse_manifest("[workspace]\nmembers = [\"m\"]\n"
+                                           "[workspace.dependencies]\n"
+                                           "net = { version = \"^1.0\", features = [\"base\"] }\n");
+        auto ws_mem = argo::manifest::parse_manifest(
+            "[package]\nname = \"m\"\nversion = \"0.1.0\"\n"
+            "[dependencies]\n"
+            "net = { workspace = true, features = [\"tls\", \"base\"], optional = true, "
+            "default-features = false }\n");
+        ctx.expect(ws_base.has_value() && ws_mem.has_value(), "ws feature inheritance parses");
+        if (ws_base && ws_base->workspace && ws_mem) {
+            const auto inh =
+                argo::manifest::resolve_workspace_inheritance(*ws_mem, *ws_base->workspace, "/ws");
+            ctx.expect(inh.has_value(), "ws feature inheritance resolves");
+            if (inh && ws_mem->dependencies.size() == 1) {
+                const auto& d = ws_mem->dependencies[0];
+                ctx.expect(d.features == std::vector<std::string>{"base", "tls"},
+                           "workspace dep features merged additively without duplicates");
+                ctx.expect(!d.default_features, "member default-features = false preserved");
+                ctx.expect(d.optional, "member optional = true preserved");
+            }
+        }
+
+        // Negative validation cases
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[lib]\ncrate-type = [\"dylib\"]\n")
+                        .has_value(),
+                   "unknown crate-type rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[lib]\ncrate-type = [\"lib\", \"lib\"]\n")
+                        .has_value(),
+                   "duplicate crate-type rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[lib]\ncrate-type = []\n")
+                        .has_value(),
+                   "empty crate-type array rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[lib]\ncrate-type = [\"lib\"]\ncrate_types = [\"cdylib\"]\n")
+                        .has_value(),
+                   "specifying both crate-type and crate_types rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[dev-dependencies]\nfoo = { version = \"^1.0\", optional = true }\n")
+                        .has_value(),
+                   "optional = true in [dev-dependencies] rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[build-dependencies]\nfoo = { version = \"^1.0\", optional = true }\n")
+                        .has_value(),
+                   "optional = true in [build-dependencies] rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[workspace]\nmembers = []\n"
+                        "[workspace.dependencies]\nfoo = { version = \"^1.0\", optional = true }\n")
+                        .has_value(),
+                   "optional = true in [workspace.dependencies] rejected");
+        ctx.expect(
+            !argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                            "[dependencies]\n"
+                                            "foo = { version = \"^1.0\", default-features = false, "
+                                            "default_features = true }\n")
+                 .has_value(),
+            "specifying both default-features and default_features rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[profile.release]\nlto = \"ultra\"\n")
+                        .has_value(),
+                   "invalid profile.lto rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[build]\ncas = \"yes\"\n")
+                        .has_value(),
+                   "non-bool build.cas rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[build]\ncas_max_mb = 8\n")
+                        .has_value(),
+                   "build.cas_max_mb < 16 rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[registries.bad]\nindex = \"sparse+ftp://example.org/\"\n")
+                        .has_value(),
+                   "invalid sparse+ scheme rejected");
+        ctx.expect(
+            !argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                            "[registries.bad]\nindex = \"sparse+https://\"\n")
+                 .has_value(),
+            "empty sparse+https:// URL rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[features]\n\"-bad\" = []\n")
+                        .has_value(),
+                   "feature name starting with hyphen rejected");
+    }
+
+    // 9. [build] link_search/link_dirs, links/link_libs, link_flags & [profile.*].link_flags
+    {
+        constexpr std::string_view kLinkConfig =
+            "[package]\n"
+            "name = \"linker-app\"\n"
+            "version = \"0.1.0\"\n"
+            "\n"
+            "[build]\n"
+            "link_search = [\"/opt/sdk/lib\", \"third_party/lib\"]\n"
+            "link_dirs = [\"vendor/lib\"]\n"
+            "links = [\"ssl\", \"crypto\"]\n"
+            "link_libs = [\":libfoo.so\", \"pthread\"]\n"
+            "link_flags = [\"-Wl,-rpath,$ORIGIN/lib\", \"-Wl,--as-needed\"]\n"
+            "rpath = true\n"
+            "\n"
+            "[profile.dev]\n"
+            "link_flags = [\"-fsanitize=address\"]\n"
+            "\n"
+            "[profile.release]\n"
+            "link_flags = [\"-Wl,--gc-sections\", \"-s\"]\n";
+
+        const auto res = argo::manifest::parse_manifest(kLinkConfig);
+        ctx.expect(res.has_value(), "manifest with link_search/link_dirs/link_libs/link_flags parses");
+        if (res) {
+            ctx.expect(res->warnings.empty(), "valid manifest with link fields produces no warnings");
+            ctx.expect(res->build.link_dirs ==
+                           std::vector<std::string>{"/opt/sdk/lib", "third_party/lib", "vendor/lib"},
+                       "link_search and link_dirs merge in order into build.link_dirs");
+            ctx.expect(res->build.links ==
+                           std::vector<std::string>{"ssl", "crypto", ":libfoo.so", "pthread"},
+                       "links and link_libs merge in order into build.links");
+            ctx.expect(res->build.link_flags ==
+                           std::vector<std::string>{"-Wl,-rpath,$ORIGIN/lib", "-Wl,--as-needed"},
+                       "build.link_flags parsed");
+            ctx.expect(res->build.rpath, "build.rpath = true parsed");
+            ctx.expect(res->dev_profile.link_flags ==
+                           std::vector<std::string>{"-fsanitize=address"},
+                       "profile.dev.link_flags parsed");
+            ctx.expect(res->release_profile.link_flags ==
+                           std::vector<std::string>{"-Wl,--gc-sections", "-s"},
+                       "profile.release.link_flags parsed");
+        }
+
+        // Non-string-array values rejected
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[build]\nlink_search = \"/opt/lib\"\n")
+                        .has_value(),
+                   "non-array build.link_search rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[build]\nlink_dirs = [123]\n")
+                        .has_value(),
+                   "non-string build.link_dirs rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[build]\nlink_libs = \"ssl\"\n")
+                        .has_value(),
+                   "non-array build.link_libs rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[build]\nlink_flags = \"-Wl,-rpath\"\n")
+                        .has_value(),
+                   "non-array build.link_flags rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[build]\nrpath = \"yes\"\n")
+                        .has_value(),
+                   "non-bool build.rpath rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[profile.dev]\nlink_flags = \"-fsanitize=address\"\n")
+                        .has_value(),
+                   "non-array profile.dev.link_flags rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[profile.release]\nlink_flags = [42]\n")
+                        .has_value(),
+                   "non-string profile.release.link_flags rejected");
+    }
+
+    // 10. Unknown key / unknown section warnings (warn-only, never fail parsing)
+    {
+        const auto clean = argo::manifest::parse_manifest("[package]\n"
+                                                          "name = \"clean\"\n"
+                                                          "version = \"0.1.0\"\n"
+                                                          "[build]\n"
+                                                          "links = [\"m\"]\n"
+                                                          "[profile.dev]\n"
+                                                          "opt_level = 0\n"
+                                                          "[dependencies]\n"
+                                                          "foo = { version = \"^1.0\" }\n");
+        ctx.expect(clean.has_value(), "clean manifest parses");
+        if (clean) {
+            ctx.expect(clean->warnings.empty(), "clean manifest has zero warnings");
+        }
+
+        constexpr std::string_view kUnknowns =
+            "stray_top = true\n"
+            "\n"
+            "[package]\n"
+            "name = \"warn-app\"\n"
+            "version = \"0.1.0\"\n"
+            "authors = [\"Ada\"]\n"
+            "\n"
+            "[build]\n"
+            "linker_flags = [\"-s\"]\n"
+            "\n"
+            "[profile.dev]\n"
+            "strip = true\n"
+            "\n"
+            "[profile.custom]\n"
+            "opt_level = 2\n"
+            "\n"
+            "[dependencies]\n"
+            "foo = { version = \"^1.0\", bogus_opt = true }\n"
+            "\n"
+            "[mystery_section]\n"
+            "x = 1\n";
+
+        const auto res = argo::manifest::parse_manifest(kUnknowns);
+        ctx.expect(res.has_value(), "manifest with unknown keys still parses successfully");
+        if (res) {
+            const auto has_warning = [&res](std::string_view needle) {
+                return std::ranges::any_of(res->warnings, [needle](const std::string& w) {
+                    return w.find(needle) != std::string::npos;
+                });
+            };
+            ctx.expect(has_warning("unknown key 'stray_top' in Argo.toml"),
+                       "warns on unknown top-level scalar key");
+            ctx.expect(has_warning("unknown key 'mystery_section' in Argo.toml"),
+                       "warns on unknown top-level section");
+            ctx.expect(has_warning("unknown key 'package.authors' in Argo.toml"),
+                       "warns on unknown [package] key");
+            ctx.expect(has_warning("unknown key 'build.linker_flags' in Argo.toml"),
+                       "warns on unknown [build] key");
+            ctx.expect(has_warning("unknown key 'profile.dev.strip' in Argo.toml"),
+                       "warns on unknown [profile.dev] key");
+            ctx.expect(has_warning("unknown key 'profile.custom' in Argo.toml"),
+                       "warns on unknown [profile] sub-table");
+            ctx.expect(has_warning("unknown key 'dependencies.foo.bogus_opt' in Argo.toml"),
+                       "warns on unknown dependency table key");
+            ctx.expect_eq(res->warnings.size(), std::size_t{7}, "exact warning count == 7");
+        }
+    }
+
+    return ctx.summary();
+}

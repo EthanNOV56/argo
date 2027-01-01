@@ -1,0 +1,898 @@
+import std;
+import argo.test;
+import argo.build.ide;
+import argo.cli;
+import argo.cmd.scaffold;
+import argo.fs;
+import argo.toolchain;
+import argo.ui;
+
+int main() {
+    argo::test::Context ctx;
+    using argo::cli::AddCommand;
+    using argo::cli::BenchCommand;
+    using argo::cli::BuildCommand;
+    using argo::cli::CheckCommand;
+    using argo::cli::CleanCommand;
+    using argo::cli::ClippyCommand;
+    using argo::cli::CompdbCommand;
+    using argo::cli::CompletionsCommand;
+    using argo::cli::DenyCommand;
+    using argo::cli::DocCommand;
+    using argo::cli::DoctorCommand;
+    using argo::cli::FetchCommand;
+    using argo::cli::FixCommand;
+    using argo::cli::FmtCommand;
+    using argo::cli::FuzzCommand;
+    using argo::cli::HelpCommand;
+    using argo::cli::IdeCommand;
+    using argo::cli::MetadataCommand;
+    using argo::cli::find_external_subcommand;
+    using argo::cli::resolve_external_subcommand;
+    using argo::cli::InitCommand;
+    using argo::cli::InstallCommand;
+    using argo::cli::IrimCommand;
+    using argo::cli::NewCommand;
+    using argo::cli::parse_args;
+    using argo::cli::parse_invocation;
+    using argo::cli::PublishCommand;
+    using argo::cli::RemoveCommand;
+    using argo::cli::RunCommand;
+    using argo::cli::SearchCommand;
+    using argo::cli::TestCommand;
+    using argo::cli::TreeCommand;
+    using argo::cli::UninstallCommand;
+    using argo::cli::UpdateCommand;
+    using argo::cli::usage_text;
+    using argo::cli::VersionCommand;
+    using argo::cli::WatchCommand;
+    using argo::cli::YankCommand;
+    using argo::build::ide::IdeKind;
+    using argo::cmd::ProjectKind;
+    using argo::cmd::VcsKind;
+    using argo::toolchain::BuildProfile;
+    using argo::ui::ColorMode;
+    using argo::ui::Verbosity;
+
+    // 1. Help & Version invocations
+    {
+        const std::vector<std::string_view> empty;
+        const auto res = parse_args(empty);
+        ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res),
+                   "empty args -> HelpCommand");
+    }
+    for (const std::string_view flag : {"help", "-h", "--help"}) {
+        const std::array<std::string_view, 1> args{flag};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res),
+                   "help flag -> HelpCommand");
+    }
+    {
+        const std::array<std::string_view, 2> args{"help", "build"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res),
+                   "help <subcmd> -> HelpCommand");
+    }
+    for (const std::string_view flag : {"--version", "-V", "version"}) {
+        const std::array<std::string_view, 1> args{flag};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::holds_alternative<VersionCommand>(*res),
+                   "version flag -> VersionCommand");
+    }
+
+    // 2. Global options (before & after subcommand, --frozen implications, conflicts)
+    {
+        const std::array<std::string_view, 13> args{
+            "-v",       "--color=always", "--frozen",   "--toolchain", "gcc",
+            "--target", "aarch64-linux",  "--wrapper",  "sccache",     "build",
+            "-p",       "core",           "--workspace"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value(), "global options before & after subcommand succeed");
+        if (inv) {
+            ctx.expect(inv->global.verbosity == Verbosity::Verbose, "-v sets Verbose");
+            ctx.expect(inv->global.color == ColorMode::Always, "--color=always");
+            ctx.expect(inv->global.frozen && inv->global.locked && inv->global.offline,
+                       "--frozen implies --locked and --offline");
+            ctx.expect(inv->global.toolchain == std::optional<std::string>{"gcc"},
+                       "--toolchain gcc");
+            ctx.expect(inv->global.target == std::optional<std::string>{"aarch64-linux"},
+                       "--target");
+            ctx.expect(inv->global.wrapper == std::optional<std::string>{"sccache"}, "--wrapper");
+            ctx.expect_eq(inv->global.packages.size(), std::size_t{1}, "-p core");
+            ctx.expect(inv->global.workspace, "--workspace");
+            ctx.expect(std::holds_alternative<BuildCommand>(inv->command), "command is build");
+        }
+    }
+    {
+        const std::array<std::string_view, 6> args{"build", "-q", "--color", "never", "-p", "a"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value(), "global flags after subcommand succeed");
+        if (inv) {
+            ctx.expect(inv->global.verbosity == Verbosity::Quiet, "-q sets Quiet");
+            ctx.expect(inv->global.color == ColorMode::Never, "--color never");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"-q", "-v", "build"};
+        ctx.expect(!parse_invocation(args).has_value(), "rejects -q and -v together");
+    }
+    {
+        const std::array<std::string_view, 3> args{"--toolchain", "msvc", "build"};
+        ctx.expect(!parse_invocation(args).has_value(), "rejects invalid --toolchain");
+    }
+    {
+        const std::array<std::string_view, 2> args{"--color=neon", "build"};
+        ctx.expect(!parse_invocation(args).has_value(), "rejects invalid --color");
+    }
+
+    // 3. `new` and `init`
+    {
+        const std::array<std::string_view, 2> args{"new", "demo"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "new demo succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<NewCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->path == "demo" && cmd->kind == ProjectKind::Bin,
+                       "new demo defaults to Bin");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"new", "--lib", "my-lib"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "new --lib my-lib succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<NewCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->path == "my-lib" && cmd->kind == ProjectKind::Lib,
+                       "new --lib kind is Lib");
+        }
+    }
+    {
+        const std::array<std::string_view, 1> args{"new"};
+        ctx.expect(!parse_args(args).has_value(), "new without path fails");
+    }
+    {
+        const std::array<std::string_view, 4> args{"new", "demo", "--bin", "--lib"};
+        ctx.expect(!parse_args(args).has_value(), "new with both --bin and --lib fails");
+    }
+    {
+        const std::array<std::string_view, 1> args{"init"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "init succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<InitCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->path.empty() && cmd->kind == ProjectKind::Bin,
+                       "init defaults to cwd Bin");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"init", "my_dir", "--lib"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "init my_dir --lib succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<InitCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->path == "my_dir" && cmd->kind == ProjectKind::Lib,
+                       "init my_dir --lib");
+        }
+    }
+    {
+        const std::array<std::string_view, 7> args{"new",   "demo", "--vcs",      "none",
+                                                   "--ide", "zed",  "--no-compdb"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "new with --vcs --ide --no-compdb succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<NewCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->path == "demo" && cmd->vcs == VcsKind::None &&
+                           cmd->ide == IdeKind::Zed && cmd->no_compdb,
+                       "new parses --vcs none --ide zed --no-compdb");
+        }
+    }
+    {
+        const std::array<std::string_view, 4> args{"init", "--vcs=git", "--ide=vscode",
+                                                   "--no-compdb"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "init with --vcs=git --ide=vscode --no-compdb succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<InitCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->vcs == VcsKind::Git &&
+                           cmd->ide == IdeKind::VsCode && cmd->no_compdb,
+                       "init parses --vcs=git --ide=vscode --no-compdb");
+        }
+    }
+    {
+        const std::array<std::string_view, 4> args{"new", "demo", "--vcs", "svn"};
+        ctx.expect(!parse_args(args).has_value(), "new rejects invalid --vcs");
+    }
+    {
+        const std::array<std::string_view, 4> args{"new", "demo", "--ide", "notepad"};
+        ctx.expect(!parse_args(args).has_value(), "new rejects invalid --ide");
+    }
+    {
+        const std::array<std::string_view, 1> args{"ide"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "ide defaults to setup auto");
+        if (res) {
+            const auto* cmd = std::get_if<IdeCommand>(&*res);
+            ctx.expect(cmd != nullptr && !cmd->detect_only && cmd->ide == IdeKind::Auto &&
+                           !cmd->force && !cmd->no_compdb,
+                       "ide default fields");
+        }
+    }
+    {
+        const std::array<std::string_view, 7> args{"ide",   "setup",      "--ide",    "zed",
+                                                   "--force", "--no-compdb", "--release"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "ide setup with flags succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<IdeCommand>(&*res);
+            ctx.expect(cmd != nullptr && !cmd->detect_only && cmd->ide == IdeKind::Zed &&
+                           cmd->force && cmd->no_compdb && cmd->profile == BuildProfile::Release,
+                       "ide setup parses all flags");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"ide", "detect"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<IdeCommand>(*res).detect_only,
+                   "ide detect sets detect_only");
+    }
+    {
+        const std::array<std::string_view, 2> args{"ide", "bogus"};
+        ctx.expect(!parse_args(args).has_value(), "ide rejects unknown positional arg");
+    }
+
+    // 4. `build`, `run`, `check`, `clean`, `test`, `compdb`
+    {
+        const std::array<std::string_view, 11> args{"build",      "--release", "-j8",       "--bin",
+                                                    "cli",        "--bins",    "--example", "demo",
+                                                    "--examples", "--tests",   "--benches"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "build with all target flags succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<BuildCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->profile == BuildProfile::Release &&
+                           cmd->jobs == std::size_t{8} && cmd->bin == "cli" && cmd->bins &&
+                           cmd->example == "demo" && cmd->examples && cmd->tests && cmd->benches,
+                       "build parses all target flags");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"build", "--all-targets"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<BuildCommand>(*res).all_targets,
+                   "build --all-targets");
+    }
+    {
+        const std::array<std::string_view, 6> args{"run", "--example", "demo",
+                                                   "--",  "-q",        "--locked"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value(), "run --example demo -- -q --locked succeeds");
+        if (inv) {
+            ctx.expect(inv->global.verbosity == Verbosity::Normal && !inv->global.locked,
+                       "global flags after -- are passed to child, not parsed by argo");
+            const auto* cmd = std::get_if<RunCommand>(&inv->command);
+            ctx.expect(cmd != nullptr && cmd->example == "demo" && cmd->program_args.size() == 2 &&
+                           cmd->program_args[0] == "-q" && cmd->program_args[1] == "--locked",
+                       "run forwards args after -- verbatim");
+        }
+    }
+    {
+        const std::array<std::string_view, 5> args{"run", "--bin", "a", "--example", "b"};
+        ctx.expect(!parse_args(args).has_value(), "run rejects both --bin and --example");
+    }
+    {
+        const std::array<std::string_view, 3> args{"check", "--jobs", "2"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<CheckCommand>(*res).jobs == std::size_t{2},
+                   "check --jobs 2");
+    }
+    {
+        const std::array<std::string_view, 2> args{"clean", "-q"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value() && std::holds_alternative<CleanCommand>(inv->command) &&
+                       inv->global.verbosity == Verbosity::Quiet,
+                   "clean -q");
+    }
+    {
+        const std::array<std::string_view, 3> args{"test", "--jobs=6", "pool"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<TestCommand>(*res).jobs == std::size_t{6} &&
+                       std::get<TestCommand>(*res).filter == "pool",
+                   "test --jobs=6 pool");
+    }
+    {
+        const std::array<std::string_view, 3> args{"compdb", "--release", "-j2"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() &&
+                       std::get<CompdbCommand>(*res).profile == BuildProfile::Release &&
+                       std::get<CompdbCommand>(*res).jobs == std::size_t{2},
+                   "compdb --release -j2");
+    }
+
+    // 5. `install` & `uninstall`
+    {
+        const std::array<std::string_view, 10> args{
+            "install", "foo@1.2", "--git", "https://example.com/foo.git", "--tag", "v1.2", "--root",
+            "/opt",    "--force", "-j4"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "install with git + tag + force succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<InstallCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->package_spec == "foo@1.2" &&
+                           cmd->git == "https://example.com/foo.git" && cmd->tag == "v1.2" &&
+                           cmd->root == std::filesystem::path("/opt") && cmd->force &&
+                           cmd->jobs == std::size_t{4},
+                       "install fields match");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"install", "--list"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<InstallCommand>(*res).list, "install --list");
+    }
+    {
+        const std::array<std::string_view, 7> args{"install", "--git",    "u", "--tag",
+                                                   "t",       "--branch", "b"};
+        ctx.expect(!parse_args(args).has_value(), "install rejects >1 of --tag/--branch/--rev");
+    }
+    {
+        const std::array<std::string_view, 5> args{"install", "--path", ".", "--git", "u"};
+        ctx.expect(!parse_args(args).has_value(), "install rejects --path and --git");
+    }
+    {
+        const std::array<std::string_view, 5> args{"uninstall", "pkg-a", "pkg-b", "--root", "/opt"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "uninstall succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<UninstallCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->packages.size() == 2 &&
+                           cmd->root == std::filesystem::path("/opt"),
+                       "uninstall parses packages and root");
+        }
+    }
+    {
+        const std::array<std::string_view, 1> args{"uninstall"};
+        ctx.expect(!parse_args(args).has_value(), "uninstall without package fails");
+    }
+
+    // 6. `fmt`, `clippy`, `tree`
+    {
+        const std::array<std::string_view, 5> args{"fmt", "--check", "--", "--verbose", "-n"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "fmt --check -- ... succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<FmtCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->check && cmd->extra_args.size() == 2 &&
+                           cmd->extra_args[0] == "--verbose",
+                       "fmt parses --check and passthrough");
+        }
+    }
+    {
+        const std::array<std::string_view, 6> args{"clippy", "--release", "-j4",
+                                                   "--fix",  "--",        "-warnings-as-errors=*"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "clippy succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<ClippyCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->profile == BuildProfile::Release &&
+                           cmd->jobs == std::size_t{4} && cmd->fix && !cmd->deny_warnings &&
+                           cmd->extra_args.size() == 1 &&
+                           cmd->extra_args[0] == "-warnings-as-errors=*",
+                       "clippy parses profile, jobs, --fix, and passthrough");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"clippy", "--deny-warnings"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<ClippyCommand>(*res).deny_warnings,
+                   "clippy --deny-warnings sets deny_warnings");
+    }
+    {
+        const std::array<std::string_view, 3> args{"clippy", "-D", "warnings"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<ClippyCommand>(*res).deny_warnings,
+                   "clippy -D warnings sets deny_warnings");
+    }
+    {
+        const std::array<std::string_view, 2> args{"clippy", "-Dwarnings"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<ClippyCommand>(*res).deny_warnings,
+                   "clippy -Dwarnings sets deny_warnings");
+    }
+    {
+        const std::array<std::string_view, 3> args{"clippy", "--all-targets", "--deny-warnings"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "clippy --all-targets --deny-warnings succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<ClippyCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->all_targets && cmd->deny_warnings,
+                       "clippy parses --all-targets and --deny-warnings");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"clippy", "-D", "bogus"};
+        ctx.expect(!parse_args(args).has_value(), "clippy rejects invalid -D value");
+    }
+    {
+        const std::array<std::string_view, 6> args{"tree", "--modules", "--depth",
+                                                   "0",    "--dev",     "--build"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "tree succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<TreeCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->modules && cmd->max_depth == std::size_t{0} &&
+                           cmd->dev && cmd->build,
+                       "tree parses --modules, --depth 0, --dev, --build");
+        }
+    }
+
+    // 7. `add`, `remove`, `update`
+    {
+        const std::array<std::string_view, 5> args{"add", "--path", "../util", "--dev",
+                                                   "--dry-run"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "add --path without spec succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<AddCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->spec.empty() &&
+                           cmd->path == std::filesystem::path("../util") && cmd->dev &&
+                           cmd->dry_run,
+                       "add --path allows omitted spec");
+        }
+    }
+    {
+        const std::array<std::string_view, 7> args{"add",      "serde@^1.0", "--registry", "local",
+                                                   "--rename", "my_serde",   "--build"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "add registry dep succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<AddCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->spec == "serde@^1.0" && cmd->registry == "local" &&
+                           cmd->rename == "my_serde" && cmd->build,
+                       "add parses spec, registry, rename, --build");
+        }
+    }
+    {
+        const std::array<std::string_view, 4> args{"add", "foo", "--dev", "--build"};
+        ctx.expect(!parse_args(args).has_value(), "add rejects --dev and --build");
+    }
+    {
+        const std::array<std::string_view, 8> args{"add",   "foo", "--git", "u",
+                                                   "--tag", "v1",  "--rev", "abc"};
+        ctx.expect(!parse_args(args).has_value(), "add rejects --tag and --rev");
+    }
+    {
+        const std::array<std::string_view, 1> args{"add"};
+        ctx.expect(!parse_args(args).has_value(), "add without spec or --path fails");
+    }
+    {
+        const std::array<std::string_view, 5> args{"remove", "a", "b", "--dev", "--dry-run"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<RemoveCommand>(*res).names.size() == 2 &&
+                       std::get<RemoveCommand>(*res).dev && std::get<RemoveCommand>(*res).dry_run,
+                   "remove parses multiple names and flags");
+    }
+    {
+        const std::array<std::string_view, 4> args{"remove", "a", "--dev", "--build"};
+        ctx.expect(!parse_args(args).has_value(), "remove rejects --dev and --build");
+    }
+    {
+        const std::array<std::string_view, 6> args{"update",    "-p",    "foo",
+                                                   "--precise", "1.2.3", "--dry-run"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value(), "update succeeds");
+        if (inv) {
+            ctx.expect_eq(inv->global.packages.size(), std::size_t{1}, "update -p captured");
+            const auto* cmd = std::get_if<UpdateCommand>(&inv->command);
+            ctx.expect(cmd != nullptr && cmd->precise == "1.2.3" && cmd->dry_run,
+                       "update parses --precise and --dry-run");
+        }
+    }
+
+    // 8. `bench`, `publish`, `search`, `yank`
+    {
+        const std::array<std::string_view, 6> args{"bench", "-j4", "parse", "--", "--iters", "100"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "bench succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<BenchCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->jobs == std::size_t{4} && cmd->filter == "parse" &&
+                           cmd->bench_args.size() == 2 && cmd->bench_args[1] == "100",
+                       "bench parses jobs, filter, and passthrough");
+        }
+    }
+    {
+        const std::array<std::string_view, 6> args{"publish",   "--registry",    "local",
+                                                   "--dry-run", "--allow-dirty", "--no-verify"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "publish succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<PublishCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->registry == "local" && cmd->dry_run &&
+                           cmd->allow_dirty && cmd->no_verify,
+                       "publish parses all flags");
+        }
+    }
+    {
+        const std::array<std::string_view, 6> args{"search", "semver",  "--registry",
+                                                   "local",  "--limit", "5"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "search succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<SearchCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->query == "semver" && cmd->registry == "local" &&
+                           cmd->limit == std::size_t{5},
+                       "search parses query, registry, and limit");
+        }
+    }
+    {
+        const std::array<std::string_view, 4> args{"search", "foo", "--limit", "0"};
+        ctx.expect(!parse_args(args).has_value(), "search rejects --limit 0");
+    }
+    {
+        const std::array<std::string_view, 7> args{"yank",       "--version", "1.0.0",    "--undo",
+                                                   "--registry", "local",     "argo-json"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "yank succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<YankCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->package == "argo-json" && cmd->version == "1.0.0" &&
+                           cmd->undo && cmd->registry == "local",
+                       "yank parses --version, --undo, --registry, and package");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"yank", "argo-json"};
+        ctx.expect(!parse_args(args).has_value(), "yank without --version fails");
+    }
+
+    // 9. `deny` & `irim` (Slice 22)
+    {
+        const std::array<std::string_view, 4> args{"deny", "check", "licenses", "advisories"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "deny check licenses advisories succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<DenyCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->categories.size() == 2 &&
+                           cmd->categories[0] == "licenses" && cmd->categories[1] == "advisories",
+                       "deny parses categories after optional 'check'");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"deny", "bogus"};
+        ctx.expect(!parse_args(args).has_value(), "deny rejects unknown category");
+    }
+    {
+        const std::array<std::string_view, 4> args{"irim", "-j4", "--asan-only", "pool"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "irim succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<IrimCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->jobs == std::size_t{4} && cmd->asan_only &&
+                           !cmd->tsan_only && cmd->filter == "pool",
+                       "irim parses jobs, --asan-only, filter");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"irim", "--asan-only", "--tsan-only"};
+        ctx.expect(!parse_args(args).has_value(), "irim rejects both --asan-only and --tsan-only");
+    }
+
+    // 10. Unknown subcommand
+    {
+        const std::array<std::string_view, 1> args{"wat"};
+        ctx.expect(!parse_args(args).has_value(), "unknown subcommand fails");
+    }
+
+    // 11. v0.3-v0.5 global flags: features, CAS, PGO, and build --timings
+    {
+        const std::array<std::string_view, 10> args{"-F",
+                                                    "simd,json",
+                                                    "--features",
+                                                    "tls crypto",
+                                                    "--features=extra",
+                                                    "--all-features",
+                                                    "--no-default-features",
+                                                    "--cas",
+                                                    "build",
+                                                    "--timings"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value(), "features + --cas + build --timings succeed");
+        if (inv) {
+            ctx.expect_eq(inv->global.features.size(), std::size_t{5},
+                          "features split across comma, space, and repeats");
+            if (inv->global.features.size() == 5) {
+                ctx.expect_eq(inv->global.features[0], std::string("simd"), "feat 0");
+                ctx.expect_eq(inv->global.features[1], std::string("json"), "feat 1");
+                ctx.expect_eq(inv->global.features[2], std::string("tls"), "feat 2");
+                ctx.expect_eq(inv->global.features[3], std::string("crypto"), "feat 3");
+                ctx.expect_eq(inv->global.features[4], std::string("extra"), "feat 4");
+            }
+            ctx.expect(inv->global.all_features, "--all-features parsed");
+            ctx.expect(inv->global.no_default_features, "--no-default-features parsed");
+            ctx.expect(inv->global.cas == std::optional<bool>{true}, "--cas sets true");
+            const auto* b = std::get_if<BuildCommand>(&inv->command);
+            ctx.expect(b != nullptr && b->timings, "build --timings sets timings=true");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"--no-cas", "build"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value() && inv->global.cas == std::optional<bool>{false},
+                   "--no-cas sets false");
+    }
+    {
+        const std::array<std::string_view, 3> args{"--cas", "--no-cas", "build"};
+        ctx.expect(!parse_invocation(args).has_value(), "rejects --cas and --no-cas together");
+    }
+    {
+        const std::array<std::string_view, 3> args{"build", "--no-cas", "--cas"};
+        ctx.expect(!parse_invocation(args).has_value(), "rejects --no-cas and --cas after subcmd");
+    }
+    {
+        const std::array<std::string_view, 3> args{"--features", " , ", "build"};
+        ctx.expect(!parse_invocation(args).has_value(), "rejects separator-only --features");
+    }
+    {
+        const std::array<std::string_view, 2> args{"--pgo-generate", "build"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value() && inv->global.pgo_generate && !inv->global.pgo_use.has_value(),
+                   "--pgo-generate parsed");
+    }
+    {
+        const std::array<std::string_view, 3> args{"build", "--pgo-use", "target/pgo.profdata"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value() && !inv->global.pgo_generate &&
+                       inv->global.pgo_use == std::filesystem::path("target/pgo.profdata"),
+                   "--pgo-use <path> parsed");
+    }
+    {
+        const std::array<std::string_view, 2> args{"build", "--pgo-use=pgo/dir"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value() && inv->global.pgo_use == std::filesystem::path("pgo/dir"),
+                   "--pgo-use=<path> parsed");
+    }
+    {
+        const std::array<std::string_view, 4> args{"--pgo-generate", "--pgo-use", "pgo", "build"};
+        ctx.expect(!parse_invocation(args).has_value(),
+                   "rejects --pgo-generate and --pgo-use together");
+    }
+    {
+        const std::array<std::string_view, 3> args{"--pgo-use=pgo", "--pgo-generate", "build"};
+        ctx.expect(!parse_invocation(args).has_value(),
+                   "rejects --pgo-use and --pgo-generate in reverse order");
+    }
+
+    // 12. `doctor`, `fix`, `watch`, `completions`, `doc`
+    {
+        const std::array<std::string_view, 2> args{"doctor", "-v"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value() && std::holds_alternative<DoctorCommand>(inv->command) &&
+                       inv->global.verbosity == Verbosity::Verbose,
+                   "doctor -v succeeds");
+    }
+    {
+        const std::array<std::string_view, 2> args{"doctor", "extra"};
+        ctx.expect(!parse_args(args).has_value(), "doctor rejects unexpected argument");
+    }
+    {
+        const std::array<std::string_view, 7> args{"fix", "--allow-dirty",       "--dry-run", "-j4",
+                                                   "--",  "-checks=modernize-*", "--quiet"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "fix with all options + passthrough succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<FixCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->allow_dirty && cmd->dry_run &&
+                           cmd->jobs == std::size_t{4} && cmd->extra_args.size() == 2 &&
+                           cmd->extra_args[0] == "-checks=modernize-*" &&
+                           cmd->extra_args[1] == "--quiet",
+                       "fix fields match");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"fix", "--bogus"};
+        ctx.expect(!parse_args(args).has_value(), "fix rejects unknown option");
+    }
+    {
+        const std::array<std::string_view, 1> args{"watch"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "watch defaults succeed");
+        if (res) {
+            const auto* cmd = std::get_if<WatchCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->subaction == "check" &&
+                           cmd->debounce_ms == std::size_t{150} && !cmd->once &&
+                           !cmd->jobs.has_value() && cmd->profile == BuildProfile::Debug,
+                       "watch defaults match");
+        }
+    }
+    {
+        const std::array<std::string_view, 8> args{"watch", "-x",     "test",      "--debounce",
+                                                   "250",   "--once", "--release", "-j6"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "watch with all options succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<WatchCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->subaction == "test" &&
+                           cmd->debounce_ms == std::size_t{250} && cmd->once &&
+                           cmd->profile == BuildProfile::Release && cmd->jobs == std::size_t{6},
+                       "watch options match");
+        }
+    }
+    for (const std::string_view sub : {"check", "test", "build", "clippy", "fmt"}) {
+        const std::array<std::string_view, 3> args{"watch", "-x", sub};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<WatchCommand>(*res).subaction == sub,
+                   "watch accepts valid -x subaction");
+    }
+    {
+        const std::array<std::string_view, 3> args{"watch", "-x", "publish"};
+        ctx.expect(!parse_args(args).has_value(), "watch rejects invalid -x subaction");
+    }
+    {
+        const std::array<std::string_view, 3> args{"watch", "--debounce", "0"};
+        ctx.expect(!parse_args(args).has_value(), "watch rejects --debounce 0");
+    }
+    for (const std::string_view sh : {"bash", "zsh", "fish"}) {
+        const std::array<std::string_view, 2> args{"completions", sh};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<CompletionsCommand>(*res).shell == sh,
+                   "completions accepts valid shell");
+    }
+    {
+        const std::array<std::string_view, 1> args{"completions"};
+        ctx.expect(!parse_args(args).has_value(), "completions rejects missing shell");
+    }
+    {
+        const std::array<std::string_view, 2> args{"completions", "powershell"};
+        ctx.expect(!parse_args(args).has_value(), "completions rejects unsupported shell");
+    }
+    {
+        const std::array<std::string_view, 3> args{"completions", "bash", "zsh"};
+        ctx.expect(!parse_args(args).has_value(), "completions rejects extra positional arg");
+    }
+    {
+        const std::array<std::string_view, 5> args{
+            "doc", "--output", "out/docs", "--open", "-F",
+        };
+        ctx.expect(!parse_args(args).has_value(), "doc rejects dangling -F");
+    }
+    {
+        const std::array<std::string_view, 6> args{"doc",    "--output", "out/docs",
+                                                   "--open", "-F",       "simd"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value(), "doc --output --open -F simd succeeds");
+        if (inv) {
+            const auto* cmd = std::get_if<DocCommand>(&inv->command);
+            ctx.expect(cmd != nullptr && cmd->output == std::filesystem::path("out/docs") &&
+                           cmd->open && inv->global.features.size() == 1 &&
+                           inv->global.features[0] == "simd",
+                       "doc options and global features parsed");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"doc", "--output=target/my-doc"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() &&
+                       std::get<DocCommand>(*res).output ==
+                           std::filesystem::path("target/my-doc") &&
+                       !std::get<DocCommand>(*res).open,
+                   "doc --output=<dir> parsed");
+    }
+    {
+        const std::array<std::string_view, 7> args{"add",           "nlohmann/json",
+                                                   "--tag",         "v3.11.3",
+                                                   "--include-dir", "include",
+                                                   "--rpath"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "add owner/repo --tag --include-dir --rpath succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<AddCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->spec == "nlohmann/json" && cmd->tag == "v3.11.3" &&
+                           cmd->include_dirs == std::vector<std::string>{"include"} && cmd->rpath,
+                       "add parses GitHub shorthand + tag + bare metadata");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"add", "--git",
+                                                   "https://github.com/nlohmann/json.git"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<AddCommand>(*res).spec.empty() &&
+                       std::get<AddCommand>(*res).git == "https://github.com/nlohmann/json.git",
+                   "add --git <url> succeeds without explicit name");
+    }
+    {
+        const std::array<std::string_view, 3> args{"add", "--xrepo", "fmt 11.x"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<AddCommand>(*res).xrepo &&
+                       std::get<AddCommand>(*res).spec == "fmt 11.x",
+                   "add --xrepo parses cleanly");
+    }
+    {
+        const std::array<std::string_view, 3> args{"add", "--sys", "openssl"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<AddCommand>(*res).pkg_config &&
+                       std::get<AddCommand>(*res).spec == "openssl",
+                   "add --sys aliases --pkg-config");
+    }
+    {
+        const std::array<std::string_view, 3> args{"remove", "--xrepo", "zlib"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<RemoveCommand>(*res).xrepo &&
+                       std::get<RemoveCommand>(*res).names == std::vector<std::string>{"zlib"},
+                   "remove --xrepo parses cleanly");
+    }
+    {
+        const std::array<std::string_view, 8> args{"fuzz",       "run",        "fuzz_toml",
+                                                   "--max-time", "30",         "--runs",
+                                                   "500",        "--build-only"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "fuzz run fuzz_toml --max-time 30 --runs 500 --build-only ok");
+        if (res) {
+            const auto* cmd = std::get_if<FuzzCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->target == "fuzz_toml" &&
+                           cmd->max_total_time == std::size_t{30} &&
+                           cmd->runs == std::size_t{500} && cmd->build_only && !cmd->list_only,
+                       "fuzz options parsed accurately");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"fuzz", "list"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<FuzzCommand>(*res).list_only,
+                   "fuzz list sets list_only");
+    }
+    {
+        const std::array<std::string_view, 2> args{"fetch", "--offline"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value() && std::holds_alternative<FetchCommand>(inv->command) &&
+                       inv->global.offline,
+                   "fetch --offline parsed");
+    }
+    {
+        const std::array<std::string_view, 4> args{"metadata", "--no-deps", "--format-version",
+                                                   "1"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<MetadataCommand>(*res).no_deps &&
+                       std::get<MetadataCommand>(*res).format_version == 1,
+                   "metadata --no-deps --format-version 1 parsed");
+    }
+    {
+        // External `argo-<subcmd>` discovery in custom PATH
+        auto tmp = argo::test::TempDir::create("ext_subcmd");
+        ctx.expect(tmp.has_value(), "TempDir created for external subcommand test");
+        if (tmp) {
+            const auto plugin = tmp->path() / "argo-hello";
+            ctx.expect(argo::fs::write_text_file(plugin, "#!/bin/sh\necho hi\n").has_value(),
+                       "wrote argo-hello script");
+            std::error_code ec;
+            std::filesystem::permissions(plugin, std::filesystem::perms::owner_all, ec);
+            ctx.expect(!ec, "chmod +x argo-hello");
+
+            const std::array<std::string_view, 3> args{"hello", "--flag", "42"};
+            const auto ext = resolve_external_subcommand(args, tmp->path().string());
+            ctx.expect(ext.has_value() && ext->name == "hello" && ext->executable == plugin &&
+                           ext->forwarded_args == std::vector<std::string>{"--flag", "42"},
+                       "resolve_external_subcommand locates argo-hello and forwards args");
+
+            // Traversal / invalid names rejected
+            ctx.expect(!find_external_subcommand("../evil", tmp->path().string()).has_value(),
+                       "rejects path traversal in external subcommand");
+        }
+    }
+    {
+        const auto help = usage_text();
+        ctx.expect(help.find("--features") != std::string_view::npos &&
+                       help.find("--cas") != std::string_view::npos &&
+                       help.find("--pgo-use") != std::string_view::npos &&
+                       help.find("doctor") != std::string_view::npos &&
+                       help.find("ide") != std::string_view::npos &&
+                       help.find("--vcs") != std::string_view::npos &&
+                       help.find("--ide") != std::string_view::npos &&
+                       help.find("fix") != std::string_view::npos &&
+                       help.find("watch") != std::string_view::npos &&
+                       help.find("completions") != std::string_view::npos &&
+                       help.find("doc") != std::string_view::npos,
+                   "usage_text documents all new flags and subcommands");
+    }
+
+    return ctx.summary();
+}

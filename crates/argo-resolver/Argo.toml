@@ -1,0 +1,14 @@
+[package]
+name = "argo-resolver"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+description = "PubGrub CDCL dependency solver, Git source cache, and sharded Git Index Registry client for Argo"
+
+[build]
+flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type"]
+
+[dependencies]
+argo-core = { workspace = true }
+argo-toml = { workspace = true }
+argo-semver = { workspace = true }
