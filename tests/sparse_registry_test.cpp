@@ -2,7 +2,7 @@ import std;
 import argo.test;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.sha256;
 import argo.semver;
 import argo.pubgrub;
@@ -12,7 +12,7 @@ import argo.sparse_registry;
 namespace {
 
 using argo::process::CommandSpec;
-using argo::process::PosixProcessRunner;
+using argo::process::NativeProcessRunner;
 using argo::process::ProcessResult;
 using argo::process::ProcessRunner;
 using argo::pubgrub::Dependency;
@@ -342,7 +342,7 @@ void test_e2e_sparse_file_pubgrub_and_verified_tarball_fetch(argo::test::Context
         return;
     }
 
-    PosixProcessRunner runner;
+    NativeProcessRunner runner;
     const auto index_dir = tmp->path() / "sparse_index";
     const auto dl_dir = tmp->path() / "tarballs";
     const auto cache_root = tmp->path() / "cache";
@@ -526,7 +526,7 @@ void test_sparse_registry_prerelease_gating(argo::test::Context& ctx) {
         return;
     }
 
-    PosixProcessRunner runner;
+    NativeProcessRunner runner;
     const auto index_dir = tmp->path() / "sparse_index";
     const auto cache_root = tmp->path() / "cache";
     ctx.expect(argo::fs::create_directories(index_dir).has_value(), "mkdir sparse_index");

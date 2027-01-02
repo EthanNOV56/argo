@@ -2,13 +2,13 @@
 
 **Argo** is built around a focused thesis: **a safety-first, module-native C++23 build system** with Cargo-grade ergonomics, sound incremental builds, and zero third-party C++ runtime dependencies.
 
-This roadmap outlines Argo's near-term priorities on Linux/macOS and a concrete, phased plan for expanding first-class toolchain and Windows platform support.
+This roadmap outlines Argo's current capabilities across Linux, Windows, and macOS alongside remaining toolchain and ecosystem milestones.
 
 ---
 
-## Current Focus (`v0.1.x` — Linux / macOS with Clang 21+)
+## Current Focus (`v0.1.x` — Linux, Windows & macOS)
 
-Argo's primary production target today is Linux (`x86_64` / `aarch64`) and macOS with Clang 21+ (`libc++` + `lld`). Active work in `v0.1.x` focuses on deepening module developer experience, incremental soundness, and built-in safety/performance guardrails:
+Argo supports **Linux** (`x86_64` / `aarch64` with Clang 21+ `libc++` + `lld`), **Windows** (`x86_64` / `aarch64` with native MSVC `cl.exe`, Clang MSVC ABI, and `clang-cl`), and **macOS** (Homebrew LLVM). Active work in `v0.1.x` focuses on deepening module developer experience, incremental soundness, and built-in safety/performance guardrails:
 
 - **Multi-Edition C++ Support (`11` / `14` / `17` / `20` / `23` / `26`, default `23`)**
   - Delivered per-package `[package].edition` (and `[workspace.package].edition`) selection plus `argo new`/`argo init --edition <ver>` scaffolding across C++11–C++26, automatically gating module scanning and `import std;` by edition while supporting mixed-edition workspaces (e.g., C++23 applications linking C++11/14/17 header+source crates).
@@ -40,52 +40,47 @@ Argo's architecture isolates compiler-specific behavior behind the `Toolchain` i
 
 ---
 
-### Phase 2 — Windows Portability Layer + Clang/LLVM (`clang++` / `clang-cl`)
+### Phase 2 — Windows Portability Layer + Clang/LLVM (`clang++` / `clang-cl`) — **Core Delivered**
 
-> **Recommended first Windows milestone**: Bringing up Windows on Clang/LLVM (`clang++` / `clang-cl`) isolates the OS portability layer from MSVC compiler-driver differences and reuses ~80% of Argo's existing module, depfile, CAS, and `clangd` LSP logic.
+> **Status**: The Win32 OS portability layer, Windows artifact/`@rsp`/path pipeline, pure C++23 `.tar.gz` packager, Windows Clang (`clang++` MSVC ABI) & `clang-cl` backends, PowerShell completions, and full 57-test Windows CTest + self-hosting suite are **delivered**. See [`docs/architecture/windows-adaptation-architecture.md`](docs/architecture/windows-adaptation-architecture.md).
 
-**1. OS Abstraction Boundary (`crates/argo-core/src/`)**
+**Delivered**
+- **Win32 OS Abstraction Boundary (`crates/argo-core/src/`)**:
+  - `win32_process.cppm` (`argo.process.native`): `CreateProcessW` with quoted escaping, dual-pipe stdout/stderr capture, Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), `PATH` runtime DLL search-path injection, and `CREATE_SUSPENDED` + `SetProcessAffinityMask` for `argo bench --pin`.
+  - `win32_watch.cppm` (`argo.watch`): overlapped `ReadDirectoryChangesW` debounced recursive watcher for `argo watch`.
+  - `ui.cppm` & `fs.cppm`: UTF-8 console & Virtual Terminal activation (`ENABLE_VIRTUAL_TERMINAL_PROCESSING`), `LockFileEx` target-dir locking, and `.old` running-executable self-upgrade in `argo install`.
+- **Windows Artifacts, Response Files & Portability**:
+  - `.exe`, `.lib`, and `.dll` naming across planner, linker, installer, test/bench/example runners, and `argo.cc` (`cc_helper.cppm` with `--config` for multi-config CMake generators).
+  - Automatic UTF-8 `@rsp` response-file spilling above Windows' 32 KiB command-line limit and drive-letter-safe Makefile `.d` depfile parsing.
+  - Pure ISO C++23 deterministic `ustar` + RFC 1952 `.gz` packager (zero external `tar`/`gzip` during `argo publish`), drive-letter traversal hardening, and `file:///C:/...` URL normalization.
+  - Windows-adapted `ClangToolchain` (`clang++.exe` MSVC ABI) and `ClangClToolchain` (`clang-cl.exe`), Windows `pkg-config`/`xrepo` handling, and `argo completions powershell`.
 
-Only four POSIX-dependent modules currently sit between Argo and native Windows execution:
-
-| Existing Module | Current POSIX Mechanism | Windows Target Implementation |
-| :--- | :--- | :--- |
-| `crates/argo-core/src/posix_process.cppm` & `process.cppm` | `fork`/`execvp`, `pipe`, `waitpid`, `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`, `sched_setaffinity` | Win32 `CreateProcessW` with quoted argument escaping, anonymous pipes for stdout/stderr capture, **Job Objects** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for deterministic process-tree cleanup, `PATH` runtime DLL search-path injection, and `SetThreadAffinityMask` for `argo bench --pin`. |
-| `crates/argo-core/src/posix_watch.cppm` | Linux `inotify` / POSIX polling fallback | Win32 `ReadDirectoryChangesW` (overlapped I/O with debounced recursive watch) for `argo watch`. |
-| `crates/argo-core/src/ui.cppm` | POSIX `isatty` / ANSI escape assumptions | Win32 console detection (`GetConsoleMode`) and Virtual Terminal activation (`SetConsoleMode` with `ENABLE_VIRTUAL_TERMINAL_PROCESSING`). |
-
-**2. Windows Artifact & Command-Line Conventions**
-- **Executable & Library Suffixes**: Support `.exe` binaries, `.lib` static archives and import libraries, and `.dll` shared libraries (`[lib] crate-type = ["staticlib", "cdylib"]`) across the planner, linker, installer (`argo install`), and test/bench/example runners.
-- **Response Files (`@file`)**: Automatically emit UTF-8 `@rsp` files for compiler and linker invocations approaching Windows' 32 KiB `CreateProcessW` command-line limit.
-- **Path Normalization**: Handle drive letters, `\` vs `/` canonicalization in depfiles / `.scan_cache` / `compile_commands.json`, and case-insensitive path comparisons for incremental staleness checks.
-
-**3. Windows Third-Party Dependency Bridges**
-- First-class **`vcpkg`** and **`xrepo`** integration resolving Windows `.lib` import/static archives, include roots, preprocessor defines, and runtime `.dll` staging/copying alongside executables.
+**Remaining Follow-Up**
+- **First-Class `vcpkg` Integration**: Manifest/triplet integration resolving Windows `.lib` import/static archives, include roots, preprocessor defines, and automatic runtime `.dll` staging alongside executables.
 
 ---
 
-### Phase 3 — Native MSVC (`cl.exe` / `link.exe` / `lib.exe`) Toolchain
+### Phase 3 — Native MSVC (`cl.exe` / `link.exe` / `lib.exe`) Toolchain — **Core Delivered**
 
-Once the Phase 2 Windows portability layer is in place, native MSVC support adds a third compiler backend cleanly alongside `ClangToolchain` and `GccToolchain`:
+> **Status**: Native MSVC (`MsvcToolchain`), zero-setup Visual Studio / Windows SDK discovery (`vs_env.cppm`), cross-platform `[target.'cfg(...)'.*]` manifests, `[profile.*].crt`, cross-backend `[lints.cxx]` translation, full 57-test dual-backend CTest, Windows self-hosting (`argo build --release`), and `windows-latest` GitHub Actions CI are **delivered**.
 
-- **Toolchain Implementation & Discovery**
-  - Implement `MsvcToolchain : public Toolchain` (`crates/argo-compiler/src/msvc_toolchain.cppm`).
-  - Discover Visual Studio / Build Tools installations via `vswhere.exe` (locating `cl.exe`, `link.exe`, `lib.exe`, and `VC/Tools/MSVC/<ver>/modules/std.ixx`), importing or caching the target `INCLUDE`, `LIB`, and `PATH` environment without requiring a pre-activated Developer Command Prompt.
-- **Native C++23 Module & Header Dependency Pipeline**
-  - **Module Scanning**: Invoke `cl.exe /scanDependencies <file.json>` and feed the resulting P1689R5 JSON directly into Argo's existing P1689R5 module graph builder.
-  - **BMI Compilation & Consumption**: Compile `std.ixx` and user module interfaces with `/interface /ifcOutput <mod>.ifc` and pass transitive dependencies via `/reference <mod>=<path>.ifc`, preserving Early-Cutoff restat on `.ifc` outputs.
-  - **Header Dependency Tracking**: Emit `/sourceDependencies <obj>.dep.json` and add a JSON header-dependency parser alongside Argo's existing Makefile `.d` parser for incremental invalidation across `src/`, `tests/`, `benches/`, and `examples/`.
-- **Flag, Lint & CRT Translation Layer**
-  - Map `[package].edition` (`11`/`14`/`17`/`20`/`23`/`26`) to MSVC `/std:c++*` flags (`/std:c++14`, `/std:c++17`, `/std:c++20`, `/std:c++23preview` / `/std:c++latest`).
-  - Translate portable `[lints]` presets and common `[profile.*]` settings to MSVC flags (`/W4`, `/external:I`, `/external:W0`, `/O2`, `/Zi`, `/permissive-`, `/WX`).
-  - Enforce CRT linkage consistency across workspace crates and native C/C++ dependencies (`/MD` vs `/MDd` vs `/MT`).
-  - Support target-gated `[profile]` and `[build]` flag sections in `Argo.toml` so cross-platform projects can express compiler-specific tuning cleanly without breaking portability.
-- **Windows CI & Release Distribution**
-  - Add GitHub Actions Windows runners (`windows-latest`) executing the full unit + E2E test suite for both `clang-cl` and native MSVC.
-  - Publish prebuilt `x86_64-pc-windows-msvc` release archives alongside Linux releases.
+**Delivered**
+- **Toolchain Implementation & Zero-Setup Discovery**:
+  - `MsvcToolchain : public Toolchain` (`crates/argo-compiler/src/msvc_toolchain.cppm`) paired with `vs_env.cppm` (`vswhere.exe` discovery + atomic cached `{PATH, INCLUDE, LIB}` snapshots under `%LOCALAPPDATA%\argo\cache\vs_env\`), running cleanly from plain non-Developer shells as well as activated Developer Command Prompts.
+- **Native C++23 Module & Header Dependency Pipeline**:
+  - P1689R5 preprocessor-aware scanning via `cl.exe /scanDependencies`.
+  - `std.ixx` and user module interface/partition compilation via `/interface` / `/internalPartition` + `/ifcOutput` + `/reference` with Early-Cutoff `.ifc` commits.
+  - Header dependency tracking via `/sourceDependencies <obj>.dep.json` (`parse_msvc_depfile_json`).
+- **Flag, Lint, CRT & Cross-Platform Manifest Layer**:
+  - `[package].edition` mapping (`/std:c++14`..`/std:c++23preview`/`/std:c++latest` with automatic `/std:c++23preview` probing), portable `[lints.cxx]` translation (`LintBackend::Msvc`), workspace-consistent `[profile.*].crt` (`/MD`/`/MDd`/`/MT`/`/MTd`), Cargo-style `[target.'cfg(...)'.*]` manifest sections, and `clangd`-compatible `compdb` sanitization.
+- **Windows CI & Self-Hosting**:
+  - GitHub Actions `windows-latest` jobs (`windows-msvc` and `windows-clang`) running all 57 CTest suites, native Windows self-hosting (`argo build --release`), and end-to-end `argo new`/`build`/`run` smoke verification.
+
+**Remaining Follow-Up**
+- **Windows Release Distribution**: Extend `.github/workflows/release.yml` to publish prebuilt `x86_64-pc-windows-msvc` release archives alongside Linux releases.
 
 ---
 
 ## Contributing
 
-Platform and toolchain contributions—especially around Phase 1 (GCC 15+ CI & P1689R5 scanning) and Phase 2–3 (Windows portability & MSVC)—are welcome. See the design documents linked in [`README.md`](README.md#design-documentation) for subsystem architecture, specifications, and build-engine invariants.
+Platform and toolchain contributions—especially around Phase 1 (GCC 15+ CI & P1689R5 scanning), `vcpkg` integration, and Windows release packaging—are welcome. See the design documents linked in [`README.md`](README.md#design-documentation) for subsystem architecture, specifications, and build-engine invariants.

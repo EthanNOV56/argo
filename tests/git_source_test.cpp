@@ -2,7 +2,7 @@ import std;
 import argo.test;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.git_source;
 
 namespace {
@@ -12,7 +12,7 @@ using argo::git_source::GitSpec;
 using argo::git_source::resolve_cache_root;
 using argo::git_source::sanitize_cache_name;
 using argo::process::CommandSpec;
-using argo::process::PosixProcessRunner;
+using argo::process::NativeProcessRunner;
 using argo::process::ProcessResult;
 using argo::process::ProcessRunner;
 
@@ -37,7 +37,7 @@ class MockGitRunner final : public ProcessRunner {
 };
 
 void run_git_ok(const std::filesystem::path& dir, std::vector<std::string> args,
-                PosixProcessRunner& runner) {
+                NativeProcessRunner& runner) {
     CommandSpec cmd;
     cmd.args = std::move(args);
     cmd.working_dir = dir;
@@ -58,7 +58,7 @@ void run_git_ok(const std::filesystem::path& dir, std::vector<std::string> args,
 }
 
 [[nodiscard]] std::string git_head_sha(const std::filesystem::path& dir,
-                                       PosixProcessRunner& runner) {
+                                       NativeProcessRunner& runner) {
     CommandSpec cmd;
     cmd.args = {"git", "rev-parse", "HEAD"};
     cmd.working_dir = dir;
@@ -239,7 +239,7 @@ void test_real_local_git_repository(argo::test::Context& ctx) {
         return;
     }
 
-    PosixProcessRunner runner;
+    NativeProcessRunner runner;
     const auto origin = tmp->path() / "origin_repo";
     const auto cache = tmp->path() / "cache";
     ctx.expect(argo::fs::create_directories(origin).has_value(), "mkdir origin");

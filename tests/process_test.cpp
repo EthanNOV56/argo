@@ -15,9 +15,6 @@ import std;
 import argo.test;
 import argo.process;
 import argo.process.native;
-import argo.process.posix;
-
-static_assert(std::is_same_v<argo::process::PosixProcessRunner, argo::process::NativeProcessRunner>);
 
 namespace {
 

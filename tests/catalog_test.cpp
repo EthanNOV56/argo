@@ -6,7 +6,7 @@ import std;
 import argo.test;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.build.catalog;
 
 namespace {
@@ -229,7 +229,7 @@ int main() {
         auto tmp = argo::test::TempDir::create("catalog_live_git");
         ctx.expect(tmp.has_value(), "TempDir created for live git ls-remote");
         if (tmp) {
-            argo::process::PosixProcessRunner runner;
+            argo::process::NativeProcessRunner runner;
             const auto repo = tmp->path() / "demo_lib";
             ctx.expect(argo::fs::create_directories(repo).has_value(), "mkdir demo_lib");
             ctx.expect(argo::fs::write_text_file(repo / "lib.hpp", "#pragma once\n").has_value(),

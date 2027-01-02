@@ -3,7 +3,7 @@ import argo.test;
 import argo.sha256;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 
 int main() {
     argo::test::Context ctx;
@@ -101,7 +101,7 @@ int main() {
                               "sha256_file matches in-memory sha256_hex");
 
                 // Cross-check against host OS SHA-256 reference oracle.
-                argo::process::PosixProcessRunner runner;
+                argo::process::NativeProcessRunner runner;
 #ifdef _WIN32
                 const auto oracle = runner.run(argo::process::CommandSpec{
                     {"certutil", "-hashfile", big_path.string(), "SHA256"},

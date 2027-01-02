@@ -3,7 +3,7 @@ import argo.test;
 import argo.fs;
 import argo.manifest;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.build.migrate;
 
 namespace {
@@ -423,7 +423,7 @@ target_link_libraries(demo_tests PRIVATE demo_core)
             ctx.expect(argo::fs::write_text_file(root / "CMakeLists.txt", cmakelists).has_value(),
                        "write CMakeLists.txt");
 
-            argo::process::PosixProcessRunner real_runner;
+            argo::process::NativeProcessRunner real_runner;
             argo::build::MigrateOptions opts;
             const auto rep = argo::build::migrate_project(root, opts, real_runner);
             ctx.expect(rep.has_value(), "CMake File API migrate_project succeeds");
@@ -854,7 +854,7 @@ http_archive(
                            .has_value(),
                        "write CMakeLists.txt");
 
-            argo::process::PosixProcessRunner real_runner;
+            argo::process::NativeProcessRunner real_runner;
             argo::build::MigrateOptions opts;
             opts.dry_run = true;
             const auto rep = argo::build::migrate_project(root, opts, real_runner);
@@ -936,7 +936,7 @@ http_archive(
                            .has_value(),
                        "write CMakeLists.txt");
 
-            argo::process::PosixProcessRunner real_runner;
+            argo::process::NativeProcessRunner real_runner;
             argo::build::MigrateOptions opts;
             opts.dry_run = true;
             const auto rep = argo::build::migrate_project(root, opts, real_runner);

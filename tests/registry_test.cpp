@@ -2,7 +2,7 @@ import std;
 import argo.test;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.sha256;
 import argo.semver;
 import argo.pubgrub;
@@ -11,7 +11,7 @@ import argo.registry;
 namespace {
 
 using argo::process::CommandSpec;
-using argo::process::PosixProcessRunner;
+using argo::process::NativeProcessRunner;
 using argo::process::ProcessResult;
 using argo::process::ProcessRunner;
 using argo::pubgrub::solve_pubgrub;
@@ -39,7 +39,7 @@ using argo::semver::parse_version_req;
 using argo::semver::Version;
 
 void run_cmd_ok(const std::filesystem::path& dir, std::vector<std::string> args,
-                PosixProcessRunner& runner) {
+                NativeProcessRunner& runner) {
     CommandSpec cmd;
     cmd.args = std::move(args);
     cmd.working_dir = dir;
@@ -265,7 +265,7 @@ void test_deterministic_tarball_and_adversarial_extraction(argo::test::Context& 
         return;
     }
 
-    PosixProcessRunner runner;
+    NativeProcessRunner runner;
     const auto pkg_dir = tmp->path() / "sample_pkg";
     ctx.expect(argo::fs::create_directories(pkg_dir / "src").has_value(), "mkdir src");
     ctx.expect(argo::fs::create_directories(pkg_dir / ".git").has_value(), "mkdir .git");
@@ -515,7 +515,7 @@ void test_end_to_end_local_git_registry(argo::test::Context& ctx) {
         return;
     }
 
-    PosixProcessRunner runner;
+    NativeProcessRunner runner;
     const auto reg_root = tmp->path() / "registry";
     const auto index_origin = reg_root / "index";
     const auto packages_store = reg_root / "packages";
@@ -768,7 +768,7 @@ void test_registry_prerelease_gating(argo::test::Context& ctx) {
         return;
     }
 
-    PosixProcessRunner runner;
+    NativeProcessRunner runner;
     const auto reg_root = tmp->path() / "registry";
     const auto index_origin = reg_root / "index";
     const auto packages_store = reg_root / "packages";

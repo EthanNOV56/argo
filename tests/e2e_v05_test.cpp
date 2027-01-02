@@ -3,15 +3,62 @@ import argo.build;
 import argo.fs;
 import argo.json;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.test;
 import argo.toolchain;
+import argo.toolchain.clang_cl;
+import argo.toolchain.msvc;
 
 namespace {
 
-class CountingPosixRunner final : public argo::process::ProcessRunner {
+[[nodiscard]] std::expected<std::unique_ptr<argo::toolchain::Toolchain>, std::string>
+discover_test_toolchain(argo::process::ProcessRunner& runner) {
+    std::string requested;
+    if (const char* env = std::getenv("ARGO_TEST_TOOLCHAIN")) {
+        requested = env;
+    }
+#ifdef _WIN32
+    if (requested.empty()) {
+        requested = "msvc";
+    }
+    if (requested == "msvc") {
+        auto cfg = argo::toolchain::discover_msvc_config(runner);
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        return std::make_unique<argo::toolchain::MsvcToolchain>(std::move(*cfg));
+    }
+    if (requested == "clang-cl" || requested == "clang_cl") {
+        auto cfg = argo::toolchain::discover_clang_cl_config(runner);
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        return std::make_unique<argo::toolchain::ClangClToolchain>(std::move(*cfg));
+    }
+    if (requested == "clang") {
+        auto cfg = argo::toolchain::discover_clang_config();
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
+    }
+    return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN: " + requested);
+#else
+    (void)runner;
+    if (!requested.empty() && requested != "clang") {
+        return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN on POSIX: " + requested);
+    }
+    auto cfg = argo::toolchain::discover_clang_config();
+    if (!cfg) {
+        return std::unexpected(cfg.error());
+    }
+    return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
+#endif
+}
+
+class CountingNativeRunner final : public argo::process::ProcessRunner {
   public:
-    argo::process::PosixProcessRunner inner;
+    argo::process::NativeProcessRunner inner;
     std::mutex mtx;
     std::size_t user_compile_calls = 0;
 
@@ -20,11 +67,14 @@ class CountingPosixRunner final : public argo::process::ProcessRunner {
         bool is_compile = false;
         bool is_user_unit = false;
         for (const auto& arg : spec.args) {
-            if (arg == "-c" || arg == "--precompile" || arg.starts_with("-fmodule-output=")) {
+            if (arg == "-c" || arg == "/c" || arg == "--precompile" || arg == "/interface" ||
+                arg == "/internalPartition" || arg.starts_with("-fmodule-output=") ||
+                arg.starts_with("/ifcOutput")) {
                 is_compile = true;
             }
             if (arg.ends_with(".cppm") || arg.ends_with(".cpp") || arg.ends_with(".c")) {
-                if (!arg.ends_with("std.cppm") && !arg.ends_with("std.cc")) {
+                if (!arg.ends_with("std.cppm") && !arg.ends_with("std.cc") &&
+                    !arg.ends_with("std.ixx")) {
                     is_user_unit = true;
                 }
             }
@@ -48,13 +98,13 @@ int main() {
         return ctx.summary();
     }
 
-    auto tc_cfg = argo::toolchain::discover_clang_config();
-    ctx.expect(tc_cfg.has_value(), "discover Clang 21 toolchain");
-    if (!tc_cfg) {
+    argo::process::NativeProcessRunner runner;
+    auto tc_res = discover_test_toolchain(runner);
+    ctx.expect(tc_res.has_value(), tc_res ? "discover toolchain" : tc_res.error());
+    if (!tc_res) {
         return ctx.summary();
     }
-    const argo::toolchain::ClangToolchain tc(*tc_cfg);
-    argo::process::PosixProcessRunner runner;
+    const argo::toolchain::Toolchain& tc = **tc_res;
 
     // 1. [features] + #ifdef ARGO_FEATURE_EXTRA conditional module import via P1689R5
     {
@@ -177,9 +227,18 @@ int main() {
             ctx.expect(built->cdylib_path.has_value(), "cdylib_path populated");
             if (built->cdylib_path) {
                 auto bytes = argo::fs::read_text_file(*built->cdylib_path);
+#ifdef _WIN32
+                ctx.expect(bytes.has_value() && bytes->size() > 2 && (*bytes)[0] == 'M' &&
+                               (*bytes)[1] == 'Z',
+                           "cdylib is valid PE/COFF DLL");
+#elif defined(__APPLE__)
+                ctx.expect(bytes.has_value() && bytes->size() > 4,
+                           "cdylib is non-empty Mach-O dylib");
+#else
                 ctx.expect(bytes.has_value() && bytes->size() > 4 && (*bytes)[0] == '\x7f' &&
                                (*bytes)[1] == 'E' && (*bytes)[2] == 'L' && (*bytes)[3] == 'F',
                            "cdylib is valid ELF shared library");
+#endif
             }
             ctx.expect(built->timings_html_path.has_value(), "timings_html_path populated");
             if (built->timings_html_path) {
@@ -266,7 +325,7 @@ int main() {
         // Wipe target/ completely to simulate clean build / branch switch.
         ctx.expect(argo::fs::remove_all(proj / "target").has_value(), "clean cas_pkg/target");
 
-        CountingPosixRunner counting_runner;
+        CountingNativeRunner counting_runner;
         auto warm = argo::build::build_project(proj, argo::toolchain::BuildProfile::Debug, tc,
                                                counting_runner, 2, cas_exec);
         ctx.expect(warm.has_value(), "warm CAS build after clean succeeds");

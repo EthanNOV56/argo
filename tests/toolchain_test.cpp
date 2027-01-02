@@ -3,7 +3,7 @@ import argo.cas;
 import argo.test;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.toolchain;
 import argo.toolchain.vs_env;
 import argo.toolchain.msvc;
@@ -45,7 +45,7 @@ class FakeProcessRunner final : public argo::process::ProcessRunner {
 
 class CapturingProcessRunner final : public argo::process::ProcessRunner {
   public:
-    argo::process::PosixProcessRunner inner;
+    argo::process::NativeProcessRunner inner;
     std::vector<std::string> outputs;
 
     [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
@@ -692,7 +692,7 @@ int main() {
             auto real_cfg = *discovered;
             real_cfg.use_global_std_cache = false;
             const ClangToolchain real_tc(real_cfg);
-            argo::process::PosixProcessRunner real_runner;
+            argo::process::NativeProcessRunner real_runner;
 
             const auto smoke = tmp->path() / "real_clang_v04_v05";
             ctx.expect(argo::fs::create_directories(smoke).has_value(), "create real smoke dir");
@@ -952,7 +952,7 @@ int main() {
             pcm_opts.opt_level = 3;
             pcm_opts.flags = {"-march=native", "-fno-math-errno"};
             {
-                argo::process::PosixProcessRunner probe_runner;
+                argo::process::NativeProcessRunner probe_runner;
                 const auto canon = argo::toolchain::canonicalize_native_arch_options(
                     pcm_opts, real_tc, probe_runner);
                 ctx.expect(canon.has_value(),
@@ -1533,7 +1533,7 @@ int main() {
             auto real_cfg = *discovered;
             real_cfg.use_global_std_cache = false;
             const ClangToolchain real_tc(real_cfg);
-            argo::process::PosixProcessRunner real_runner;
+            argo::process::NativeProcessRunner real_runner;
 
             const auto ed_dir = tmp->path() / "real_clang_editions";
             ctx.expect(argo::fs::create_directories(ed_dir).has_value(),
@@ -2132,7 +2132,7 @@ int main() {
         using argo::toolchain::ClangClToolchain;
         using argo::toolchain::MsvcToolchain;
 
-        argo::process::PosixProcessRunner live_runner;
+        argo::process::NativeProcessRunner live_runner;
 
         // 20a. Live vs_env discovery: fast path + forced cold fallback + disk cache hit
         {
@@ -2151,7 +2151,7 @@ int main() {
 
             class CountingLiveRunner final : public argo::process::ProcessRunner {
               public:
-                argo::process::PosixProcessRunner inner;
+                argo::process::NativeProcessRunner inner;
                 std::size_t cmd_calls = 0;
 
                 [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>

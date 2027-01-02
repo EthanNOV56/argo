@@ -7,6 +7,8 @@ module;
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <crtdbg.h>
+#include <cstdlib>
 #include <io.h>
 #include <stdio.h>
 #include <windows.h>
@@ -176,6 +178,16 @@ void init_console() noexcept {
 #ifdef _WIN32
     static std::once_flag once;
     std::call_once(once, []() noexcept {
+        ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        ::_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#ifdef _DEBUG
+        ::_CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
+        ::_CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
+        ::_CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+        ::_CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+        ::_CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+        ::_CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+#endif
         (void)::SetConsoleOutputCP(CP_UTF8);
         (void)::SetConsoleCP(CP_UTF8);
         auto enable_vt = [](DWORD std_id) noexcept {

@@ -16,5 +16,8 @@ return-type = "deny"
 [target.'cfg(not(msvc))'.build]
 flags = ["-Wdeprecated-copy-dtor"]
 
+[target.'cfg(windows)'.build]
+defines = ["_CRT_SECURE_NO_WARNINGS"]
+
 [target.'cfg(msvc)'.build]
 flags = ["/bigobj"]

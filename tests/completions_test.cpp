@@ -2,7 +2,7 @@ import std;
 import argo.test;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.cli.completions;
 
 int main() {
@@ -165,7 +165,7 @@ int main() {
         auto tmp = argo::test::TempDir::create("completions-syntax");
         ctx.expect(tmp.has_value(), "created temp dir for completion syntax check");
         if (tmp) {
-            argo::process::PosixProcessRunner runner;
+            argo::process::NativeProcessRunner runner;
 
             const auto bash_path = tmp->path() / "argo.bash";
             ctx.expect(argo::fs::write_text_file(bash_path, bash_script).has_value(),

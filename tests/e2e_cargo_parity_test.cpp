@@ -3,20 +3,72 @@ import argo.test;
 import argo.build;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.toolchain;
+import argo.toolchain.clang_cl;
 import argo.toolchain.gcc;
+import argo.toolchain.msvc;
+
+namespace {
+
+[[nodiscard]] std::expected<std::unique_ptr<argo::toolchain::Toolchain>, std::string>
+discover_test_toolchain(argo::process::ProcessRunner& runner) {
+    std::string requested;
+    if (const char* env = std::getenv("ARGO_TEST_TOOLCHAIN")) {
+        requested = env;
+    }
+#ifdef _WIN32
+    if (requested.empty()) {
+        requested = "msvc";
+    }
+    if (requested == "msvc") {
+        auto cfg = argo::toolchain::discover_msvc_config(runner);
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        return std::make_unique<argo::toolchain::MsvcToolchain>(std::move(*cfg));
+    }
+    if (requested == "clang-cl" || requested == "clang_cl") {
+        auto cfg = argo::toolchain::discover_clang_cl_config(runner);
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        return std::make_unique<argo::toolchain::ClangClToolchain>(std::move(*cfg));
+    }
+    if (requested == "clang") {
+        auto cfg = argo::toolchain::discover_clang_config();
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
+    }
+    return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN: " + requested);
+#else
+    (void)runner;
+    if (!requested.empty() && requested != "clang") {
+        return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN on POSIX: " + requested);
+    }
+    auto cfg = argo::toolchain::discover_clang_config();
+    if (!cfg) {
+        return std::unexpected(cfg.error());
+    }
+    return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
+#endif
+}
+
+} // namespace
 
 int main() {
     argo::test::Context ctx;
-    argo::process::PosixProcessRunner runner;
+    argo::process::NativeProcessRunner runner;
 
-    const auto clang_cfg = argo::toolchain::discover_clang_config();
-    ctx.expect(clang_cfg.has_value(), "discovered Clang 21 toolchain for E2E tests");
-    if (!clang_cfg) {
+    auto tc_res = discover_test_toolchain(runner);
+    ctx.expect(tc_res.has_value(),
+               tc_res ? "discovered toolchain for E2E tests" : tc_res.error());
+    if (!tc_res) {
         return ctx.summary();
     }
-    const argo::toolchain::ClangToolchain clang_tc(*clang_cfg);
+    const argo::toolchain::Toolchain& clang_tc = **tc_res;
 
     // 1. Compiled build.cpp emitting argo:define + argo:include-dir (generated header in OUT_DIR)
     //    + incremental cache hit on second build
@@ -201,7 +253,8 @@ int main() {
             const auto rm = argo::build::uninstall_packages(prefix, to_rm);
             ctx.expect(rm.has_value() && rm->size() == 1, "uninstall_packages removed my-tool");
 
-            const auto bin_exists = argo::fs::exists(prefix / "bin" / "my-tool");
+            const auto bin_exists =
+                argo::fs::exists(prefix / "bin" / ("my-tool" + std::string(clang_tc.exe_extension())));
             ctx.expect(bin_exists.has_value() && !*bin_exists,
                        "installed binary deleted from disk");
 

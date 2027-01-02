@@ -3,7 +3,7 @@ import argo.test;
 import argo.fs;
 import argo.json;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.build.bloat;
 
 namespace {
@@ -385,14 +385,14 @@ int main() {
         }
     }
 
-    // 7. Live run against `/proc/self/exe` on Linux via PosixProcessRunner
+    // 7. Live run against `/proc/self/exe` on Linux via NativeProcessRunner
 #ifdef __linux__
     {
         std::error_code ec;
         const auto self_exe = std::filesystem::read_symlink("/proc/self/exe", ec);
         ctx.expect(!ec && !self_exe.empty(), "resolved /proc/self/exe symlink");
         if (!ec && !self_exe.empty()) {
-            argo::process::PosixProcessRunner posix;
+            argo::process::NativeProcessRunner posix;
             argo::build::BloatOptions live_opts;
             live_opts.top_n = 10;
             live_opts.group_by = "symbol";

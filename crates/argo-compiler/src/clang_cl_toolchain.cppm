@@ -269,6 +269,13 @@ void append_clang_cl_codegen_flags(std::vector<std::string>& args, const Compile
     if (include_pgo) {
         append_clang_cl_pgo(args, opts);
     }
+    if (include_preprocessor_defines) {
+        for (const auto& def : opts.defines) {
+            if (detail::is_msvc_bmi_compat_define(def)) {
+                args.push_back("/D" + def);
+            }
+        }
+    }
     for (const auto& flag : opts.flags) {
         const bool is_define = flag.starts_with("/D") || flag.starts_with("-D");
         if (!include_preprocessor_defines && is_define) {
@@ -429,6 +436,12 @@ std::string ClangClToolchain::std_fingerprint(const CompileOptions& opts) const 
     if (const auto lto = detail::normalize_lto_mode(opts.lto); !lto.empty()) {
         payload += "\x1flto=";
         payload += lto;
+    }
+    for (const auto& def : opts.defines) {
+        if (detail::is_msvc_bmi_compat_define(def)) {
+            payload += "\x1f/D";
+            payload += def;
+        }
     }
     for (const auto& flag : opts.flags) {
         if (detail::is_msvc_bmi_compat_flag(flag)) {

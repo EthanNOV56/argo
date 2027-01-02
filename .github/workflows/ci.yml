@@ -88,3 +88,226 @@ jobs:
           cmake --preset tsan
           cmake --build --preset tsan
           ctest --preset tsan --output-on-failure
+
+  windows-msvc:
+    name: Windows (MSVC, Full CTest & Self-Hosting)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure CMake 4.1+ and Ninja
+        run: |
+          $needCmake = $true
+          if (Get-Command cmake -ErrorAction SilentlyContinue) {
+            $verLine = (& cmake --version | Select-Object -First 1)
+            if ($verLine -match '(\d+\.\d+\.\d+)') {
+              if ([version]$Matches[1] -ge [version]'4.1.0') {
+                $needCmake = $false
+              }
+            }
+          }
+          $needNinja = -not [bool](Get-Command ninja -ErrorAction SilentlyContinue)
+          if ($needCmake -or $needNinja) {
+            $pkgs = @()
+            if ($needCmake) { $pkgs += 'cmake>=4.2' }
+            if ($needNinja) { $pkgs += 'ninja' }
+            python -m pip install --upgrade @pkgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $scriptsDir = (python -c "import sysconfig; print(sysconfig.get_path('scripts'))").Trim()
+            if ($scriptsDir -and (Test-Path $scriptsDir)) {
+              $env:PATH = "$scriptsDir;$env:PATH"
+              Add-Content -Path $env:GITHUB_PATH -Value $scriptsDir
+            }
+          }
+          cmake --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ninja --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cl 2>&1 | Select-Object -First 2
+
+      - name: Configure & Build Debug (MSVC)
+        run: |
+          cmake --preset windows-msvc-debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build --preset windows-msvc-debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run CTest Suite (57 Tests, MSVC)
+        env:
+          ARGO_TEST_TOOLCHAIN: msvc
+        run: |
+          ctest --preset windows-msvc-debug --output-on-failure -j 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Self-Hosted Release Build (MSVC)
+        run: |
+          .\build\windows-msvc-debug\argo.exe build --release --toolchain msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Self-Hosted Binary & Smoke Test (MSVC)
+        run: |
+          $argoExe = (Resolve-Path ".\target\release\argo.exe").Path
+          & $argoExe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $argoExe doctor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tmp = Join-Path $env:RUNNER_TEMP "argo-smoke-msvc"
+          if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Push-Location $tmp
+          try {
+            & $argoExe new hello
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Set-Location (Join-Path $tmp "hello")
+            & $argoExe build --toolchain msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $out = (& $argoExe run --toolchain msvc | Out-String)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host $out
+            if ($out -notmatch 'Hello, world!') {
+              throw "Expected 'Hello, world!' from smoke test"
+            }
+          } finally {
+            Pop-Location
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          }
+
+  windows-clang:
+    name: Windows (Clang MSVC ABI, Full CTest & Self-Hosting)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Environment (MSVC STL & Windows SDK)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure LLVM/Clang 20+ on PATH
+        run: |
+          function Test-Clang20([string]$exe) {
+            if (-not $exe -or -not (Test-Path $exe)) { return $false }
+            $line = (& $exe --version | Select-Object -First 1)
+            if ($line -match 'clang version (\d+)\.') {
+              return ([int]$Matches[1] -ge 20)
+            }
+            return $false
+          }
+
+          $clangDir = $null
+          $candidates = @()
+          if ($env:VCINSTALLDIR) {
+            $candidates += (Join-Path $env:VCINSTALLDIR "Tools\Llvm\x64\bin")
+          }
+          $candidates += "C:\Program Files\LLVM\bin"
+          if ($cmd = Get-Command clang++ -ErrorAction SilentlyContinue) {
+            $candidates += (Split-Path -Parent $cmd.Source)
+          }
+          foreach ($dir in ($candidates | Select-Object -Unique)) {
+            if (Test-Clang20 (Join-Path $dir "clang++.exe")) {
+              $clangDir = $dir
+              break
+            }
+          }
+          if (-not $clangDir) {
+            choco install llvm --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $clangDir = "C:\Program Files\LLVM\bin"
+          }
+          $env:PATH = "$clangDir;$env:PATH"
+          Add-Content -Path $env:GITHUB_PATH -Value $clangDir
+          clang++ --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          lld-link --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ensure CMake 4.1+ and Ninja
+        run: |
+          $needCmake = $true
+          if (Get-Command cmake -ErrorAction SilentlyContinue) {
+            $verLine = (& cmake --version | Select-Object -First 1)
+            if ($verLine -match '(\d+\.\d+\.\d+)') {
+              if ([version]$Matches[1] -ge [version]'4.1.0') {
+                $needCmake = $false
+              }
+            }
+          }
+          $needNinja = -not [bool](Get-Command ninja -ErrorAction SilentlyContinue)
+          if ($needCmake -or $needNinja) {
+            $pkgs = @()
+            if ($needCmake) { $pkgs += 'cmake>=4.2' }
+            if ($needNinja) { $pkgs += 'ninja' }
+            python -m pip install --upgrade @pkgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $scriptsDir = (python -c "import sysconfig; print(sysconfig.get_path('scripts'))").Trim()
+            if ($scriptsDir -and (Test-Path $scriptsDir)) {
+              $env:PATH = "$scriptsDir;$env:PATH"
+              Add-Content -Path $env:GITHUB_PATH -Value $scriptsDir
+            }
+          }
+          cmake --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ninja --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure & Build Debug (Clang MSVC ABI)
+        run: |
+          cmake --preset windows-clang-debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build --preset windows-clang-debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run CTest Suite (57 Tests, Clang)
+        env:
+          ARGO_TEST_TOOLCHAIN: clang
+        run: |
+          ctest --preset windows-clang-debug --output-on-failure -j 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Self-Hosted Release Build (Clang)
+        run: |
+          .\build\windows-clang-debug\argo.exe build --release --toolchain clang
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Self-Hosted Binary & Smoke Test (Clang)
+        run: |
+          $argoExe = (Resolve-Path ".\target\release\argo.exe").Path
+          & $argoExe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $argoExe doctor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tmp = Join-Path $env:RUNNER_TEMP "argo-smoke-clang"
+          if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Push-Location $tmp
+          try {
+            & $argoExe new hello
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Set-Location (Join-Path $tmp "hello")
+            & $argoExe build --toolchain clang
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $out = (& $argoExe run --toolchain clang | Out-String)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host $out
+            if ($out -notmatch 'Hello, world!') {
+              throw "Expected 'Hello, world!' from smoke test"
+            }
+          } finally {
+            Pop-Location
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          }

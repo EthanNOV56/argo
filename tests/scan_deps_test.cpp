@@ -2,7 +2,7 @@ import std;
 import argo.test;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.scanner;
 import argo.scan_deps;
 import argo.toolchain;
@@ -236,7 +236,7 @@ int main() {
                                     "#endif\n";
             ctx.expect(argo::fs::write_text_file(file, src).has_value(), "wrote cond.cppm");
 
-            argo::process::PosixProcessRunner posix;
+            argo::process::NativeProcessRunner posix;
             const std::vector<std::string> with_def = {"-DUSE_EXTRA"};
             const auto r_on = argo::scanner::scan_file_dual_engine(
                 file, src, ScannerMode::Auto, live_compiler, with_def, *live_bin, posix, "c++23",
@@ -431,7 +431,7 @@ int main() {
 #ifdef _WIN32
     // 8. Live VS 18 MSVC `cl.exe /scanDependencies` and `clang-cl` P1689R5 scanning
     {
-        argo::process::PosixProcessRunner live;
+        argo::process::NativeProcessRunner live;
         if (const auto vs = argo::toolchain::discover_vs_env(live)) {
             const auto tmp = argo::test::TempDir::create("scan-deps-msvc-live");
             ctx.expect(tmp.has_value(), "created temp dir for live MSVC /scanDependencies test");

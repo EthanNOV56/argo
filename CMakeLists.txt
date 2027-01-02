@@ -165,7 +165,6 @@ target_sources(argo_mod_core
         crates/argo-core/src/pool.cppm
         crates/argo-core/src/process.cppm
         ${ARGO_CORE_PLATFORM_MODULES}
-        crates/argo-core/src/process_posix_compat.cppm
         crates/argo-core/src/cas.cppm
         crates/argo-core/src/sha256.cppm
         crates/argo-core/src/json.cppm

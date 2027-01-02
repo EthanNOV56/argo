@@ -295,6 +295,11 @@ void append_msvc_codegen_flags(std::vector<std::string>& args, const CompileOpti
     if (include_lto && !detail::normalize_lto_mode(opts.lto).empty()) {
         args.emplace_back("/GL");
     }
+    for (const auto& def : opts.defines) {
+        if (detail::is_msvc_bmi_compat_define(def)) {
+            args.push_back("/D" + def);
+        }
+    }
     for (const auto& flag : opts.flags) {
         if (detail::is_msvc_bmi_compat_flag(flag)) {
             args.push_back(flag);
@@ -484,6 +489,12 @@ std::string MsvcToolchain::std_fingerprint(const CompileOptions& opts) const {
     }
     if (const auto lto = detail::normalize_lto_mode(opts.lto); !lto.empty()) {
         payload += "\x1f/GL";
+    }
+    for (const auto& def : opts.defines) {
+        if (detail::is_msvc_bmi_compat_define(def)) {
+            payload += "\x1f/D";
+            payload += def;
+        }
     }
     for (const auto& flag : opts.flags) {
         if (detail::is_msvc_bmi_compat_flag(flag)) {

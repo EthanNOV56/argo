@@ -2,7 +2,7 @@ import std;
 import argo.test;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.manifest;
 import argo.lockfile;
 import argo.global_config;
@@ -14,7 +14,7 @@ import argo.resolver;
 namespace {
 
 using argo::process::CommandSpec;
-using argo::process::PosixProcessRunner;
+using argo::process::NativeProcessRunner;
 using argo::registry::index_relative_path;
 using argo::registry::pack_deterministic_tarball;
 using argo::registry::publish_to_registry;
@@ -27,7 +27,7 @@ using argo::resolver::resolve_project_dependencies;
 using argo::resolver::ResolveOptions;
 
 void run_git_ok(const std::filesystem::path& dir, std::vector<std::string> args,
-                PosixProcessRunner& runner) {
+                NativeProcessRunner& runner) {
     CommandSpec cmd;
     cmd.args = std::move(args);
     cmd.working_dir = dir;
@@ -48,7 +48,7 @@ void run_git_ok(const std::filesystem::path& dir, std::vector<std::string> args,
 }
 
 [[nodiscard]] std::string git_head_sha(const std::filesystem::path& dir,
-                                       PosixProcessRunner& runner) {
+                                       NativeProcessRunner& runner) {
     CommandSpec cmd;
     cmd.args = {"git", "rev-parse", "HEAD"};
     cmd.working_dir = dir;
@@ -95,7 +95,7 @@ void test_path_git_registry_and_lockfile_state_machine(argo::test::Context& ctx)
         return;
     }
 
-    PosixProcessRunner runner;
+    NativeProcessRunner runner;
     const auto cache_root = tmp->path() / "cache";
 
     // 1. Set up a local Git Index registry
@@ -368,7 +368,7 @@ void test_multi_root_workspace_and_cycle_detection(argo::test::Context& ctx) {
         return;
     }
 
-    PosixProcessRunner runner;
+    NativeProcessRunner runner;
 
     // 1. Multi-root workspace sharing one Argo.lock and common path dep
     {
@@ -438,7 +438,7 @@ void test_sparse_file_registry_lockfile_and_update(argo::test::Context& ctx) {
         return;
     }
 
-    PosixProcessRunner runner;
+    NativeProcessRunner runner;
     const auto cache_root = tmp->path() / "cache";
     const auto sparse_index = tmp->path() / "sparse_index";
     const auto tarballs = tmp->path() / "tarballs";
@@ -652,7 +652,7 @@ void test_features_activation_and_optional_dep_gating(argo::test::Context& ctx) 
         return;
     }
 
-    PosixProcessRunner runner;
+    NativeProcessRunner runner;
     const auto cache_root = tmp->path() / "cache";
 
     // Build a multi-package feature graph:
@@ -844,7 +844,7 @@ void test_registry_prerelease_gating_end_to_end(argo::test::Context& ctx) {
         return;
     }
 
-    PosixProcessRunner runner;
+    NativeProcessRunner runner;
     const auto cache_root = tmp->path() / "cache";
 
     // Prepare package sources shared by both Git-Index and Sparse registries:
@@ -1058,7 +1058,7 @@ void test_target_cfg_manifest_resolution_compat(argo::test::Context& ctx) {
         return;
     }
 
-    PosixProcessRunner runner;
+    NativeProcessRunner runner;
     write_pkg(tmp->path() / "common-dep", "[package]\nname = \"common-dep\"\nversion = \"0.1.0\"\n");
     write_pkg(tmp->path() / "win-dep", "[package]\nname = \"win-dep\"\nversion = \"0.1.0\"\n");
     write_pkg(tmp->path() / "unix-dep", "[package]\nname = \"unix-dep\"\nversion = \"0.1.0\"\n");

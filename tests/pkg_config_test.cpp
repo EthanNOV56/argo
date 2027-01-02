@@ -1,7 +1,7 @@
 import std;
 import argo.test;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.build.pkg_config;
 
 namespace {
@@ -189,7 +189,7 @@ int main() {
 
     // 4. Optional live host smoke check against `pkg-config zlib` if installed
     {
-        argo::process::PosixProcessRunner posix;
+        argo::process::NativeProcessRunner posix;
         argo::process::CommandSpec check;
         check.args = {"pkg-config", "--exists", "zlib"};
         check.capture_output = true;

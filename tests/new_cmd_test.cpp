@@ -3,7 +3,7 @@ import argo.test;
 import argo.fs;
 import argo.manifest;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.cmd.scaffold;
 
 namespace {
@@ -383,13 +383,13 @@ int main() {
         }
     }
 
-    // 10. Live init_git_repo smoke test with PosixProcessRunner
+    // 10. Live init_git_repo smoke test with NativeProcessRunner
     {
         auto live_tmp = argo::test::TempDir::create("new_cmd_git_live");
         ctx.expect(live_tmp.has_value(), "TempDir created for live init_git_repo smoke test");
         if (live_tmp) {
             const auto& repo_dir = live_tmp->path();
-            argo::process::PosixProcessRunner posix;
+            argo::process::NativeProcessRunner posix;
 
             const auto first = argo::cmd::init_git_repo(repo_dir, VcsKind::Git, posix);
             ctx.expect(first.status == GitInitStatus::Initialized,

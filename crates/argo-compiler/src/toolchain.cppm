@@ -237,6 +237,10 @@ inline constexpr std::size_t kDefaultRspThreshold = 8192;
 // Returns true for MSVC/clang-cl flags that affect `.ifc`/`.pcm` BMI binary compatibility.
 [[nodiscard]] bool is_msvc_bmi_compat_flag(std::string_view flag) noexcept;
 
+// Returns true for bare preprocessor define names (`[build].defines`, without `-D`/`/D`)
+// that affect MSVC STL `std.ixx` BMI compatibility or deprecation attributes.
+[[nodiscard]] bool is_msvc_bmi_compat_define(std::string_view def) noexcept;
+
 // Returns true for PCM-compatibility flags that are also codegen-safe when
 // compiling an already-precompiled `.pcm` to `.o`/`.obj` (omits preprocessor `-D*`).
 [[nodiscard]] bool is_pcm_codegen_flag(std::string_view flag) noexcept;
@@ -822,6 +826,22 @@ bool has_explicit_msvc_crt_flag(std::span<const std::string> flags) noexcept {
 bool has_explicit_clang_ms_runtime_flag(std::span<const std::string> flags) noexcept {
     for (const auto& f : flags) {
         if (f.starts_with("-fms-runtime-lib=")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_msvc_bmi_compat_define(std::string_view def) noexcept {
+    static constexpr auto kDefinePrefixes = std::to_array<std::string_view>({
+        "_ITERATOR_DEBUG_LEVEL",
+        "_SECURE_SCL",
+        "_HAS_EXCEPTIONS",
+        "_CRT_SECURE_NO_WARNINGS",
+        "_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+    });
+    for (const auto prefix : kDefinePrefixes) {
+        if (def == prefix || (def.starts_with(prefix) && def[prefix.size()] == '=')) {
             return true;
         }
     }
@@ -2209,10 +2229,21 @@ void append_codegen_flags(std::vector<std::string>& args, const CompileOptions& 
             continue;
         }
         const auto& flag = opts.flags[i];
-        const bool keep = include_preprocessor_defines ? detail::is_pcm_compat_flag(flag)
-                                                       : detail::is_pcm_codegen_flag(flag);
+        const bool msvc_define_flag = msvc_abi && include_preprocessor_defines &&
+                                      flag.starts_with("-D") &&
+                                      detail::is_msvc_bmi_compat_define(flag.substr(2));
+        const bool keep = msvc_define_flag ||
+                          (include_preprocessor_defines ? detail::is_pcm_compat_flag(flag)
+                                                        : detail::is_pcm_codegen_flag(flag));
         if (keep) {
             args.push_back(flag);
+        }
+    }
+    if (msvc_abi && include_preprocessor_defines) {
+        for (const auto& def : opts.defines) {
+            if (detail::is_msvc_bmi_compat_define(def)) {
+                args.push_back("-D" + def);
+            }
         }
     }
 }
@@ -2775,9 +2806,19 @@ std::string ClangToolchain::std_fingerprint(const CompileOptions& opts) const {
         }
         const auto& flag = opts.flags[i];
         if (detail::is_pcm_compat_flag(flag) ||
-            (config_.msvc_abi && flag.starts_with("-fms-runtime-lib="))) {
+            (config_.msvc_abi &&
+             (flag.starts_with("-fms-runtime-lib=") ||
+              (flag.starts_with("-D") && detail::is_msvc_bmi_compat_define(flag.substr(2)))))) {
             payload += '\x1f';
             payload += flag;
+        }
+    }
+    if (config_.msvc_abi) {
+        for (const auto& def : opts.defines) {
+            if (detail::is_msvc_bmi_compat_define(def)) {
+                payload += "\x1f-D";
+                payload += def;
+            }
         }
     }
     return std::format("{:016x}", fnv1a_64(payload));

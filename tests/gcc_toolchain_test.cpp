@@ -2,7 +2,7 @@ import std;
 import argo.test;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.toolchain;
 import argo.toolchain.gcc;
 
@@ -325,7 +325,7 @@ int main() {
         // Disable global cache in test so everything stays isolated in TempDir
         discovered->use_global_std_cache = false;
         const GccToolchain real_tc(*discovered);
-        argo::process::PosixProcessRunner real_runner;
+        argo::process::NativeProcessRunner real_runner;
 
         const auto smoke_dir = tmp->path() / "real_gcc_smoke";
         const auto pcm_dir = smoke_dir / "pcm";
@@ -893,7 +893,7 @@ int main() {
         if (auto discovered = argo::toolchain::discover_gcc_config()) {
             discovered->use_global_std_cache = false;
             const GccToolchain real_tc(*discovered);
-            argo::process::PosixProcessRunner real_runner;
+            argo::process::NativeProcessRunner real_runner;
 
             const auto ed_dir = tmp->path() / "real_gcc_ed17";
             ctx.expect(argo::fs::create_directories(ed_dir).has_value(),

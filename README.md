@@ -9,9 +9,12 @@ Argo focuses on first-class C++23 named modules, sound incremental dependency tr
 ## Highlights
 
 ### First-Class C++23 Named Modules & Build Engine
-- **Dual Toolchain Support**: `clang++` + `libc++` (`std.cppm`, primary) and `g++ 15+` + `libstdc++` (`bits/std.cc` via P1184 module mapper).
-- **Global `std` Module Cache**: Compiles `std.pcm` / `std.gcm` once per compiler/ABI fingerprint and reuses it across all projects.
-- **Dual-Engine Module Scanner**: Fast zero-subprocess scanner for primary interfaces (`export module`), implementation units (`module foo;`), and partitions (`foo:part` / `import :part;`), with automatic fallback to `clang-scan-deps` (P1689R5) when preprocessor conditionals guard module directives.
+- **Multi-Toolchain Cross-Platform Support**:
+  - **Linux & macOS**: `clang++` + `libc++` (`std.cppm`, primary) and `g++ 15+` + `libstdc++` (`bits/std.cc` via P1184 module mapper).
+  - **Windows**: Native **MSVC** (`cl.exe` / `link.exe` / `lib.exe` with `std.ixx`, `.ifc` BMIs, `/scanDependencies`, and `/sourceDependencies`), **Clang MSVC ABI** (`clang++.exe` + `lld-link`), and **`clang-cl`** — with zero-setup Visual Studio / Windows SDK discovery via `vswhere.exe`.
+- **Global `std` Module Cache**: Compiles `std.pcm` / `std.ifc` / `std.gcm` once per compiler/ABI/CRT fingerprint and reuses it across all projects.
+- **Dual-Engine Module Scanner**: Fast zero-subprocess scanner for primary interfaces (`export module`), implementation units (`module foo;`), and partitions (`foo:part` / `import :part;`), with automatic fallback to `clang-scan-deps` or MSVC `cl.exe /scanDependencies` (P1689R5) when preprocessor conditionals guard module directives.
+- **Cross-Platform Target Configuration**: Cargo-style `[target.'cfg(...)'.*]` tables (`windows`, `unix`, `linux`, `macos`, `msvc`, `clang`, `clang-cl`, `gcc`, `all(...)`/`any(...)`/`not(...)`), `[profile.*].crt` (`dynamic`/`static`), and portable `[lints.cxx]` flag translation across GNU/Clang and MSVC.
 - **Early-Cutoff BMI Builds & Parallel DAG**: Commits BMIs only when contents change, preventing unnecessary downstream rebuilds across a unified cross-package compilation DAG.
 - **Content-Addressed Storage (CAS)**: Opt-in native module-aware CAS cache (`--cas` / `ARGO_CAS=1`) with SHA-256 action keys, header depfile tracking, and LRU eviction.
 - **Optimization & Native C/C++ Interop**: Thin/Fat LTO (`[profile.*].lto`), two-phase PGO (`--pgo-generate` / `--pgo-use`), mixed `.c` C17 sources, and `[lib] crate-type = ["lib", "staticlib", "cdylib"]`.
@@ -33,9 +36,9 @@ Argo ships **33 built-in subcommands** plus `$PATH` external plugin discovery (`
 | :--- | :--- |
 | **Build & Execute** | `new`, `init`, `build` (`--timings`), `run`, `check`, `clean` |
 | **Test, Bench & Safety** | `test`, `bench`, `fuzz` (libFuzzer + ASan + UBSan), `irim` (ASan/UBSan + TSan suite), `deny` |
-| **Code Quality & Docs** | `fmt` (`clang-format`), `clippy` (`clang-tidy`), `fix`, `watch` (`inotify`), `doc` (static HTML + search) |
+| **Code Quality & Docs** | `fmt` (`clang-format`), `clippy` (`clang-tidy`), `fix`, `watch` (`inotify` / `ReadDirectoryChangesW`), `doc` (static HTML + search) |
 | **Dependencies & Registries** | `add`, `remove`, `update`, `fetch`, `tree` (`--modules`), `publish`, `search`, `yank` |
-| **IDE, Metadata & Distribution** | `ide` (clangd / Zed / VS Code / Neovim), `compdb`, `metadata` (JSON), `doctor`, `install`, `uninstall`, `completions` (`bash`/`zsh`/`fish`), `version`, `help` |
+| **IDE, Metadata & Distribution** | `ide` (clangd / Zed / VS Code / Neovim), `compdb`, `metadata` (JSON), `doctor`, `install`, `uninstall`, `completions` (`bash`/`zsh`/`fish`/`powershell`), `version`, `help` |
 
 ---
 
@@ -79,14 +82,17 @@ argo doctor
 ```
 
 ### Requirements (Building from Source)
-- **OS**: Linux (primary, x86_64/aarch64) or macOS (Homebrew LLVM; POSIX polling watch fallback)
-- **Build Bootstrap**: CMake 4.2+, Ninja
+- **OS**: Linux (`x86_64` / `aarch64`), **Windows** (`x86_64` / `aarch64`, native MSVC, Clang MSVC ABI, and `clang-cl`), or macOS (Homebrew LLVM; POSIX polling watch fallback)
+- **Build Bootstrap**: CMake 4.1+ (4.2+ on Linux), Ninja
 - **C++23 Module Compiler** (one of):
-  - **Clang 19+** (tested with Clang 21 + `libc++` `std.cppm` + `lld`)
+  - **Clang 19+** (Linux/macOS: Clang 21 + `libc++` `std.cppm` + `lld`; Windows: Clang 20+ + MSVC STL `std.ixx` + `lld-link`, via `clang++` or `clang-cl`)
+  - **MSVC** (Visual Studio 2022 / Build Tools with C++23 `std.ixx`, `cl.exe`, `link.exe`, `lib.exe`)
   - **GCC 15+** (`libstdc++` `bits/std.cc`)
-- **Optional Companion Tools** (probed lazily by the subcommands that use them): `git`, `curl`, `tar`, `gzip`, `pkg-config`, `clang-format`, `clang-tidy`, `clang-scan-deps`, `llvm-profdata`, `xrepo`, `sccache`.
+- **Optional Companion Tools** (probed lazily by the subcommands that use them): `git`, `curl`, `tar`, `pkg-config`, `clang-format`, `clang-tidy`, `clang-scan-deps`, `llvm-profdata`, `xrepo`, `sccache`.
 
 ### 1. CMake Bootstrap & Test Suite
+
+**Linux / macOS:**
 ```bash
 # Ubuntu/Debian with clang++-21 (or use `debug-clang` for default `clang++` in PATH):
 cmake --preset debug
@@ -97,12 +103,32 @@ ctest --preset debug --output-on-failure
 cmake --preset tsan && cmake --build --preset tsan && ctest --preset tsan --output-on-failure
 ```
 
+**Windows (from Visual Studio Developer PowerShell / `VsDevCmd.bat -arch=amd64`):**
+```powershell
+# Native MSVC (cl.exe):
+cmake --preset windows-msvc-debug
+cmake --build --preset windows-msvc-debug
+ctest --preset windows-msvc-debug --output-on-failure
+
+# Or Clang targeting the MSVC ABI (clang++.exe):
+cmake --preset windows-clang-debug
+cmake --build --preset windows-clang-debug
+ctest --preset windows-clang-debug --output-on-failure
+```
+
 ### 2. Self-Hosted Release Build & Install
-Once the bootstrap binary is built, Argo compiles and installs itself directly from `Argo.toml`:
+Once the bootstrap binary is built, Argo compiles and installs itself directly from `Argo.toml` (on Windows, Argo discovers Visual Studio / Windows SDK automatically via `vswhere.exe` even from a plain PowerShell prompt):
 
 ```bash
+# Linux / macOS:
 ./build/debug/argo build --release
 ./target/release/argo install --path . --force
+```
+
+```powershell
+# Windows (defaults to MSVC; pass --toolchain clang or --toolchain clang-cl to switch):
+.\build\windows-msvc-debug\argo.exe build --release
+.\target\release\argo.exe install --path . --force
 ```
 
 Verify your installation and host environment:
@@ -123,11 +149,11 @@ flowchart TD
     CLI["crates/argo-cli<br/>CLI frontend, scaffolding, completions, argo binary & fuzzers"]
     TOOLS["crates/argo-tools<br/>fmt, clippy, fix, doc, doctor, ide, irim, deny, tree, bloat, migrate, metadata, catalog, pkg_ops"]
     BUILD["crates/argo-build<br/>DAG planner, build engine, workspace, build scripts, test/fuzz runners, pkg-config, xrepo"]
-    COMP["crates/argo-compiler<br/>module scanner, P1689R5 scan-deps, Clang/GCC toolchains, compdb"]
+    COMP["crates/argo-compiler<br/>module scanner, P1689R5 scan-deps, VS env, Clang/GCC/MSVC/clang-cl toolchains, compdb"]
     RES["crates/argo-resolver<br/>PubGrub CDCL solver, features, Git & Sparse/Git registries"]
     SEM["crates/argo-semver<br/>SemVer 2.0 parser & disjoint-interval VersionSet algebra"]
     TOML["crates/argo-toml<br/>TOML 1.0 parser, comment-preserving editor, manifests & lockfiles"]
-    CORE["crates/argo-core<br/>fs, DAG, thread pool, posix_process, inotify watch, CAS, SHA-256, JSON, UI"]
+    CORE["crates/argo-core<br/>fs, DAG, thread pool, native process, inotify/Win32 watch, CAS, SHA-256, JSON, UI"]
 
     CLI --> TOOLS
     TOOLS --> BUILD
@@ -142,10 +168,10 @@ flowchart TD
 
 | Crate | Path | Responsibility |
 | :--- | :--- | :--- |
-| **`argo-core`** | [`crates/argo-core`](crates/argo-core) | Filesystem primitives, DAG & parallel thread pool, POSIX subprocess runner, `inotify` watcher, generic SHA-256 CAS store, SHA-256, JSON, TTY UI, and zero-dep test harness. |
+| **`argo-core`** | [`crates/argo-core`](crates/argo-core) | Filesystem primitives (`flock` / `LockFileEx`), DAG & parallel thread pool, native POSIX/Win32 subprocess runner, `inotify` / `ReadDirectoryChangesW` watcher, generic SHA-256 CAS store, SHA-256, JSON, TTY UI, and zero-dep test harness. |
 | **`argo-semver`** | [`crates/argo-semver`](crates/argo-semver) | SemVer 2.0 version parsing/ordering and canonical disjoint-interval `VersionSet` algebra. |
-| **`argo-toml`** | [`crates/argo-toml`](crates/argo-toml) | Practical TOML 1.0 parser, comment-preserving line-span editor, `Argo.toml`, `Argo.lock`, and global config models. |
-| **`argo-compiler`** | [`crates/argo-compiler`](crates/argo-compiler) | Dual-engine C++23 module scanner, P1689R5 `clang-scan-deps` driver, Clang/GCC toolchains, and `compile_commands.json` generator. |
+| **`argo-toml`** | [`crates/argo-toml`](crates/argo-toml) | Practical TOML 1.0 parser (with quoted dotted target tables), comment-preserving line-span editor, `Argo.toml` (`cfg(...)`, CRT, lints), `Argo.lock`, and global config models. |
+| **`argo-compiler`** | [`crates/argo-compiler`](crates/argo-compiler) | Dual-engine C++23 module scanner, P1689R5 `clang-scan-deps` & MSVC `/scanDependencies` drivers, VS/SDK discovery, Clang/GCC/MSVC/`clang-cl` toolchains, and `compile_commands.json` generator. |
 | **`argo-resolver`** | [`crates/argo-resolver`](crates/argo-resolver) | PubGrub CDCL dependency solver, additive feature unification, Git source cache, sharded Git Index & Sparse HTTP/File registries. |
 | **`argo-build`** | [`crates/argo-build`](crates/argo-build) | Unified cross-package DAG planner, incremental Early-Cutoff build engine, `--timings`, workspace loader, `build.cpp` / `argo.cc`, `pkg-config`/`xrepo` bridges, and test/fuzz runners. |
 | **`argo-tools`** | [`crates/argo-tools`](crates/argo-tools) | Developer tooling subcommands: `fmt`, `clippy`, `fix`, `doc`, `doctor`, `ide`, `irim`, `deny`, `tree`, `bloat`, `bench` baselines, `metadata`, `migrate`, built-in library catalog, and `add`/`remove`/`update` package ops. |
@@ -161,12 +187,15 @@ Argo's subsystems follow a structured Architecture → Specification → Algorit
 - **Architecture**:
   - [Cargo-Parity Architecture (Core & Tiers 1–3)](docs/architecture/cargo-parity-architecture.md)
   - [Diagnostics, Features, C/C++ Interop, CAS, LTO/PGO & Sparse Registry Architecture](docs/architecture/v0.3-to-v0.5-architecture.md)
+  - [Windows Adaptation Architecture (Phase 2 + Phase 3)](docs/architecture/windows-adaptation-architecture.md)
 - **Specifications**:
   - [Cargo-Parity Specification](docs/specifications/cargo-parity-spec.md)
   - [Diagnostics, Features, C/C++ Interop, CAS, LTO/PGO & Sparse Registry Specification](docs/specifications/v0.3-to-v0.5-spec.md)
+  - [Windows Adaptation Specification (Phase 2 + Phase 3)](docs/specifications/windows-adaptation-spec.md)
 - **Algorithms**:
   - [Cargo-Parity Algorithms & Mechanisms](docs/algorithms/cargo-parity-algorithms.md)
   - [Diagnostics, Features, C/C++ Interop, CAS, LTO/PGO & Sparse Registry Algorithms](docs/algorithms/v0.3-to-v0.5-algorithms.md)
+  - [Windows Adaptation Algorithms & Mechanisms (Phase 2 + Phase 3)](docs/algorithms/windows-adaptation-algorithms.md)
 
 ---
 

@@ -1,12 +1,49 @@
+module;
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <crtdbg.h>
+#include <cstdlib>
+#include <windows.h>
+#endif
+
 export module argo.test;
 
 import std;
 
 export namespace argo::test {
 
+// Suppresses Windows GUI crash/abort/CRT assertion modal dialogs so automated
+// tests and headless CI runners fail fast to stderr instead of hanging.
+// Safe to call multiple times; a no-op on non-Windows platforms.
+void suppress_crash_dialogs() noexcept {
+#ifdef _WIN32
+    static std::once_flag once;
+    std::call_once(once, []() noexcept {
+        ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        ::_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#ifdef _DEBUG
+        ::_CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
+        ::_CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
+        ::_CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+        ::_CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+        ::_CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+        ::_CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+#endif
+    });
+#endif
+}
+
 struct Context {
     int passed = 0;
     int failed = 0;
+
+    Context() noexcept { suppress_crash_dialogs(); }
 
     void expect(bool cond, std::string_view message,
                 std::source_location loc = std::source_location::current()) {
@@ -123,3 +160,10 @@ const std::filesystem::path& TempDir::path() const noexcept {
 }
 
 } // namespace argo::test
+
+namespace {
+struct AutoSuppressCrashDialogs {
+    AutoSuppressCrashDialogs() noexcept { argo::test::suppress_crash_dialogs(); }
+};
+[[maybe_unused]] const AutoSuppressCrashDialogs kAutoSuppressCrashDialogs{};
+} // namespace

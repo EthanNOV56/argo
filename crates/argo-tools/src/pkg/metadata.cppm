@@ -441,7 +441,8 @@ std::string make_package_id(std::string_view name, std::string_view version,
     if (!source.empty()) {
         return std::format("{} {} ({})", name, version, source);
     }
-    return std::format("{} {} (path+{})", name, version, root_dir.lexically_normal().string());
+    return std::format("{} {} (path+{})", name, version,
+                       root_dir.lexically_normal().generic_string());
 }
 
 std::expected<argo::json::JsonValue, std::string>
