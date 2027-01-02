@@ -51,22 +51,40 @@ int main() {
                    "rejects unknown scanner mode");
     }
 
-    // 2. discover_clang_scan_deps(runner)
+    // 2. discover_clang_scan_deps(runner) + in-process caching (#22.1)
     {
+        argo::scanner::clear_scan_deps_cache();
         MockScanDepsRunner runner;
         runner.available_tools = {"clang-scan-deps-21", "clang-scan-deps"};
         const auto found = argo::scanner::discover_clang_scan_deps(runner);
         ctx.expect(found.has_value() && *found == "clang-scan-deps-21",
                    "prefers clang-scan-deps-21");
+        const std::size_t probes_after_first = runner.recorded.size();
+        ctx.expect(probes_after_first >= 1, "first discovery ran --version probe");
 
+        // Second call MUST hit the in-process cache with 0 extra subprocesses!
+        const auto cached = argo::scanner::discover_clang_scan_deps(runner);
+        ctx.expect(cached.has_value() && *cached == "clang-scan-deps-21",
+                   "cached discovery returns clang-scan-deps-21");
+        ctx.expect_eq(runner.recorded.size(), probes_after_first,
+                      "second discover_clang_scan_deps call spawns 0 extra probes");
+
+        argo::scanner::clear_scan_deps_cache();
         MockScanDepsRunner fallback;
         fallback.available_tools = {"clang-scan-deps"};
         const auto fb = argo::scanner::discover_clang_scan_deps(fallback);
         ctx.expect(fb.has_value() && *fb == "clang-scan-deps", "falls back to clang-scan-deps");
 
+        argo::scanner::clear_scan_deps_cache();
         MockScanDepsRunner none;
         ctx.expect(!argo::scanner::discover_clang_scan_deps(none).has_value(),
                    "fails cleanly when clang-scan-deps is missing");
+        const std::size_t miss_probes = none.recorded.size();
+        ctx.expect(!argo::scanner::discover_clang_scan_deps(none).has_value(),
+                   "cached miss still fails cleanly");
+        ctx.expect_eq(none.recorded.size(), miss_probes,
+                      "negative discovery result is also cached (0 extra probes)");
+        argo::scanner::clear_scan_deps_cache();
     }
 
     // 3. parse_p1689_json: primary interface, interface partition, internal partition, .cpp, errors
@@ -200,6 +218,7 @@ int main() {
         ctx.expect_eq(runner.recorded.size(), std::size_t{1}, "invoked clang-scan-deps once");
 
         // Auto on conditional file when clang-scan-deps is unavailable -> warns & falls back
+        argo::scanner::clear_scan_deps_cache();
         MockScanDepsRunner missing_tool;
         const auto fb_res = argo::scanner::scan_file_dual_engine(
             "src/cond.cppm", cond_src, ScannerMode::Auto, "clang++-21", flags, "", missing_tool);
@@ -212,6 +231,25 @@ int main() {
             missing_tool);
         ctx.expect(!strict_err.has_value(),
                    "ClangScanDeps mode fails cleanly when clang-scan-deps is missing");
+
+        // Repeated dual-engine calls with empty scan_deps_bin probe --version only ONCE
+        argo::scanner::clear_scan_deps_cache();
+        MockScanDepsRunner cached_dual;
+        cached_dual.available_tools = {"clang-scan-deps-21"};
+        cached_dual.scan_stdout = runner.scan_stdout;
+        const auto d1 = argo::scanner::scan_file_dual_engine(
+            "src/c1.cppm", cond_src, ScannerMode::Auto, "clang++-21", flags, "", cached_dual);
+        const auto d2 = argo::scanner::scan_file_dual_engine(
+            "src/c2.cppm", cond_src, ScannerMode::Auto, "clang++-21", flags, "", cached_dual);
+        ctx.expect(d1.has_value() && d1->used_p1689 && d2.has_value() && d2->used_p1689,
+                   "repeated dual-engine scans with auto-discovery succeed");
+        const auto version_probes = std::ranges::count_if(
+            cached_dual.recorded, [](const argo::process::CommandSpec& s) {
+                return s.args.size() == 2 && s.args[1] == "--version";
+            });
+        ctx.expect_eq(version_probes, std::ptrdiff_t{1},
+                      "repeated dual-engine scans cache clang-scan-deps discovery (1 --version probe)");
+        argo::scanner::clear_scan_deps_cache();
     }
 
     // 5. Optional live clang-scan-deps integration check (if installed on host)

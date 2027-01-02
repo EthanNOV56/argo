@@ -1040,5 +1040,169 @@ int main() {
         }
     }
 
+    // 16. Issue #20 & #25: std_fingerprint normalization, empty-dir cleanup on failure,
+    //     global std/ LRU cache pruning & clearing, and MSVC PGO fingerprint/merge helpers
+    {
+        // 16a. Clang std_fingerprint deduplication, reordering, and opt_level clamping
+        auto norm_a = release_opts;
+        norm_a.flags = {"-fno-math-errno", "-mavx2", "-fno-math-errno"};
+        auto norm_b = release_opts;
+        norm_b.flags = {"-mavx2", "-fno-math-errno"};
+        ctx.expect_eq(tc.std_fingerprint(norm_a), tc.std_fingerprint(norm_b),
+                      "Clang std_fingerprint deduplicates and sorts PCM-compat flags");
+
+        auto o3_opts = release_opts;
+        o3_opts.opt_level = 3;
+        auto o4_opts = release_opts;
+        o4_opts.opt_level = 4;
+        ctx.expect_eq(tc.std_fingerprint(o3_opts), tc.std_fingerprint(o4_opts),
+                      "Clang std_fingerprint hashes effective clamped -O3");
+
+        // 16b. Failed ensure_std_module removes empty out_dir
+        {
+            FakeProcessRunner fail_fake;
+            fail_fake.next_exit_code = 1;
+            const auto failed_dir = tmp->path() / "failed_clang_std";
+            const auto fail_res = tc.ensure_std_module(failed_dir, debug_opts, fail_fake);
+            ctx.expect(!fail_res.has_value(), "failing Clang ensure_std_module returns error");
+            ctx.expect(!argo::fs::exists(failed_dir).value_or(true),
+                       "failing Clang ensure_std_module cleans up empty out_dir");
+        }
+
+        // 16c. prune_std_cache LRU eviction to 80% watermark, keep_dir protection, & clear_std_cache
+        {
+            const auto cache_root = tmp->path() / "lru_std_cache";
+            const auto d_old = cache_root / "fp_oldest";
+            const auto d_mid = cache_root / "fp_middle";
+            const auto d_new = cache_root / "fp_newest";
+            const auto d_keep = cache_root / "fp_keep_even_if_old";
+
+            const std::string payload(1000, 'X');
+            const auto now = std::filesystem::file_time_type::clock::now();
+            auto seed_entry = [&](const std::filesystem::path& dir, std::string_view fp,
+                                  std::chrono::seconds age) {
+                ctx.expect(argo::fs::create_directories(dir).has_value(), "create lru entry dir");
+                ctx.expect(argo::fs::write_text_file(dir / "std.pcm", payload).has_value(),
+                           "write lru std.pcm");
+                ctx.expect(argo::fs::write_text_file(dir / ".fingerprint", fp).has_value(),
+                           "write lru .fingerprint");
+                std::error_code ec;
+                std::filesystem::last_write_time(dir / ".fingerprint", now - age, ec);
+                ctx.expect(!ec, "backdate lru .fingerprint");
+            };
+
+            seed_entry(d_keep, "fp_keep_even_if_old", std::chrono::seconds(400));
+            seed_entry(d_old, "fp_oldest", std::chrono::seconds(300));
+            seed_entry(d_mid, "fp_middle", std::chrono::seconds(200));
+            seed_entry(d_new, "fp_newest", std::chrono::seconds(100));
+
+            // Touch d_old to prove touch_std_cache_entry promotes it to most-recently-used!
+            argo::toolchain::touch_std_cache_entry(d_old);
+
+            // Total size is ~4050 bytes. Cap at 3000 bytes -> 80% watermark is 2400 bytes.
+            // d_keep is oldest (400s) but protected via keep_dir; next oldest are d_mid (200s)
+            // and d_new (100s) -> evicts d_mid and d_new, preserving d_keep and touched d_old!
+            const auto stats = argo::toolchain::prune_std_cache(cache_root, 3000, d_keep);
+            ctx.expect_eq(stats.removed_entries, std::size_t{2},
+                          "prune_std_cache evicts 2 oldest non-keep entries down to 80% watermark");
+            ctx.expect(stats.freed_bytes >= 2000, "prune_std_cache reports freed bytes");
+            ctx.expect(argo::fs::exists(d_keep).value_or(false),
+                       "prune_std_cache never evicts active keep_dir");
+            ctx.expect(argo::fs::exists(d_old).value_or(false),
+                       "touch_std_cache_entry protects recently-hit entry from LRU eviction");
+            ctx.expect(!argo::fs::exists(d_mid).value_or(true),
+                       "prune_std_cache evicted oldest eligible entry (d_mid)");
+            ctx.expect(!argo::fs::exists(d_new).value_or(true),
+                       "prune_std_cache evicted second oldest eligible entry (d_new)");
+
+            // clear_std_cache removes remaining entries and reports counts
+            const auto cleared = argo::toolchain::clear_std_cache(cache_root);
+            ctx.expect_eq(cleared.removed_entries, std::size_t{2},
+                          "clear_std_cache removes remaining 2 entries");
+            ctx.expect(cleared.freed_bytes >= 2000, "clear_std_cache reports freed bytes");
+            ctx.expect(!argo::fs::exists(d_keep).value_or(true) &&
+                           !argo::fs::exists(d_old).value_or(true),
+                       "clear_std_cache empties cache_root");
+        }
+
+        // 16d. pgo_profile_fingerprint_token hashes .pgd + sibling .pgc, and
+        //      merge_msvc_pgo_profiles handles file, directory, and error cases (mocked)
+        {
+            const auto pgd_dir = tmp->path() / "msvc_pgo_mock";
+            ctx.expect(argo::fs::create_directories(pgd_dir).has_value(), "create msvc_pgo_mock");
+            const auto pgd_file = pgd_dir / "app.pgd";
+            const auto pgc_1 = pgd_dir / "app!1.pgc";
+            const auto pgc_2 = pgd_dir / "app!2.pgc";
+            ctx.expect(argo::fs::write_text_file(pgd_file, "PGD_BASE_V1").has_value(),
+                       "write app.pgd");
+
+            const auto tok_no_pgc = argo::toolchain::detail::pgo_profile_fingerprint_token(pgd_file);
+            ctx.expect(argo::fs::write_text_file(pgc_1, "PGC_DATA_1").has_value(),
+                       "write app!1.pgc");
+            const auto tok_with_pgc1 =
+                argo::toolchain::detail::pgo_profile_fingerprint_token(pgd_file);
+            ctx.expect(tok_with_pgc1 != tok_no_pgc,
+                       "adding sibling .pgc invalidates .pgd fingerprint token");
+
+            ctx.expect(argo::fs::write_text_file(pgc_1, "PGC_DATA_2").has_value(),
+                       "update app!1.pgc");
+            const auto tok_with_pgc1_v2 =
+                argo::toolchain::detail::pgo_profile_fingerprint_token(pgd_file);
+            ctx.expect(tok_with_pgc1_v2 != tok_with_pgc1,
+                       "modifying sibling .pgc invalidates .pgd fingerprint token");
+
+            ctx.expect(argo::fs::write_text_file(pgc_2, "PGC_DATA_B").has_value(),
+                       "write app!2.pgc");
+
+            // Mock merge from .pgd file with 2 sibling .pgc files
+            FakeProcessRunner msvc_merge_fake;
+            const auto merged_pgd = tmp->path() / "msvc_pgo_merged" / "final.pgd";
+            const auto mres = argo::toolchain::merge_msvc_pgo_profiles(
+                pgd_file, merged_pgd, {}, msvc_merge_fake);
+            ctx.expect(mres.has_value() && *mres == merged_pgd,
+                       "merge_msvc_pgo_profiles succeeds on .pgd + sibling .pgc");
+            ctx.expect_eq(msvc_merge_fake.recorded.size(), std::size_t{2},
+                          "merge_msvc_pgo_profiles invokes pgomgr /merge once per .pgc");
+            if (msvc_merge_fake.recorded.size() == 2) {
+                ctx.expect(has_arg(msvc_merge_fake.recorded[0].args, "/merge") &&
+                               has_arg(msvc_merge_fake.recorded[0].args, pgc_1.string()),
+                           "first pgomgr call merges app!1.pgc");
+                ctx.expect(has_arg(msvc_merge_fake.recorded[1].args, "/merge") &&
+                               has_arg(msvc_merge_fake.recorded[1].args, pgc_2.string()),
+                           "second pgomgr call merges app!2.pgc");
+            }
+
+            // Mock merge from directory containing .pgd + .pgc
+            FakeProcessRunner dir_merge_fake;
+            const auto dir_merged = tmp->path() / "msvc_pgo_merged" / "from_dir.pgd";
+            const auto dres = argo::toolchain::merge_msvc_pgo_profiles(
+                pgd_dir, dir_merged, {}, dir_merge_fake);
+            ctx.expect(dres.has_value() && *dres == dir_merged,
+                       "merge_msvc_pgo_profiles succeeds on directory");
+            ctx.expect_eq(dir_merge_fake.recorded.size(), std::size_t{2},
+                          "directory merge invokes pgomgr /merge for each .pgc");
+
+            // .pgd with no sibling .pgc returns directly with 0 subprocesses
+            const auto solo_dir = tmp->path() / "msvc_pgo_solo";
+            ctx.expect(argo::fs::create_directories(solo_dir).has_value(), "create solo_dir");
+            const auto solo_pgd = solo_dir / "solo.pgd";
+            ctx.expect(argo::fs::write_text_file(solo_pgd, "SOLO_PGD").has_value(),
+                       "write solo.pgd");
+            FakeProcessRunner solo_fake;
+            const auto sres = argo::toolchain::merge_msvc_pgo_profiles(
+                solo_pgd, tmp->path() / "msvc_pgo_merged" / "solo_out.pgd", {}, solo_fake);
+            ctx.expect(sres.has_value() && *sres == solo_pgd && solo_fake.recorded.empty(),
+                       "merge_msvc_pgo_profiles returns solo .pgd directly with 0 commands");
+
+            // Empty directory without .pgd returns actionable error
+            const auto empty_pgo = tmp->path() / "msvc_pgo_empty";
+            ctx.expect(argo::fs::create_directories(empty_pgo).has_value(), "create empty_pgo");
+            const auto eres = argo::toolchain::merge_msvc_pgo_profiles(
+                empty_pgo, tmp->path() / "msvc_pgo_merged" / "err.pgd", {}, solo_fake);
+            ctx.expect(!eres.has_value() && eres.error().find(".pgd") != std::string::npos,
+                       "merge_msvc_pgo_profiles returns actionable error when no .pgd found");
+        }
+    }
+
     return ctx.summary();
 }

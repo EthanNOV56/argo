@@ -35,9 +35,12 @@ struct DualScanResult {
 [[nodiscard]] std::expected<std::string, std::string> discover_clang_scan_deps();
 
 // Probes `clang-scan-deps-21`, `clang-scan-deps`, and (on Windows) discovered LLVM paths
-// via `runner` (`--version`).
+// via `runner` (`--version`). Cached in-process keyed by effective `PATH` + `VSINSTALLDIR`.
 [[nodiscard]] std::expected<std::string, std::string>
 discover_clang_scan_deps(argo::process::ProcessRunner& runner);
+
+// Clears the in-process `discover_clang_scan_deps` discovery cache (for unit tests).
+void clear_scan_deps_cache();
 
 // Parses a P1689R5 JSON document emitted by `clang-scan-deps -format=p1689` or
 // MSVC `cl /scanDependencies` into `ModuleDeps` (supporting primary interfaces,
@@ -184,7 +187,39 @@ void push_unique_import(std::vector<std::string>& imports, std::string name) {
     return base / std::format("argo-msvc-scan-{}-{:x}.json", id, tid_hash);
 }
 
+struct ScanDepsCache {
+    std::mutex mtx;
+    std::map<std::string, std::optional<std::string>, std::less<>> env_entries;
+    std::map<std::string, std::optional<std::string>, std::less<>> runner_entries;
+};
+
+[[nodiscard]] ScanDepsCache& scan_deps_cache() {
+    static ScanDepsCache cache;
+    return cache;
+}
+
+[[nodiscard]] std::string make_scan_deps_env_key() {
+    const char* path_env = std::getenv("PATH");
+    const char* vs_env = std::getenv("VSINSTALLDIR");
+    std::string key;
+    if (path_env != nullptr) {
+        key += path_env;
+    }
+    key.push_back('\x1f');
+    if (vs_env != nullptr) {
+        key += vs_env;
+    }
+    return key;
+}
+
 } // namespace
+
+void clear_scan_deps_cache() {
+    auto& cache = scan_deps_cache();
+    std::scoped_lock lock(cache.mtx);
+    cache.env_entries.clear();
+    cache.runner_entries.clear();
+}
 
 std::expected<ScannerMode, std::string> parse_scanner_mode(std::string_view text) {
     if (text == "auto") {
@@ -201,12 +236,29 @@ std::expected<ScannerMode, std::string> parse_scanner_mode(std::string_view text
 }
 
 std::expected<std::string, std::string> discover_clang_scan_deps() {
+    const std::string env_key = make_scan_deps_env_key();
+    {
+        auto& cache = scan_deps_cache();
+        std::scoped_lock lock(cache.mtx);
+        if (const auto it = cache.env_entries.find(env_key); it != cache.env_entries.end()) {
+            if (it->second.has_value()) {
+                return *it->second;
+            }
+#ifdef _WIN32
+            return std::unexpected(
+                "clang-scan-deps.exe not found on PATH, Visual Studio LLVM, or C:\\Program Files\\LLVM\\bin");
+#else
+            return std::unexpected(
+                "clang-scan-deps not found on PATH (tried 'clang-scan-deps-21' and 'clang-scan-deps')");
+#endif
+        }
+    }
+
+    std::optional<std::string> resolved;
 #ifdef _WIN32
     if (const auto found = argo::toolchain::discover_windows_llvm_tool("clang-scan-deps")) {
-        return found->string();
+        resolved = found->string();
     }
-    return std::unexpected(
-        "clang-scan-deps.exe not found on PATH, Visual Studio LLVM, or C:\\Program Files\\LLVM\\bin");
 #else
     constexpr std::array<std::string_view, 2> kCandidates = {
         "clang-scan-deps-21",
@@ -224,7 +276,8 @@ std::expected<std::string, std::string> discover_clang_scan_deps() {
                 if (!dir.empty()) {
                     const auto full = std::filesystem::path(dir) / candidate;
                     if (is_executable_file(full)) {
-                        return std::string(candidate);
+                        resolved = std::string(candidate);
+                        break;
                     }
                 }
                 if (sep == std::string_view::npos) {
@@ -232,9 +285,26 @@ std::expected<std::string, std::string> discover_clang_scan_deps() {
                 }
                 remaining.remove_prefix(sep + 1);
             }
+            if (resolved.has_value()) {
+                break;
+            }
         }
     }
+#endif
 
+    {
+        auto& cache = scan_deps_cache();
+        std::scoped_lock lock(cache.mtx);
+        cache.env_entries.insert_or_assign(env_key, resolved);
+    }
+
+    if (resolved.has_value()) {
+        return *resolved;
+    }
+#ifdef _WIN32
+    return std::unexpected(
+        "clang-scan-deps.exe not found on PATH, Visual Studio LLVM, or C:\\Program Files\\LLVM\\bin");
+#else
     return std::unexpected(
         "clang-scan-deps not found on PATH (tried 'clang-scan-deps-21' and 'clang-scan-deps')");
 #endif
@@ -242,6 +312,20 @@ std::expected<std::string, std::string> discover_clang_scan_deps() {
 
 std::expected<std::string, std::string>
 discover_clang_scan_deps(argo::process::ProcessRunner& runner) {
+    const std::string env_key = make_scan_deps_env_key();
+    {
+        auto& cache = scan_deps_cache();
+        std::scoped_lock lock(cache.mtx);
+        if (const auto it = cache.runner_entries.find(env_key); it != cache.runner_entries.end()) {
+            if (it->second.has_value()) {
+                return *it->second;
+            }
+            return std::unexpected(
+                "clang-scan-deps not found (tried 'clang-scan-deps-21' and 'clang-scan-deps'); "
+                "install clang-tools to use P1689R5 module scanning");
+        }
+    }
+
     std::vector<std::string> candidates = {
         "clang-scan-deps-21",
         "clang-scan-deps",
@@ -255,14 +339,26 @@ discover_clang_scan_deps(argo::process::ProcessRunner& runner) {
     }
 #endif
 
+    std::optional<std::string> resolved;
     for (const auto& candidate : candidates) {
         argo::process::CommandSpec probe;
         probe.args = {candidate, "--version"};
         probe.capture_output = true;
         const auto res = runner.run(probe);
         if (res && res->exit_code == 0) {
-            return candidate;
+            resolved = candidate;
+            break;
         }
+    }
+
+    {
+        auto& cache = scan_deps_cache();
+        std::scoped_lock lock(cache.mtx);
+        cache.runner_entries.insert_or_assign(env_key, resolved);
+    }
+
+    if (resolved.has_value()) {
+        return *resolved;
     }
     return std::unexpected(
         "clang-scan-deps not found (tried 'clang-scan-deps-21' and 'clang-scan-deps'); "

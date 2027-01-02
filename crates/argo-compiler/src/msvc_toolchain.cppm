@@ -53,9 +53,16 @@ void clear_msvc_probe_cache();
                                                  std::string_view source_filename);
 
 // Discovers Visual Studio / MSVC (`cl.exe`, `link.exe`, `lib.exe`, `std.ixx`)
-// and probes `/std:c++23preview` support once.
+// and reads or probes `/std:c++23preview` support once (persisted in `vs_env`).
 [[nodiscard]] std::expected<MsvcConfig, std::string>
 discover_msvc_config(argo::process::ProcessRunner& runner);
+
+// Extended overload allowing tests to override the `vs_env` disk cache directory
+// and optionally bypass the active Developer Shell fast path.
+[[nodiscard]] std::expected<MsvcConfig, std::string>
+discover_msvc_config(argo::process::ProcessRunner& runner,
+                     const std::filesystem::path& cache_dir_override,
+                     bool allow_fast_path = true);
 
 class MsvcToolchain final : public Toolchain {
   public:
@@ -250,6 +257,15 @@ ensure_parent_dir(const std::filesystem::path& file_path) {
     return false;
 }
 
+[[nodiscard]] bool has_explicit_msvc_gl_flag(std::span<const std::string> flags) noexcept {
+    for (const auto& f : flags) {
+        if (f == "/GL" || f == "-GL") {
+            return true;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] std::string_view msvc_opt_flag(int opt_level) noexcept {
     if (opt_level <= 0) {
         return "/Od";
@@ -298,7 +314,8 @@ void append_msvc_codegen_flags(std::vector<std::string>& args, const CompileOpti
     if (!detail::has_explicit_msvc_crt_flag(opts.flags)) {
         args.emplace_back(detail::msvc_crt_flag(opts));
     }
-    if (include_lto && !detail::normalize_lto_mode(opts.lto).empty()) {
+    if (include_lto && !detail::normalize_lto_mode(opts.lto).empty() &&
+        !has_explicit_msvc_gl_flag(opts.flags)) {
         args.emplace_back("/GL");
     }
     for (const auto& def : opts.defines) {
@@ -322,7 +339,10 @@ void append_msvc_user_compile_flags(std::vector<std::string>& args, const Compil
     if (!detail::has_explicit_msvc_crt_flag(opts.flags)) {
         args.emplace_back(detail::msvc_crt_flag(opts));
     }
-    if (include_codegen_opt && !detail::normalize_lto_mode(opts.lto).empty()) {
+    const bool want_gl = include_codegen_opt &&
+                         (!detail::normalize_lto_mode(opts.lto).empty() || opts.pgo_generate ||
+                          !opts.pgo_use.empty());
+    if (want_gl && !has_explicit_msvc_gl_flag(opts.flags)) {
         args.emplace_back("/GL");
     }
     for (const auto& inc : opts.include_dirs) {
@@ -539,12 +559,23 @@ void clear_msvc_probe_cache() {
 }
 
 std::expected<MsvcConfig, std::string> discover_msvc_config(argo::process::ProcessRunner& runner) {
-    auto vs = discover_vs_env(runner);
+    return discover_msvc_config(runner, resolve_vs_env_cache_root(), /*allow_fast_path=*/true);
+}
+
+std::expected<MsvcConfig, std::string>
+discover_msvc_config(argo::process::ProcessRunner& runner,
+                     const std::filesystem::path& cache_dir_override, bool allow_fast_path) {
+    auto vs = discover_vs_env(runner, cache_dir_override, "amd64", allow_fast_path);
     if (!vs) {
         return std::unexpected(std::move(vs.error()));
     }
-    const bool has_23preview =
-        probe_msvc_cpp23preview(vs->cl_exe.string(), vs->env_overrides, runner);
+    bool has_23preview = false;
+    if (vs->supports_cpp23preview.has_value()) {
+        has_23preview = *vs->supports_cpp23preview;
+    } else {
+        has_23preview = probe_msvc_cpp23preview(vs->cl_exe.string(), vs->env_overrides, runner);
+        persist_vs_env_cpp23preview(*vs, has_23preview, cache_dir_override);
+    }
 
     MsvcConfig cfg;
     cfg.compiler = vs->cl_exe.string();
@@ -561,12 +592,15 @@ std::expected<MsvcConfig, std::string> discover_msvc_config(argo::process::Proce
 MsvcToolchain::MsvcToolchain(MsvcConfig config) : config_(std::move(config)) {}
 
 std::string MsvcToolchain::fingerprint(const CompileOptions& opts) const {
+    const std::string pgo_meta = detail::pgo_profile_fingerprint_token(opts.pgo_use);
     const std::string std_flag = msvc_std_flag(opts, config_.supports_cpp23preview);
     const std::string_view crt_tok = detail::crt_fingerprint_token(opts);
     std::string payload = std::format(
-        "msvc|{}|{}|{}|{}|{}|{}|O{}|g{}|crt={}|T{}|lto{}", config_.compiler, config_.linker,
-        config_.archiver, config_.std_ixx.string(), config_.msvc_version, std_flag, opts.opt_level,
-        opts.debug ? 1 : 0, crt_tok, opts.target_triple, detail::normalize_lto_mode(opts.lto));
+        "msvc|{}|{}|{}|{}|{}|{}|O{}|g{}|crt={}|T{}|lto{}|pgog{}|pgou{}|pgom{}", config_.compiler,
+        config_.linker, config_.archiver, config_.std_ixx.string(), config_.msvc_version, std_flag,
+        opts.opt_level, opts.debug ? 1 : 0, crt_tok, opts.target_triple,
+        detail::normalize_lto_mode(opts.lto), opts.pgo_generate ? 1 : 0, opts.pgo_use.string(),
+        pgo_meta);
     auto append_list = [&](std::string_view tag, std::span<const std::string> items) {
         payload += '|';
         payload += tag;
@@ -587,28 +621,44 @@ std::string MsvcToolchain::fingerprint(const CompileOptions& opts) const {
 
 std::string MsvcToolchain::std_fingerprint(const CompileOptions& opts) const {
     const std::string std_flag = msvc_std_flag(opts, config_.supports_cpp23preview);
-    const std::string_view crt_tok = detail::crt_fingerprint_token(opts);
+    const std::string_view eff_opt = msvc_opt_flag(opts.opt_level);
+    const std::string_view eff_crt = detail::effective_msvc_crt_token(opts);
     std::string payload = std::format(
-        "msvc-std-v1|{}|{}|{}|{}|O{}|g{}|crt={}", config_.compiler, config_.std_ixx.string(),
-        config_.msvc_version, std_flag, opts.opt_level, opts.debug ? 1 : 0, crt_tok);
+        "msvc-std-v2|{}|{}|{}|{}|{}|g{}|crt={}", config_.compiler, config_.std_ixx.string(),
+        config_.msvc_version, std_flag, eff_opt, opts.debug ? 1 : 0, eff_crt);
     if (!opts.target_triple.empty()) {
         payload += "\x1fT=";
         payload += opts.target_triple;
     }
-    if (const auto lto = detail::normalize_lto_mode(opts.lto); !lto.empty()) {
+    const bool effective_gl =
+        !detail::normalize_lto_mode(opts.lto).empty() || has_explicit_msvc_gl_flag(opts.flags);
+    if (effective_gl) {
         payload += "\x1f/GL";
     }
+
+    std::set<std::string, std::less<>> compat_tokens;
     for (const auto& def : opts.defines) {
         if (detail::is_msvc_bmi_compat_define(def)) {
-            payload += "\x1f/D";
-            payload += def;
+            compat_tokens.insert("/D" + def);
         }
     }
     for (const auto& flag : opts.flags) {
-        if (detail::is_msvc_bmi_compat_flag(flag)) {
-            payload += '\x1f';
-            payload += flag;
+        if (detail::is_msvc_unconditional_std_flag(flag) || detail::is_msvc_crt_switch(flag) ||
+            flag == "/GL" || flag == "-GL") {
+            continue;
         }
+        if (!detail::is_msvc_bmi_compat_flag(flag)) {
+            continue;
+        }
+        if (flag.starts_with("-D") && detail::is_msvc_bmi_compat_define(flag.substr(2))) {
+            compat_tokens.insert("/D" + flag.substr(2));
+        } else {
+            compat_tokens.insert(flag);
+        }
+    }
+    for (const auto& tok : compat_tokens) {
+        payload += '\x1f';
+        payload += tok;
     }
     return std::format("{:016x}", fnv1a_64(payload));
 }
@@ -686,7 +736,9 @@ std::vector<std::string> MsvcToolchain::c_source_compile_args(
     if (!detail::has_explicit_msvc_crt_flag(opts.flags)) {
         args.emplace_back(detail::msvc_crt_flag(opts));
     }
-    if (!detail::normalize_lto_mode(opts.lto).empty()) {
+    const bool want_gl =
+        !detail::normalize_lto_mode(opts.lto).empty() || opts.pgo_generate || !opts.pgo_use.empty();
+    if (want_gl && !has_explicit_msvc_gl_flag(opts.flags)) {
         args.emplace_back("/GL");
     }
     for (const auto& inc : opts.include_dirs) {
@@ -755,6 +807,9 @@ MsvcToolchain::ensure_std_module(const std::filesystem::path& out_dir, const Com
     }
     const auto saved_fp = argo::fs::read_text_file(fp_file);
     if (*ifc_exists && *obj_exists && saved_fp && *saved_fp == expected_fp) {
+        if (config_.use_global_std_cache) {
+            touch_std_cache_entry(out_dir);
+        }
         return paths;
     }
 
@@ -786,19 +841,25 @@ MsvcToolchain::ensure_std_module(const std::filesystem::path& out_dir, const Com
         std::error_code ec;
         std::filesystem::remove(tmp_ifc, ec);
         std::filesystem::remove(tmp_obj, ec);
+        detail::remove_dir_if_empty(out_dir);
         return std::unexpected(r.error());
     }
 
     if (auto c_ifc = argo::fs::commit_file_if_changed(tmp_ifc, paths.pcm); !c_ifc) {
         std::error_code ec;
         std::filesystem::remove(tmp_obj, ec);
+        detail::remove_dir_if_empty(out_dir);
         return std::unexpected(c_ifc.error());
     }
     if (auto c_obj = argo::fs::commit_file_if_changed(tmp_obj, paths.obj); !c_obj) {
+        detail::remove_dir_if_empty(out_dir);
         return std::unexpected(c_obj.error());
     }
     if (auto r = argo::fs::write_text_file_atomic(fp_file, expected_fp); !r) {
         return std::unexpected(r.error());
+    }
+    if (config_.use_global_std_cache) {
+        detail::maybe_auto_prune_global_std_cache(out_dir);
     }
     return paths;
 }
@@ -990,8 +1051,22 @@ MsvcToolchain::link_executable(std::span<const std::filesystem::path> objects,
     if (opts.debug) {
         args.emplace_back("/DEBUG");
     }
-    if (!detail::normalize_lto_mode(opts.lto).empty()) {
+    if (opts.pgo_generate) {
+        auto pgd_path = output_exe;
+        pgd_path.replace_extension(".pgd");
         args.emplace_back("/LTCG");
+        args.emplace_back("/GENPROFILE");
+        args.push_back("/PGD:" + pgd_path.string());
+    } else if (!opts.pgo_use.empty()) {
+        args.emplace_back("/LTCG");
+        args.push_back("/USEPROFILE:PGD=" + opts.pgo_use.string());
+    } else {
+        const auto lto_mode = detail::normalize_lto_mode(opts.lto);
+        if (lto_mode == "thin") {
+            args.emplace_back("/LTCG:incremental");
+        } else if (lto_mode == "fat") {
+            args.emplace_back("/LTCG");
+        }
     }
     args.reserve(args.size() + objects.size() + opts.link_dirs.size() + opts.link_flags.size() +
                  opts.links.size());
@@ -1028,8 +1103,22 @@ MsvcToolchain::link_shared_lib(std::span<const std::filesystem::path> objects,
     if (opts.debug) {
         args.emplace_back("/DEBUG");
     }
-    if (!detail::normalize_lto_mode(opts.lto).empty()) {
+    if (opts.pgo_generate) {
+        auto pgd_path = output_so;
+        pgd_path.replace_extension(".pgd");
         args.emplace_back("/LTCG");
+        args.emplace_back("/GENPROFILE");
+        args.push_back("/PGD:" + pgd_path.string());
+    } else if (!opts.pgo_use.empty()) {
+        args.emplace_back("/LTCG");
+        args.push_back("/USEPROFILE:PGD=" + opts.pgo_use.string());
+    } else {
+        const auto lto_mode = detail::normalize_lto_mode(opts.lto);
+        if (lto_mode == "thin") {
+            args.emplace_back("/LTCG:incremental");
+        } else if (lto_mode == "fat") {
+            args.emplace_back("/LTCG");
+        }
     }
     args.reserve(args.size() + objects.size() + opts.link_dirs.size() + opts.link_flags.size() +
                  opts.links.size());

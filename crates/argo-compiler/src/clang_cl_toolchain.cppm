@@ -229,14 +229,30 @@ ensure_parent_dir(const std::filesystem::path& file_path) {
     return low == "lld-link" || low == "lld-link.exe" || low == "lld";
 }
 
-[[nodiscard]] std::string_view clang_cl_opt_flag(int opt_level) noexcept {
+void append_clang_cl_opt_flags(std::vector<std::string>& args, int opt_level) {
+    if (opt_level <= 0) {
+        args.emplace_back("/Od");
+    } else if (opt_level == 1) {
+        args.emplace_back("/O1");
+    } else if (opt_level == 2) {
+        args.emplace_back("/O2");
+    } else {
+        args.emplace_back("/O2");
+        args.emplace_back("/clang:-O3");
+    }
+}
+
+[[nodiscard]] std::string_view clang_cl_effective_opt_token(int opt_level) noexcept {
     if (opt_level <= 0) {
         return "/Od";
     }
     if (opt_level == 1) {
         return "/O1";
     }
-    return "/O2";
+    if (opt_level == 2) {
+        return "/O2";
+    }
+    return "/O2+/clang:-O3";
 }
 
 void append_clang_cl_lto(std::vector<std::string>& args, const CompileOptions& opts) {
@@ -281,7 +297,7 @@ void append_clang_cl_codegen_flags(std::vector<std::string>& args, const Compile
     if (!opts.target_triple.empty()) {
         args.push_back("--target=" + opts.target_triple);
     }
-    args.emplace_back(clang_cl_opt_flag(opts.opt_level));
+    append_clang_cl_opt_flags(args, opts.opt_level);
     if (opts.debug && !has_explicit_debug_flag(opts.flags)) {
         args.emplace_back("/Z7");
     }
@@ -315,7 +331,7 @@ void append_clang_cl_user_compile_flags(std::vector<std::string>& args, const Co
     if (!opts.target_triple.empty()) {
         args.push_back("--target=" + opts.target_triple);
     }
-    args.emplace_back(clang_cl_opt_flag(opts.opt_level));
+    append_clang_cl_opt_flags(args, opts.opt_level);
     if (opts.debug && include_codegen_opt && !has_explicit_debug_flag(opts.flags)) {
         args.emplace_back("/Z7");
     }
@@ -448,10 +464,11 @@ std::string ClangClToolchain::fingerprint(const CompileOptions& opts) const {
 
 std::string ClangClToolchain::std_fingerprint(const CompileOptions& opts) const {
     const std::string std_flag = clang_cl_std_flag(opts, config_.supports_cpp23preview);
-    const std::string_view crt_tok = detail::crt_fingerprint_token(opts);
-    std::string payload = std::format(
-        "clang-cl-std-v1|{}|{}|{}|O{}|g{}|crt={}", config_.compiler, config_.std_ixx.string(),
-        std_flag, opts.opt_level, opts.debug ? 1 : 0, crt_tok);
+    const std::string_view eff_opt = clang_cl_effective_opt_token(opts.opt_level);
+    const std::string_view eff_crt = detail::effective_msvc_crt_token(opts);
+    std::string payload = std::format("clang-cl-std-v2|{}|{}|{}|{}|g{}|crt={}", config_.compiler,
+                                      config_.std_ixx.string(), std_flag, eff_opt,
+                                      opts.debug ? 1 : 0, eff_crt);
     if (!opts.target_triple.empty()) {
         payload += "\x1f--target=";
         payload += opts.target_triple;
@@ -460,17 +477,29 @@ std::string ClangClToolchain::std_fingerprint(const CompileOptions& opts) const 
         payload += "\x1flto=";
         payload += lto;
     }
+
+    std::set<std::string, std::less<>> compat_tokens;
     for (const auto& def : opts.defines) {
         if (detail::is_msvc_bmi_compat_define(def)) {
-            payload += "\x1f/D";
-            payload += def;
+            compat_tokens.insert("/D" + def);
         }
     }
     for (const auto& flag : opts.flags) {
-        if (detail::is_msvc_bmi_compat_flag(flag)) {
-            payload += '\x1f';
-            payload += flag;
+        if (detail::is_msvc_unconditional_std_flag(flag) || detail::is_msvc_crt_switch(flag)) {
+            continue;
         }
+        if (!detail::is_msvc_bmi_compat_flag(flag)) {
+            continue;
+        }
+        if (flag.starts_with("-D") && detail::is_msvc_bmi_compat_define(flag.substr(2))) {
+            compat_tokens.insert("/D" + flag.substr(2));
+        } else {
+            compat_tokens.insert(flag);
+        }
+    }
+    for (const auto& tok : compat_tokens) {
+        payload += '\x1f';
+        payload += tok;
     }
     return std::format("{:016x}", fnv1a_64(payload));
 }
@@ -535,7 +564,7 @@ std::vector<std::string> ClangClToolchain::c_source_compile_args(
     if (!opts.target_triple.empty()) {
         args.push_back("--target=" + opts.target_triple);
     }
-    args.emplace_back(clang_cl_opt_flag(opts.opt_level));
+    append_clang_cl_opt_flags(args, opts.opt_level);
     if (opts.debug && !has_explicit_debug_flag(opts.flags)) {
         args.emplace_back("/Z7");
     }
@@ -611,6 +640,9 @@ ClangClToolchain::ensure_std_module(const std::filesystem::path& out_dir,
     }
     const auto saved_fp = argo::fs::read_text_file(fp_file);
     if (*pcm_exists && *obj_exists && saved_fp && *saved_fp == expected_fp) {
+        if (config_.use_global_std_cache) {
+            touch_std_cache_entry(out_dir);
+        }
         return paths;
     }
 
@@ -647,19 +679,25 @@ ClangClToolchain::ensure_std_module(const std::filesystem::path& out_dir,
         std::error_code ec;
         std::filesystem::remove(tmp_pcm, ec);
         std::filesystem::remove(tmp_obj, ec);
+        detail::remove_dir_if_empty(out_dir);
         return std::unexpected(r.error());
     }
 
     if (auto c_pcm = argo::fs::commit_file_if_changed(tmp_pcm, paths.pcm); !c_pcm) {
         std::error_code ec;
         std::filesystem::remove(tmp_obj, ec);
+        detail::remove_dir_if_empty(out_dir);
         return std::unexpected(c_pcm.error());
     }
     if (auto c_obj = argo::fs::commit_file_if_changed(tmp_obj, paths.obj); !c_obj) {
+        detail::remove_dir_if_empty(out_dir);
         return std::unexpected(c_obj.error());
     }
     if (auto r = argo::fs::write_text_file_atomic(fp_file, expected_fp); !r) {
         return std::unexpected(r.error());
+    }
+    if (config_.use_global_std_cache) {
+        detail::maybe_auto_prune_global_std_cache(out_dir);
     }
     return paths;
 }
@@ -856,6 +894,10 @@ ClangClToolchain::link_executable(std::span<const std::filesystem::path> objects
         if (opts.debug) {
             args.emplace_back("/DEBUG");
         }
+        if (detail::normalize_lto_mode(opts.lto) == "thin" && is_lld_linker(config_.linker)) {
+            const auto cache_dir = detail::resolve_thinlto_cache_dir(opts, output_exe);
+            args.push_back("/lldltocache:" + cache_dir.string());
+        }
         detail::append_msvc_link_dirs_and_libs(args, opts);
 
         return detail::run_checked(runner, std::move(args), "link executable",
@@ -870,6 +912,10 @@ ClangClToolchain::link_executable(std::span<const std::filesystem::path> objects
     };
     if (opts.debug) {
         args.emplace_back("/DEBUG");
+    }
+    if (detail::normalize_lto_mode(opts.lto) == "thin" && is_lld_linker(config_.linker)) {
+        const auto cache_dir = detail::resolve_thinlto_cache_dir(opts, output_exe);
+        args.push_back("/lldltocache:" + cache_dir.string());
     }
     args.reserve(args.size() + objects.size() + opts.link_dirs.size() + opts.link_flags.size() +
                  opts.links.size());
@@ -929,6 +975,10 @@ ClangClToolchain::link_shared_lib(std::span<const std::filesystem::path> objects
         if (opts.debug) {
             args.emplace_back("/DEBUG");
         }
+        if (detail::normalize_lto_mode(opts.lto) == "thin" && is_lld_linker(config_.linker)) {
+            const auto cache_dir = detail::resolve_thinlto_cache_dir(opts, output_so);
+            args.push_back("/lldltocache:" + cache_dir.string());
+        }
         detail::append_msvc_link_dirs_and_libs(args, opts);
 
         return detail::run_checked(runner, std::move(args), "link shared library",
@@ -945,6 +995,10 @@ ClangClToolchain::link_shared_lib(std::span<const std::filesystem::path> objects
     };
     if (opts.debug) {
         args.emplace_back("/DEBUG");
+    }
+    if (detail::normalize_lto_mode(opts.lto) == "thin" && is_lld_linker(config_.linker)) {
+        const auto cache_dir = detail::resolve_thinlto_cache_dir(opts, output_so);
+        args.push_back("/lldltocache:" + cache_dir.string());
     }
     args.reserve(args.size() + objects.size() + opts.link_dirs.size() + opts.link_flags.size() +
                  opts.links.size());

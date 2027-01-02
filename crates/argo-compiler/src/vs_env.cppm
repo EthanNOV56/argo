@@ -27,6 +27,15 @@ struct VsEnv {
     // WindowsSdkDir, etc.) passed via `CommandSpec::env_overrides`. Empty when the
     // active process already runs inside a Visual Studio Developer Shell.
     std::map<std::string, std::string> env_overrides;
+    // Optional companion `pgomgr.exe` alongside `cl.exe` for native MSVC PGO merging.
+    std::filesystem::path pgomgr_exe = {};
+    // Cached `/std:c++23preview` probe result persisted in the `vs_env` disk snapshot.
+    std::optional<bool> supports_cpp23preview = std::nullopt;
+    // Canonical target architecture ("amd64", "arm64", "x86") and `cl.exe` metadata
+    // persisted so fast-path disk cache lookup can validate snapshots without `vswhere.exe`.
+    std::string arch = {};
+    std::int64_t cl_mtime_ns = 0;
+    std::uintmax_t cl_size = 0;
 };
 
 struct WindowsLlvmTools {
@@ -66,6 +75,11 @@ parse_windows_set_output(std::string_view set_stdout);
 // Atomically persists a `VsEnv` snapshot JSON file to disk.
 [[nodiscard]] std::expected<void, std::string>
 save_vs_env_cache(const std::filesystem::path& cache_file, const VsEnv& env);
+
+// Persists a probed `/std:c++23preview` capability flag into the matching `vs_env`
+// disk snapshot (best-effort, non-fatal) and updates the in-process memory cache.
+void persist_vs_env_cpp23preview(const VsEnv& env, bool supported,
+                                 const std::filesystem::path& cache_dir_override = {});
 
 // Clears the in-process `VsEnv` discovery cache (primarily for unit tests).
 void clear_vs_env_memory_cache();
@@ -382,6 +396,14 @@ locate_std_ixx_from_cl_or_env(const std::filesystem::path& cl_exe) {
             lib_exe = std::move(*found);
         }
     }
+    auto pgomgr = cl_dir / "pgomgr.exe";
+    if (!is_regular_file_noexcept(pgomgr)) {
+        if (auto found = find_windows_executable_in_path("pgomgr.exe")) {
+            pgomgr = std::move(*found);
+        } else {
+            pgomgr.clear();
+        }
+    }
 
     const auto std_ixx = locate_std_ixx_from_cl_or_env(*cl);
     if (!std_ixx) {
@@ -392,9 +414,15 @@ locate_std_ixx_from_cl_or_env(const std::filesystem::path& cl_exe) {
     env.cl_exe = cl->lexically_normal();
     env.link_exe = link.lexically_normal();
     env.lib_exe = lib_exe.lexically_normal();
+    env.pgomgr_exe = pgomgr.empty() ? std::filesystem::path{} : pgomgr.lexically_normal();
     env.std_ixx = std_ixx->lexically_normal();
     env.msvc_version = infer_msvc_version(env.std_ixx, env.cl_exe);
     env.install_dir = infer_vs_install_dir(env.std_ixx);
+    env.arch = std::string(normalize_arch_spec(cl_dir.filename().string()).canonical);
+    if (const auto meta = argo::fs::file_meta(env.cl_exe)) {
+        env.cl_mtime_ns = meta->mtime_ns;
+        env.cl_size = meta->size;
+    }
     // Active Developer Shell already provides INCLUDE, LIB, PATH, etc.
     env.env_overrides.clear();
     return env;
@@ -443,6 +471,7 @@ struct MsvcToolsetPaths {
     std::filesystem::path cl_exe;
     std::filesystem::path link_exe;
     std::filesystem::path lib_exe;
+    std::filesystem::path pgomgr_exe;
     std::filesystem::path std_ixx;
 };
 
@@ -494,12 +523,14 @@ locate_msvc_toolset_in_install(const std::filesystem::path& install_dir, const A
         }
         const auto link = bin_dir / "link.exe";
         const auto lib = bin_dir / "lib.exe";
+        const auto pgomgr = bin_dir / "pgomgr.exe";
         const auto std_ixx = toolset / "modules" / "std.ixx";
         return MsvcToolsetPaths{
             ver,
             cl.lexically_normal(),
             link.lexically_normal(),
             lib.lexically_normal(),
+            is_regular_file_noexcept(pgomgr) ? pgomgr.lexically_normal() : std::filesystem::path{},
             std_ixx.lexically_normal(),
         };
     }
@@ -516,6 +547,108 @@ struct VsEnvMemoryCache {
 [[nodiscard]] VsEnvMemoryCache& vs_env_memory_cache() {
     static VsEnvMemoryCache cache;
     return cache;
+}
+
+[[nodiscard]] std::string normalized_path_key(const std::filesystem::path& p) {
+    return to_ascii_lower(p.lexically_normal().generic_string());
+}
+
+[[nodiscard]] std::vector<std::filesystem::path>
+list_vs_env_cache_files_newest_first(const std::filesystem::path& cache_dir) {
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
+    std::error_code ec;
+    if (cache_dir.empty() || !std::filesystem::is_directory(cache_dir, ec) || ec) {
+        return {};
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(cache_dir, ec)) {
+        if (ec) {
+            break;
+        }
+        std::error_code f_ec;
+        if (!entry.is_regular_file(f_ec) || f_ec) {
+            continue;
+        }
+        const auto& p = entry.path();
+        if (to_ascii_lower(p.extension().string()) != ".json") {
+            continue;
+        }
+        std::error_code t_ec;
+        const auto mtime = entry.last_write_time(t_ec);
+        files.emplace_back(t_ec ? std::filesystem::file_time_type::min() : mtime, p);
+    }
+    std::ranges::sort(files, [](const auto& a, const auto& b) {
+        if (a.first != b.first) {
+            return a.first > b.first;
+        }
+        return a.second.filename().string() > b.second.filename().string();
+    });
+    std::vector<std::filesystem::path> ordered;
+    ordered.reserve(files.size());
+    for (auto& [_, path] : files) {
+        ordered.push_back(std::move(path));
+    }
+    return ordered;
+}
+
+// Fast-path disk cache lookup executed BEFORE spawning `vswhere.exe`.
+// Returns the newest valid snapshot matching `arch_spec` whose `cl_exe` still exists
+// with matching `mtime_ns` & `size` AND whose `std_ixx` still exists.
+[[nodiscard]] std::optional<VsEnv>
+try_load_fast_disk_vs_env(const std::filesystem::path& cache_dir, const ArchSpec& arch_spec) {
+    for (const auto& file : list_vs_env_cache_files_newest_first(cache_dir)) {
+        auto cached = load_vs_env_cache(file);
+        if (!cached) {
+            continue;
+        }
+        if (!cached->env_overrides.contains("INCLUDE") || !cached->env_overrides.contains("LIB")) {
+            continue;
+        }
+        if (!cached->arch.empty()) {
+            if (normalize_arch_spec(cached->arch).canonical != arch_spec.canonical) {
+                continue;
+            }
+        } else if (arch_spec.canonical != "amd64") {
+            continue;
+        }
+        if (!is_regular_file_noexcept(cached->cl_exe) ||
+            !is_regular_file_noexcept(cached->std_ixx)) {
+            continue;
+        }
+        if (cached->cl_mtime_ns == 0 && cached->cl_size == 0) {
+            continue;
+        }
+        const auto cl_meta = argo::fs::file_meta(cached->cl_exe);
+        if (!cl_meta || cl_meta->mtime_ns != cached->cl_mtime_ns ||
+            cl_meta->size != cached->cl_size) {
+            continue;
+        }
+        return cached;
+    }
+    return std::nullopt;
+}
+
+// Looks up a persisted `supports_cpp23preview` flag matching `(cl_exe, mtime_ns, size)`
+// in `cache_dir` (used when running inside an active VS Developer Shell so `cl.exe /Zs`
+// is still skipped on steady-state invocations).
+[[nodiscard]] std::optional<bool>
+find_persisted_cpp23preview(const std::filesystem::path& cache_dir,
+                            const std::filesystem::path& cl_exe, std::int64_t cl_mtime_ns,
+                            std::uintmax_t cl_size) {
+    if (cache_dir.empty() || cl_exe.empty() || (cl_mtime_ns == 0 && cl_size == 0)) {
+        return std::nullopt;
+    }
+    const std::string want_cl = normalized_path_key(cl_exe);
+    for (const auto& file : list_vs_env_cache_files_newest_first(cache_dir)) {
+        const auto cached = load_vs_env_cache(file);
+        if (!cached || !cached->supports_cpp23preview.has_value()) {
+            continue;
+        }
+        if (normalized_path_key(cached->cl_exe) == want_cl &&
+            cached->cl_mtime_ns == cl_mtime_ns && cached->cl_size == cl_size) {
+            return cached->supports_cpp23preview;
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -665,6 +798,33 @@ std::optional<VsEnv> load_vs_env_cache(const std::filesystem::path& cache_file) 
     env.install_dir = *install_dir;
     env.msvc_version = *msvc_ver;
 
+    if (const auto pgomgr = read_str("pgomgr_exe"); pgomgr && !pgomgr->empty()) {
+        env.pgomgr_exe = *pgomgr;
+    } else if (!env.cl_exe.empty()) {
+        const auto sibling = env.cl_exe.parent_path() / "pgomgr.exe";
+        if (is_regular_file_noexcept(sibling)) {
+            env.pgomgr_exe = sibling.lexically_normal();
+        }
+    }
+    if (const auto* preview_v = parsed->find("supports_cpp23preview")) {
+        if (const auto* b = preview_v->as_bool()) {
+            env.supports_cpp23preview = *b;
+        }
+    }
+    if (const auto arch = read_str("arch"); arch && !arch->empty()) {
+        env.arch = *arch;
+    }
+    if (const auto* mtime_v = parsed->find("cl_mtime_ns")) {
+        if (const auto* iv = mtime_v->as_int()) {
+            env.cl_mtime_ns = *iv;
+        }
+    }
+    if (const auto* size_v = parsed->find("cl_size")) {
+        if (const auto* iv = size_v->as_int(); iv != nullptr && *iv >= 0) {
+            env.cl_size = static_cast<std::uintmax_t>(*iv);
+        }
+    }
+
     if (const auto* overrides_v = parsed->find("env_overrides")) {
         const auto* obj = overrides_v->as_object();
         if (obj == nullptr) {
@@ -687,6 +847,15 @@ std::expected<void, std::string> save_vs_env_cache(const std::filesystem::path& 
         }
     }
 
+    std::int64_t cl_mtime_ns = env.cl_mtime_ns;
+    std::uintmax_t cl_size = env.cl_size;
+    if (cl_mtime_ns == 0 && cl_size == 0 && is_regular_file_noexcept(env.cl_exe)) {
+        if (const auto meta = argo::fs::file_meta(env.cl_exe)) {
+            cl_mtime_ns = meta->mtime_ns;
+            cl_size = meta->size;
+        }
+    }
+
     argo::json::JsonValue::Object overrides_obj;
     for (const auto& [k, v] : env.env_overrides) {
         overrides_obj.insert_or_assign(k, argo::json::JsonValue{v});
@@ -700,11 +869,90 @@ std::expected<void, std::string> save_vs_env_cache(const std::filesystem::path& 
     root.insert_or_assign("std_ixx", argo::json::JsonValue{env.std_ixx.string()});
     root.insert_or_assign("install_dir", argo::json::JsonValue{env.install_dir.string()});
     root.insert_or_assign("msvc_version", argo::json::JsonValue{env.msvc_version});
+    if (!env.pgomgr_exe.empty()) {
+        root.insert_or_assign("pgomgr_exe", argo::json::JsonValue{env.pgomgr_exe.string()});
+    }
+    if (env.supports_cpp23preview.has_value()) {
+        root.insert_or_assign("supports_cpp23preview",
+                              argo::json::JsonValue{*env.supports_cpp23preview});
+    }
+    if (!env.arch.empty()) {
+        root.insert_or_assign("arch", argo::json::JsonValue{env.arch});
+    }
+    if (cl_mtime_ns != 0 || cl_size != 0) {
+        root.insert_or_assign("cl_mtime_ns", argo::json::JsonValue{cl_mtime_ns});
+        root.insert_or_assign("cl_size",
+                              argo::json::JsonValue{static_cast<std::int64_t>(cl_size)});
+    }
     root.insert_or_assign("env_overrides", argo::json::JsonValue{std::move(overrides_obj)});
 
     const std::string json = argo::json::serialize_json(argo::json::JsonValue{std::move(root)},
                                                         /*pretty=*/true);
     return argo::fs::write_text_file_atomic(cache_file, json);
+}
+
+void persist_vs_env_cpp23preview(const VsEnv& env, bool supported,
+                                 const std::filesystem::path& cache_dir_override) {
+    const std::string want_cl = normalized_path_key(env.cl_exe);
+    std::int64_t cl_mtime_ns = env.cl_mtime_ns;
+    std::uintmax_t cl_size = env.cl_size;
+    if (cl_mtime_ns == 0 && cl_size == 0 && is_regular_file_noexcept(env.cl_exe)) {
+        if (const auto meta = argo::fs::file_meta(env.cl_exe)) {
+            cl_mtime_ns = meta->mtime_ns;
+            cl_size = meta->size;
+        }
+    }
+
+    {
+        auto& cache = vs_env_memory_cache();
+        std::scoped_lock lock(cache.mtx);
+        for (auto& [_, entry] : cache.entries) {
+            if (normalized_path_key(entry.cl_exe) == want_cl &&
+                (cl_mtime_ns == 0 || entry.cl_mtime_ns == 0 || entry.cl_mtime_ns == cl_mtime_ns)) {
+                entry.supports_cpp23preview = supported;
+            }
+        }
+    }
+
+    const std::filesystem::path cache_root =
+        cache_dir_override.empty() ? resolve_vs_env_cache_root() : cache_dir_override;
+    if (cache_root.empty() || env.install_dir.empty() || env.msvc_version.empty()) {
+        return;
+    }
+
+    const std::string eff_arch =
+        env.arch.empty() ? std::string("amd64")
+                         : std::string(normalize_arch_spec(env.arch).canonical);
+    std::optional<argo::fs::FileMeta> cl_meta;
+    if (cl_mtime_ns != 0 || cl_size != 0) {
+        cl_meta = argo::fs::FileMeta{cl_mtime_ns, cl_size};
+    }
+    const std::string key =
+        compute_vs_env_cache_key(env.install_dir, env.msvc_version, eff_arch, cl_meta);
+    const auto cache_file = cache_root / (key + ".json");
+
+    if (auto existing = load_vs_env_cache(cache_file)) {
+        existing->supports_cpp23preview = supported;
+        if (existing->arch.empty()) {
+            existing->arch = eff_arch;
+        }
+        if (existing->cl_mtime_ns == 0 && existing->cl_size == 0) {
+            existing->cl_mtime_ns = cl_mtime_ns;
+            existing->cl_size = cl_size;
+        }
+        if (existing->pgomgr_exe.empty() && !env.pgomgr_exe.empty()) {
+            existing->pgomgr_exe = env.pgomgr_exe;
+        }
+        (void)save_vs_env_cache(cache_file, *existing);
+        return;
+    }
+
+    VsEnv updated = env;
+    updated.supports_cpp23preview = supported;
+    updated.arch = eff_arch;
+    updated.cl_mtime_ns = cl_mtime_ns;
+    updated.cl_size = cl_size;
+    (void)save_vs_env_cache(cache_file, updated);
 }
 
 void clear_vs_env_memory_cache() {
@@ -846,6 +1094,10 @@ discover_vs_env(argo::process::ProcessRunner& runner,
     // 1. Fast path: already inside a Visual Studio Developer Shell.
     if (allow_fast_path) {
         if (auto active = try_active_dev_shell_fast_path()) {
+            if (!cache_dir_override.empty() && !active->supports_cpp23preview.has_value()) {
+                active->supports_cpp23preview = find_persisted_cpp23preview(
+                    cache_dir_override, active->cl_exe, active->cl_mtime_ns, active->cl_size);
+            }
             return *active;
         }
     }
@@ -862,7 +1114,17 @@ discover_vs_env(argo::process::ProcessRunner& runner,
         }
     }
 
-    // 3. Locate Visual Studio installation via `vswhere.exe` (with standard-path fallback).
+    // 3. Fast-path disk cache check BEFORE spawning `vswhere.exe` (0 subprocesses!).
+    if (!cache_dir_override.empty()) {
+        if (auto cached = try_load_fast_disk_vs_env(cache_dir_override, arch_spec)) {
+            auto& cache = vs_env_memory_cache();
+            std::scoped_lock lock(cache.mtx);
+            cache.entries.insert_or_assign(mem_key, *cached);
+            return *cached;
+        }
+    }
+
+    // 4. Locate Visual Studio installation via `vswhere.exe` (with standard-path fallback).
     std::filesystem::path install_dir;
     if (const auto vswhere = locate_vswhere_exe()) {
         argo::process::CommandSpec spec;
@@ -904,17 +1166,35 @@ discover_vs_env(argo::process::ProcessRunner& runner,
         return std::unexpected(toolset.error());
     }
 
-    // 5. Check disk snapshot cache (unless disabled via empty `cache_dir_override`).
+    // 5. Check exact disk snapshot cache by key (also upgrades legacy v1 snapshots
+    //    missing `cl_mtime_ns`/`cl_size` and preserves any prior `supports_cpp23preview`).
     std::filesystem::path cache_file;
+    const auto cl_meta = argo::fs::file_meta(toolset->cl_exe);
+    std::optional<bool> prior_cpp23preview;
     if (!cache_dir_override.empty()) {
-        const auto cl_meta = argo::fs::file_meta(toolset->cl_exe);
         const std::string key =
             compute_vs_env_cache_key(install_dir, toolset->version, arch_spec.canonical, cl_meta);
         cache_file = cache_dir_override / (key + ".json");
         if (auto cached = load_vs_env_cache(cache_file)) {
+            prior_cpp23preview = cached->supports_cpp23preview;
             if (is_regular_file_noexcept(cached->cl_exe) &&
+                is_regular_file_noexcept(cached->std_ixx) &&
                 cached->env_overrides.contains("INCLUDE") &&
                 cached->env_overrides.contains("LIB")) {
+                const bool needs_upgrade = (cached->cl_mtime_ns == 0 && cached->cl_size == 0) ||
+                                           cached->arch.empty() ||
+                                           (cached->pgomgr_exe.empty() && !toolset->pgomgr_exe.empty());
+                if (needs_upgrade) {
+                    cached->arch = std::string(arch_spec.canonical);
+                    if (cl_meta) {
+                        cached->cl_mtime_ns = cl_meta->mtime_ns;
+                        cached->cl_size = cl_meta->size;
+                    }
+                    if (cached->pgomgr_exe.empty()) {
+                        cached->pgomgr_exe = toolset->pgomgr_exe;
+                    }
+                    (void)save_vs_env_cache(cache_file, *cached);
+                }
                 auto& cache = vs_env_memory_cache();
                 std::scoped_lock lock(cache.mtx);
                 cache.entries.insert_or_assign(mem_key, *cached);
@@ -986,10 +1266,17 @@ discover_vs_env(argo::process::ProcessRunner& runner,
     env.cl_exe = std::move(toolset->cl_exe);
     env.link_exe = std::move(toolset->link_exe);
     env.lib_exe = std::move(toolset->lib_exe);
+    env.pgomgr_exe = std::move(toolset->pgomgr_exe);
     env.std_ixx = std::move(toolset->std_ixx);
     env.install_dir = install_dir.lexically_normal();
     env.msvc_version = std::move(toolset->version);
     env.env_overrides = std::move(overrides);
+    env.supports_cpp23preview = prior_cpp23preview;
+    env.arch = std::string(arch_spec.canonical);
+    if (cl_meta) {
+        env.cl_mtime_ns = cl_meta->mtime_ns;
+        env.cl_size = cl_meta->size;
+    }
 
     if (!cache_file.empty()) {
         // Best-effort atomic snapshot write (never fail builds if cache dir is read-only).

@@ -46,6 +46,7 @@ struct CompileOptions {
     std::vector<std::string> system_include_dirs = {}; // Emits -isystem / /external:I <dir>
     std::string cxx_standard = "c++23";                // C++ standard (c++11..c++26)
     std::string crt = {};                              // "" | "dynamic" | "static" (Windows CRT)
+    std::filesystem::path lto_cache_dir = {};          // Optional ThinLTO incremental cache dir
 
     [[nodiscard]] static CompileOptions for_profile(BuildProfile profile);
 };
@@ -166,6 +167,34 @@ struct ClangConfig {
 // (`mold` > `lld` > system default `ld`).
 [[nodiscard]] std::expected<ClangConfig, std::string> discover_clang_config();
 
+inline constexpr std::uintmax_t kDefaultStdCacheMaxBytes = 512ULL * 1024ULL * 1024ULL;
+
+struct StdCachePruneStats {
+    std::size_t removed_entries = 0;
+    std::uintmax_t freed_bytes = 0;
+};
+
+// Resolves the global `std/` BMI cache root directory (`<cache_root>/std`), or
+// returns an empty path when caching is disabled (`ARGO_CACHE_DIR=off|none|0`).
+[[nodiscard]] std::filesystem::path resolve_std_cache_root();
+
+// Returns the configured max byte budget for the global `std/` BMI cache
+// (defaults to 512 MiB; overridable via `ARGO_STD_CACHE_MAX_MB`, `0` disables pruning).
+[[nodiscard]] std::uintmax_t resolve_std_cache_max_bytes();
+
+// Updates the last-use timestamp on a cached `std/` entry directory (best-effort).
+void touch_std_cache_entry(const std::filesystem::path& entry_dir) noexcept;
+
+// Evicts oldest `<fp>` directories under `cache_root` down to the 80% watermark
+// whenever total size exceeds `max_bytes`, skipping `keep_dir` if non-empty.
+[[nodiscard]] StdCachePruneStats
+prune_std_cache(const std::filesystem::path& cache_root,
+                std::uintmax_t max_bytes = kDefaultStdCacheMaxBytes,
+                const std::filesystem::path& keep_dir = {});
+
+// Removes all entries under `cache_root` and returns `(removed_entries, freed_bytes)`.
+[[nodiscard]] StdCachePruneStats clear_std_cache(const std::filesystem::path& cache_root);
+
 // Resolves a shared global `std` BMI/object cache directory keyed by `std_fp`
 // (`$ARGO_CACHE_DIR/std/<fp>`, `$XDG_CACHE_HOME/argo/std/<fp>`, or
 // `$HOME/.cache/argo/std/<fp>`). Falls back to `fallback_dir` if caching is
@@ -181,6 +210,15 @@ struct ClangConfig {
 merge_pgo_profiles(const std::filesystem::path& raw_prof_dir,
                    const std::filesystem::path& merged_profdata,
                    argo::process::ProcessRunner& runner);
+
+// Merges MSVC PGO `.pgc` count files into a `.pgd` database using `pgomgr.exe`.
+// Accepts either a `.pgd` file (merging any sibling `*.pgc` files) or a directory
+// containing a `.pgd` file and `*.pgc` files.
+[[nodiscard]] std::expected<std::filesystem::path, std::string>
+merge_msvc_pgo_profiles(const std::filesystem::path& raw_prof_path,
+                        const std::filesystem::path& merged_pgd,
+                        const std::map<std::string, std::string>& env_overrides,
+                        argo::process::ProcessRunner& runner);
 
 // Computes the 64-bit FNV-1a hash of `data` (pure, deterministic, compile-time usable).
 [[nodiscard]] constexpr std::uint64_t fnv1a_64(std::string_view data) noexcept {
@@ -226,8 +264,34 @@ inline constexpr std::size_t kDefaultRspThreshold = 8192;
 // Returns true if `flags` already specifies an explicit `/MD*` or `/MT*` CRT switch.
 [[nodiscard]] bool has_explicit_msvc_crt_flag(std::span<const std::string> flags) noexcept;
 
+// Returns effective MSVC CRT fingerprint token ("MD", "MDd", "MT", "MTd"), honoring
+// any explicit `/MD*` / `/MT*` / `-MD*` / `-MT*` override in `opts.flags`.
+[[nodiscard]] std::string_view effective_msvc_crt_token(const CompileOptions& opts) noexcept;
+
+// Returns true if `flag` is an explicit `/MD*` / `/MT*` / `-MD*` / `-MT*` CRT flag.
+[[nodiscard]] bool is_msvc_crt_switch(std::string_view flag) noexcept;
+
+// Returns true if `flag` is unconditionally emitted by MSVC / clang-cl `ensure_std_module`
+// (`/nologo`, `/utf-8`, `/EHsc`, `/permissive-` and `-`-prefixed equivalents).
+[[nodiscard]] bool is_msvc_unconditional_std_flag(std::string_view flag) noexcept;
+
 // Returns true if `flags` already specifies `-fms-runtime-lib=*`.
 [[nodiscard]] bool has_explicit_clang_ms_runtime_flag(std::span<const std::string> flags) noexcept;
+
+// Returns effective `-fms-runtime-lib=*` switch, honoring any explicit override in `opts.flags`.
+[[nodiscard]] std::string_view effective_clang_ms_runtime_flag(const CompileOptions& opts) noexcept;
+
+// Removes `dir` if it exists and is completely empty (best-effort, non-fatal).
+void remove_dir_if_empty(const std::filesystem::path& dir) noexcept;
+
+// Resolves the ThinLTO incremental cache directory for `output_bin`, creating it
+// best-effort when `opts.lto_cache_dir` is absolute or `output_bin`'s parent exists.
+[[nodiscard]] std::filesystem::path
+resolve_thinlto_cache_dir(const CompileOptions& opts, const std::filesystem::path& output_bin);
+
+// Triggers best-effort LRU pruning of the global `std/` cache when `out_dir` resides
+// directly inside `resolve_std_cache_root()`.
+void maybe_auto_prune_global_std_cache(const std::filesystem::path& out_dir) noexcept;
 
 // Returns true for compiler flags that affect Clang PCM / GCC GCM module
 // configuration compatibility (floating-point/math, language/ABI dialect,
@@ -813,14 +877,36 @@ std::string_view crt_fingerprint_token(const CompileOptions& opts) noexcept {
     return "MDd";
 }
 
+bool is_msvc_crt_switch(std::string_view flag) noexcept {
+    return flag == "/MD" || flag == "/MDd" || flag == "/MT" || flag == "/MTd" || flag == "-MD" ||
+           flag == "-MDd" || flag == "-MT" || flag == "-MTd";
+}
+
 bool has_explicit_msvc_crt_flag(std::span<const std::string> flags) noexcept {
     for (const auto& f : flags) {
-        if (f == "/MD" || f == "/MDd" || f == "/MT" || f == "/MTd" || f == "-MD" || f == "-MDd" ||
-            f == "-MT" || f == "-MTd") {
+        if (is_msvc_crt_switch(f)) {
             return true;
         }
     }
     return false;
+}
+
+std::string_view effective_msvc_crt_token(const CompileOptions& opts) noexcept {
+    std::string_view tok = crt_fingerprint_token(opts);
+    for (const auto& f : opts.flags) {
+        if (is_msvc_crt_switch(f)) {
+            tok = std::string_view(f).substr(1);
+        }
+    }
+    return tok;
+}
+
+bool is_msvc_unconditional_std_flag(std::string_view flag) noexcept {
+    if (flag.size() < 2 || (flag[0] != '/' && flag[0] != '-')) {
+        return false;
+    }
+    const std::string_view body = flag.substr(1);
+    return body == "permissive-" || body == "EHsc" || body == "nologo" || body == "utf-8";
 }
 
 bool has_explicit_clang_ms_runtime_flag(std::span<const std::string> flags) noexcept {
@@ -830,6 +916,61 @@ bool has_explicit_clang_ms_runtime_flag(std::span<const std::string> flags) noex
         }
     }
     return false;
+}
+
+std::string_view effective_clang_ms_runtime_flag(const CompileOptions& opts) noexcept {
+    std::string_view eff = clang_ms_runtime_flag(opts);
+    for (const auto& f : opts.flags) {
+        if (f.starts_with("-fms-runtime-lib=")) {
+            eff = f;
+        }
+    }
+    return eff;
+}
+
+void remove_dir_if_empty(const std::filesystem::path& dir) noexcept {
+    std::error_code ec;
+    if (!dir.empty() && std::filesystem::is_directory(dir, ec) && !ec &&
+        std::filesystem::is_empty(dir, ec) && !ec) {
+        std::filesystem::remove(dir, ec);
+    }
+}
+
+std::filesystem::path resolve_thinlto_cache_dir(const CompileOptions& opts,
+                                                const std::filesystem::path& output_bin) {
+    std::filesystem::path dir = opts.lto_cache_dir;
+    bool should_create = false;
+    if (!dir.empty()) {
+        std::error_code ec;
+        should_create = dir.is_absolute() ||
+                        (!dir.parent_path().empty() && std::filesystem::exists(dir.parent_path(), ec) &&
+                         !ec);
+    } else {
+        const auto parent = output_bin.parent_path();
+        dir = parent.empty() ? (std::filesystem::path("deps") / "lto-cache")
+                             : (parent / "deps" / "lto-cache");
+        std::error_code ec;
+        should_create = !parent.empty() && std::filesystem::exists(parent, ec) && !ec;
+    }
+    if (should_create) {
+        (void)argo::fs::create_directories(dir);
+    }
+    return dir;
+}
+
+void maybe_auto_prune_global_std_cache(const std::filesystem::path& out_dir) noexcept {
+    try {
+        const auto cache_root = resolve_std_cache_root();
+        if (cache_root.empty() || out_dir.empty()) {
+            return;
+        }
+        std::error_code ec;
+        if (std::filesystem::equivalent(out_dir.parent_path(), cache_root, ec) && !ec) {
+            (void)prune_std_cache(cache_root, resolve_std_cache_max_bytes(), out_dir);
+        }
+    } catch (...) {
+        // Best-effort non-fatal pruning.
+    }
 }
 
 bool is_msvc_bmi_compat_define(std::string_view def) noexcept {
@@ -1477,13 +1618,51 @@ std::string pgo_profile_fingerprint_token(const std::filesystem::path& pgo_path)
     if (std::filesystem::is_regular_file(pgo_path, ec) && !ec) {
         const auto meta = argo::fs::file_meta(pgo_path);
         const auto digest = hash_file_contents_fnv1a_64(pgo_path);
+        std::string base_tok;
         if (meta && digest) {
-            return std::format("file:{}:{}:{:016x}", meta->size, meta->mtime_ns, *digest);
+            base_tok = std::format("file:{}:{}:{:016x}", meta->size, meta->mtime_ns, *digest);
+        } else if (meta) {
+            base_tok = std::format("file:{}:{}", meta->size, meta->mtime_ns);
+        } else {
+            return "file:unreadable";
         }
-        if (meta) {
-            return std::format("file:{}:{}", meta->size, meta->mtime_ns);
+        // For MSVC `.pgd` databases, also hash any sibling `*.pgc` count files so
+        // collecting or updating `.pgc` runs automatically invalidates the token.
+        if (ends_with_ci(pgo_path.extension().string(), ".pgd")) {
+            const auto parent = pgo_path.parent_path();
+            if (!parent.empty()) {
+                std::vector<std::filesystem::path> pgcs;
+                std::error_code dir_ec;
+                for (const auto& entry : std::filesystem::directory_iterator(parent, dir_ec)) {
+                    if (dir_ec) {
+                        break;
+                    }
+                    std::error_code fe;
+                    if (entry.is_regular_file(fe) && !fe &&
+                        ends_with_ci(entry.path().extension().string(), ".pgc")) {
+                        pgcs.push_back(entry.path());
+                    }
+                }
+                if (!pgcs.empty()) {
+                    std::ranges::sort(pgcs);
+                    std::string pgc_payload;
+                    for (const auto& pgc : pgcs) {
+                        const auto pmeta = argo::fs::file_meta(pgc);
+                        const auto pdig = hash_file_contents_fnv1a_64(pgc);
+                        pgc_payload += pgc.filename().string();
+                        if (pmeta) {
+                            pgc_payload += std::format(":{}:{}", pmeta->size, pmeta->mtime_ns);
+                        }
+                        if (pdig) {
+                            pgc_payload += std::format(":{:016x}", *pdig);
+                        }
+                        pgc_payload.push_back('\x1f');
+                    }
+                    base_tok += std::format("|pgc:{}:{:016x}", pgcs.size(), fnv1a_64(pgc_payload));
+                }
+            }
         }
-        return "file:unreadable";
+        return base_tok;
     }
     if (std::filesystem::is_directory(pgo_path, ec) && !ec) {
         std::vector<std::filesystem::path> files;
@@ -2333,14 +2512,58 @@ void append_module_files(std::vector<std::string>& args,
     return true;
 }
 
-std::filesystem::path resolve_std_cache_dir(const std::filesystem::path& fallback_dir,
-                                            std::string_view std_fp) {
+namespace {
+
+[[nodiscard]] std::uintmax_t compute_dir_bytes(const std::filesystem::path& dir) noexcept {
+    std::uintmax_t total = 0;
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) || ec) {
+        return 0;
+    }
+    if (std::filesystem::is_regular_file(dir, ec) && !ec) {
+        const auto sz = std::filesystem::file_size(dir, ec);
+        return ec ? 0 : sz;
+    }
+    for (std::filesystem::recursive_directory_iterator it(dir, ec), end; it != end && !ec;
+         it.increment(ec)) {
+        std::error_code fe;
+        if (it->is_regular_file(fe) && !fe) {
+            const auto sz = it->file_size(fe);
+            if (!fe) {
+                total += sz;
+            }
+        }
+    }
+    return total;
+}
+
+[[nodiscard]] bool is_cache_disabled_value(std::string_view raw) noexcept {
+    while (!raw.empty() &&
+           (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' ||
+            raw.front() == '\n')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() &&
+           (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n')) {
+        raw.remove_suffix(1);
+    }
+    std::string low;
+    low.reserve(raw.size());
+    for (const char c : raw) {
+        low.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    }
+    return low == "off" || low == "none" || low == "0";
+}
+
+} // namespace
+
+std::filesystem::path resolve_std_cache_root() {
     std::filesystem::path base;
     if (const char* env_cache = std::getenv("ARGO_CACHE_DIR");
         env_cache != nullptr && env_cache[0] != '\0') {
         const std::string_view val(env_cache);
-        if (val == "off" || val == "none" || val == "0") {
-            return fallback_dir;
+        if (is_cache_disabled_value(val)) {
+            return {};
         }
         base = std::filesystem::path(val);
     }
@@ -2363,11 +2586,169 @@ std::filesystem::path resolve_std_cache_dir(const std::filesystem::path& fallbac
         base = std::filesystem::path(home) / ".cache" / "argo";
     }
 #endif
-
     if (base.empty()) {
+        return {};
+    }
+    return base / "std";
+}
+
+std::uintmax_t resolve_std_cache_max_bytes() {
+    if (const char* env_mb = std::getenv("ARGO_STD_CACHE_MAX_MB");
+        env_mb != nullptr && env_mb[0] != '\0') {
+        std::string_view sv(env_mb);
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+            sv.remove_prefix(1);
+        }
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+            sv.remove_suffix(1);
+        }
+        std::uint64_t mb = 0;
+        const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), mb);
+        if (ec == std::errc{} && ptr == sv.data() + sv.size()) {
+            if (mb == 0) {
+                return 0;
+            }
+            constexpr std::uint64_t kBytesPerMiB = 1024ULL * 1024ULL;
+            if (mb > std::numeric_limits<std::uintmax_t>::max() / kBytesPerMiB) {
+                return std::numeric_limits<std::uintmax_t>::max();
+            }
+            return static_cast<std::uintmax_t>(mb) * kBytesPerMiB;
+        }
+    }
+    return kDefaultStdCacheMaxBytes;
+}
+
+void touch_std_cache_entry(const std::filesystem::path& entry_dir) noexcept {
+    if (entry_dir.empty()) {
+        return;
+    }
+    std::error_code ec;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    const auto fp_file = entry_dir / ".fingerprint";
+    if (std::filesystem::is_regular_file(fp_file, ec) && !ec) {
+        std::filesystem::last_write_time(fp_file, now, ec);
+    }
+    ec.clear();
+    if (std::filesystem::is_directory(entry_dir, ec) && !ec) {
+        std::filesystem::last_write_time(entry_dir, now, ec);
+    }
+}
+
+StdCachePruneStats prune_std_cache(const std::filesystem::path& cache_root,
+                                   std::uintmax_t max_bytes,
+                                   const std::filesystem::path& keep_dir) {
+    StdCachePruneStats stats;
+    std::error_code ec;
+    if (cache_root.empty() || max_bytes == 0 || !std::filesystem::is_directory(cache_root, ec) ||
+        ec) {
+        return stats;
+    }
+
+    struct EntryInfo {
+        std::filesystem::path path;
+        std::uintmax_t bytes = 0;
+        std::filesystem::file_time_type last_used = std::filesystem::file_time_type::min();
+        bool is_keep = false;
+    };
+
+    std::vector<EntryInfo> entries;
+    std::uintmax_t total_bytes = 0;
+    const auto norm_keep = keep_dir.empty() ? std::filesystem::path{} : keep_dir.lexically_normal();
+
+    for (const auto& dirent : std::filesystem::directory_iterator(cache_root, ec)) {
+        if (ec) {
+            break;
+        }
+        std::error_code de;
+        if (!dirent.is_directory(de) || de) {
+            continue;
+        }
+        EntryInfo info;
+        info.path = dirent.path();
+        info.bytes = compute_dir_bytes(info.path);
+
+        // Use `.fingerprint` mtime when present (updated on cache hits), else directory mtime.
+        const auto fp_file = info.path / ".fingerprint";
+        std::error_code t_ec;
+        if (std::filesystem::is_regular_file(fp_file, t_ec) && !t_ec) {
+            info.last_used = std::filesystem::last_write_time(fp_file, t_ec);
+        } else {
+            t_ec.clear();
+            info.last_used = std::filesystem::last_write_time(info.path, t_ec);
+        }
+        if (t_ec) {
+            info.last_used = std::filesystem::file_time_type::min();
+        }
+
+        if (!norm_keep.empty()) {
+            std::error_code eq_ec;
+            info.is_keep = (std::filesystem::equivalent(info.path, norm_keep, eq_ec) && !eq_ec) ||
+                           (info.path.lexically_normal() == norm_keep);
+        }
+
+        total_bytes += info.bytes;
+        entries.push_back(std::move(info));
+    }
+
+    if (total_bytes <= max_bytes) {
+        return stats;
+    }
+
+    const std::uintmax_t target_bytes =
+        (max_bytes / 100ULL) * 80ULL + ((max_bytes % 100ULL) * 80ULL) / 100ULL;
+    std::ranges::sort(entries, [](const EntryInfo& a, const EntryInfo& b) {
+        if (a.last_used != b.last_used) {
+            return a.last_used < b.last_used;
+        }
+        return a.path.filename().string() < b.path.filename().string();
+    });
+
+    for (const auto& entry : entries) {
+        if (total_bytes <= target_bytes) {
+            break;
+        }
+        if (entry.is_keep) {
+            continue;
+        }
+        std::error_code rm_ec;
+        std::filesystem::remove_all(entry.path, rm_ec);
+        if (!rm_ec) {
+            ++stats.removed_entries;
+            stats.freed_bytes += entry.bytes;
+            total_bytes = (total_bytes > entry.bytes) ? (total_bytes - entry.bytes) : 0;
+        }
+    }
+    return stats;
+}
+
+StdCachePruneStats clear_std_cache(const std::filesystem::path& cache_root) {
+    StdCachePruneStats stats;
+    std::error_code ec;
+    if (cache_root.empty() || !std::filesystem::is_directory(cache_root, ec) || ec) {
+        return stats;
+    }
+    for (const auto& dirent : std::filesystem::directory_iterator(cache_root, ec)) {
+        if (ec) {
+            break;
+        }
+        const auto bytes = compute_dir_bytes(dirent.path());
+        std::error_code rm_ec;
+        std::filesystem::remove_all(dirent.path(), rm_ec);
+        if (!rm_ec) {
+            ++stats.removed_entries;
+            stats.freed_bytes += bytes;
+        }
+    }
+    return stats;
+}
+
+std::filesystem::path resolve_std_cache_dir(const std::filesystem::path& fallback_dir,
+                                            std::string_view std_fp) {
+    const auto root = resolve_std_cache_root();
+    if (root.empty()) {
         return fallback_dir;
     }
-    const auto candidate = base / "std" / std::string(std_fp);
+    const auto candidate = root / std::string(std_fp);
     if (is_dir_usable_for_std_cache(candidate, std_fp)) {
         return candidate;
     }
@@ -2487,6 +2868,232 @@ merge_pgo_profiles(const std::filesystem::path& raw_prof_dir,
         }
     }
     return merged_profdata;
+}
+
+namespace {
+
+[[nodiscard]] bool ext_iequals(const std::filesystem::path& p, std::string_view want) noexcept {
+    const std::string ext = p.extension().string();
+    if (ext.size() != want.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < ext.size(); ++i) {
+        char a = ext[i];
+        char b = want[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool starts_with_ci(std::string_view s, std::string_view prefix) noexcept {
+    if (s.size() < prefix.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        char a = s[i];
+        char b = prefix[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::string locate_pgomgr_exe(const std::map<std::string, std::string>& env_overrides) {
+    if (const auto it = env_overrides.find("PATH"); it != env_overrides.end() && !it->second.empty()) {
+        if (const auto found = find_windows_executable_in_path("pgomgr.exe", it->second)) {
+            return found->string();
+        }
+    }
+    if (const auto found = find_windows_executable_in_path("pgomgr.exe")) {
+        return found->string();
+    }
+    if (const auto it = env_overrides.find("VCToolsInstallDir");
+        it != env_overrides.end() && !it->second.empty()) {
+        const auto cand =
+            std::filesystem::path(it->second) / "bin" / "Hostx64" / "x64" / "pgomgr.exe";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(cand, ec) && !ec) {
+            return cand.lexically_normal().string();
+        }
+    }
+#ifdef _WIN32
+    {
+        argo::process::NativeProcessRunner probe_runner;
+        if (const auto vs = discover_vs_env(probe_runner)) {
+            if (!vs->pgomgr_exe.empty()) {
+                return vs->pgomgr_exe.string();
+            }
+            const auto cand = vs->cl_exe.parent_path() / "pgomgr.exe";
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(cand, ec) && !ec) {
+                return cand.lexically_normal().string();
+            }
+        }
+    }
+#endif
+    return "pgomgr.exe";
+}
+
+} // namespace
+
+std::expected<std::filesystem::path, std::string>
+merge_msvc_pgo_profiles(const std::filesystem::path& raw_prof_path,
+                        const std::filesystem::path& merged_pgd,
+                        const std::map<std::string, std::string>& env_overrides,
+                        argo::process::ProcessRunner& runner) {
+    std::error_code ec;
+    if (!std::filesystem::exists(raw_prof_path, ec) || ec) {
+        return std::unexpected(
+            std::format("MSVC PGO profile path '{}' does not exist", raw_prof_path.string()));
+    }
+
+    std::filesystem::path src_pgd;
+    std::vector<std::filesystem::path> pgc_files;
+
+    if (std::filesystem::is_regular_file(raw_prof_path, ec) && !ec) {
+        if (!ext_iequals(raw_prof_path, ".pgd")) {
+            return std::unexpected(std::format(
+                "MSVC PGO profile file '{}' is not a .pgd database (expected a .pgd file or "
+                "directory containing .pgd/.pgc files)",
+                raw_prof_path.string()));
+        }
+        src_pgd = raw_prof_path;
+        const auto parent = raw_prof_path.parent_path();
+        if (!parent.empty()) {
+            std::vector<std::filesystem::path> all_pgcs;
+            std::vector<std::filesystem::path> matching_pgcs;
+            std::size_t pgd_count = 0;
+            const std::string stem_prefix = raw_prof_path.stem().string() + "!";
+            std::error_code dir_ec;
+            for (const auto& entry : std::filesystem::directory_iterator(parent, dir_ec)) {
+                if (dir_ec) {
+                    break;
+                }
+                std::error_code fe;
+                if (!entry.is_regular_file(fe) || fe) {
+                    continue;
+                }
+                if (ext_iequals(entry.path(), ".pgd")) {
+                    ++pgd_count;
+                } else if (ext_iequals(entry.path(), ".pgc")) {
+                    all_pgcs.push_back(entry.path());
+                    if (starts_with_ci(entry.path().filename().string(), stem_prefix)) {
+                        matching_pgcs.push_back(entry.path());
+                    }
+                }
+            }
+            pgc_files = (pgd_count > 1 && !matching_pgcs.empty()) ? std::move(matching_pgcs)
+                                                                  : std::move(all_pgcs);
+            std::ranges::sort(pgc_files);
+        }
+        if (pgc_files.empty()) {
+            const auto sz = std::filesystem::file_size(src_pgd, ec);
+            if (ec || sz == 0) {
+                return std::unexpected(std::format(
+                    "MSVC PGO profile database '{}' is empty or unreadable", src_pgd.string()));
+            }
+            return src_pgd;
+        }
+    } else if (std::filesystem::is_directory(raw_prof_path, ec) && !ec) {
+        std::vector<std::filesystem::path> pgds;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(raw_prof_path, ec)) {
+            if (ec) {
+                return std::unexpected(std::format("failed to scan MSVC PGO profile dir '{}': {}",
+                                                   raw_prof_path.string(), ec.message()));
+            }
+            std::error_code fe;
+            if (!entry.is_regular_file(fe) || fe) {
+                continue;
+            }
+            if (ext_iequals(entry.path(), ".pgd")) {
+                pgds.push_back(entry.path());
+            } else if (ext_iequals(entry.path(), ".pgc")) {
+                pgc_files.push_back(entry.path());
+            }
+        }
+        std::ranges::sort(pgds);
+        std::ranges::sort(pgc_files);
+
+        if (pgds.empty()) {
+            return std::unexpected(std::format(
+                "no .pgd profile database found in '{}' (build with MSVC PGO generate first to "
+                "produce a .pgd file)",
+                raw_prof_path.string()));
+        }
+        src_pgd = pgds.front();
+        if (pgds.size() > 1 && !merged_pgd.empty()) {
+            for (const auto& cand : pgds) {
+                std::error_code eq_ec;
+                if (!std::filesystem::equivalent(cand, merged_pgd, eq_ec) || eq_ec) {
+                    src_pgd = cand;
+                    break;
+                }
+            }
+        }
+        if (pgc_files.empty()) {
+            const auto sz = std::filesystem::file_size(src_pgd, ec);
+            if (ec || sz == 0) {
+                return std::unexpected(std::format(
+                    "MSVC PGO profile database '{}' is empty or unreadable", src_pgd.string()));
+            }
+            return src_pgd;
+        }
+    } else {
+        return std::unexpected(
+            std::format("MSVC PGO profile path '{}' is neither a file nor directory",
+                        raw_prof_path.string()));
+    }
+
+    if (const auto parent = merged_pgd.parent_path(); !parent.empty()) {
+        if (auto mk = argo::fs::create_directories(parent); !mk) {
+            return std::unexpected(mk.error());
+        }
+    }
+
+    auto tmp_pgd = detail::make_unique_tmp_path(merged_pgd);
+    tmp_pgd += ".pgd";
+    std::filesystem::copy_file(src_pgd, tmp_pgd, std::filesystem::copy_options::overwrite_existing,
+                               ec);
+    if (ec) {
+        return std::unexpected(std::format("failed to stage '{}' to '{}': {}", src_pgd.string(),
+                                           tmp_pgd.string(), ec.message()));
+    }
+
+    const std::string pgomgr_bin = locate_pgomgr_exe(env_overrides);
+    for (const auto& pgc : pgc_files) {
+        std::vector<std::string> args = {pgomgr_bin, "/merge", pgc.string(), tmp_pgd.string()};
+        if (auto r = detail::run_checked(runner, std::move(args), "merge MSVC PGO profile",
+                                         env_overrides);
+            !r) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_pgd, rm_ec);
+            return std::unexpected(r.error());
+        }
+    }
+
+    std::filesystem::rename(tmp_pgd, merged_pgd, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_pgd, rm_ec);
+        return std::unexpected(
+            std::format("failed to commit '{}': {}", merged_pgd.string(), ec.message()));
+    }
+    return merged_pgd;
 }
 
 namespace {
@@ -2781,12 +3388,13 @@ std::string ClangToolchain::fingerprint(const CompileOptions& opts) const {
 
 std::string ClangToolchain::std_fingerprint(const CompileOptions& opts) const {
     const std::string std_flag = cxx_std_flag(opts);
+    const int eff_opt = std::clamp(opts.opt_level, 0, 3);
     std::string payload =
-        std::format("clang-std-v2|{}|{}|O{}|g{}", config_.compiler, config_.std_cppm.string(),
-                    opts.opt_level, opts.debug ? 1 : 0);
+        std::format("clang-std-v2|{}|{}|-O{}|g{}", config_.compiler, config_.std_cppm.string(),
+                    eff_opt, opts.debug ? 1 : 0);
     if (config_.msvc_abi) {
-        payload += "\x1f" "msvc-abi" "\x1f" "crt=";
-        payload += detail::crt_fingerprint_token(opts);
+        payload += "\x1f" "msvc-abi" "\x1f";
+        payload += detail::effective_clang_ms_runtime_flag(opts);
     }
     if (std_flag != "-std=c++23") {
         payload += '\x1f';
@@ -2803,30 +3411,36 @@ std::string ClangToolchain::std_fingerprint(const CompileOptions& opts) const {
         payload += "\x1f-flto=";
         payload += lto;
     }
+
+    std::set<std::string, std::less<>> compat_tokens;
     for (std::size_t i = 0; i < opts.flags.size(); ++i) {
         if (i + 3 < opts.flags.size() && opts.flags[i] == "-Xclang" &&
             opts.flags[i + 1] == "-target-feature" && opts.flags[i + 2] == "-Xclang") {
-            payload += "\x1f-Xclang\x1f-target-feature\x1f-Xclang\x1f";
-            payload += opts.flags[i + 3];
+            compat_tokens.insert("-Xclang\x1f-target-feature\x1f-Xclang\x1f" + opts.flags[i + 3]);
             i += 3;
             continue;
         }
         const auto& flag = opts.flags[i];
+        if (config_.msvc_abi && flag.starts_with("-fms-runtime-lib=")) {
+            // Already captured in `effective_clang_ms_runtime_flag(opts)`.
+            continue;
+        }
         if (detail::is_pcm_compat_flag(flag) ||
-            (config_.msvc_abi &&
-             (flag.starts_with("-fms-runtime-lib=") ||
-              (flag.starts_with("-D") && detail::is_msvc_bmi_compat_define(flag.substr(2)))))) {
-            payload += '\x1f';
-            payload += flag;
+            (config_.msvc_abi && flag.starts_with("-D") &&
+             detail::is_msvc_bmi_compat_define(flag.substr(2)))) {
+            compat_tokens.insert(flag);
         }
     }
     if (config_.msvc_abi) {
         for (const auto& def : opts.defines) {
             if (detail::is_msvc_bmi_compat_define(def)) {
-                payload += "\x1f-D";
-                payload += def;
+                compat_tokens.insert("-D" + def);
             }
         }
+    }
+    for (const auto& tok : compat_tokens) {
+        payload += '\x1f';
+        payload += tok;
     }
     return std::format("{:016x}", fnv1a_64(payload));
 }
@@ -2943,6 +3557,9 @@ ClangToolchain::ensure_std_module(const std::filesystem::path& out_dir, const Co
     }
     const auto saved_fp = argo::fs::read_text_file(fp_file);
     if (*pcm_exists && *obj_exists && saved_fp && *saved_fp == expected_fp) {
+        if (config_.use_global_std_cache) {
+            touch_std_cache_entry(out_dir);
+        }
         return paths;
     }
 
@@ -2979,20 +3596,26 @@ ClangToolchain::ensure_std_module(const std::filesystem::path& out_dir, const Co
         std::error_code ec;
         std::filesystem::remove(tmp_pcm, ec);
         std::filesystem::remove(tmp_obj, ec);
+        detail::remove_dir_if_empty(out_dir);
         return std::unexpected(r.error());
     }
 
     if (auto c_pcm = argo::fs::commit_file_if_changed(tmp_pcm, paths.pcm); !c_pcm) {
         std::error_code ec;
         std::filesystem::remove(tmp_obj, ec);
+        detail::remove_dir_if_empty(out_dir);
         return std::unexpected(c_pcm.error());
     }
     if (auto c_obj = argo::fs::commit_file_if_changed(tmp_obj, paths.obj); !c_obj) {
+        detail::remove_dir_if_empty(out_dir);
         return std::unexpected(c_obj.error());
     }
 
     if (auto r = argo::fs::write_text_file_atomic(fp_file, expected_fp); !r) {
         return std::unexpected(r.error());
+    }
+    if (config_.use_global_std_cache) {
+        detail::maybe_auto_prune_global_std_cache(out_dir);
     }
     return paths;
 }
@@ -3133,6 +3756,11 @@ ClangToolchain::link_executable(std::span<const std::filesystem::path> objects,
         args.push_back("-g");
     }
     append_clang_lto_flag(args, opts);
+    if (config_.msvc_abi && detail::normalize_lto_mode(opts.lto) == "thin" &&
+        (config_.linker == "lld" || config_.linker.find("lld") != std::string::npos)) {
+        const auto cache_dir = detail::resolve_thinlto_cache_dir(opts, output_exe);
+        args.push_back("-Wl,/lldltocache:" + cache_dir.string());
+    }
     append_clang_pgo_flags(args, opts);
     if (config_.msvc_abi && !detail::has_explicit_clang_ms_runtime_flag(opts.flags)) {
         args.emplace_back(detail::clang_ms_runtime_flag(opts));
@@ -3210,6 +3838,11 @@ ClangToolchain::link_shared_lib(std::span<const std::filesystem::path> objects,
         args.push_back("-g");
     }
     append_clang_lto_flag(args, opts);
+    if (config_.msvc_abi && detail::normalize_lto_mode(opts.lto) == "thin" &&
+        (config_.linker == "lld" || config_.linker.find("lld") != std::string::npos)) {
+        const auto cache_dir = detail::resolve_thinlto_cache_dir(opts, output_so);
+        args.push_back("-Wl,/lldltocache:" + cache_dir.string());
+    }
     append_clang_pgo_flags(args, opts);
     if (config_.msvc_abi && !detail::has_explicit_clang_ms_runtime_flag(opts.flags)) {
         args.emplace_back(detail::clang_ms_runtime_flag(opts));

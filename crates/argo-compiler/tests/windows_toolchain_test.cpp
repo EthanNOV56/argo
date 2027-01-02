@@ -349,9 +349,133 @@ int main() {
                            has_arg(exe, "mylib.lib"),
                        "MSVC link_executable translates link_dirs and links to /LIBPATH and .lib");
 
-            const auto& dll = msvc_fake.recorded[5].args;
+            const auto dll = msvc_fake.recorded[5].args;
             ctx.expect(has_arg(dll, "/DLL") && has_arg_prefix(dll, "/IMPLIB:"),
                        "MSVC link_shared_lib passes /DLL and /IMPLIB:");
+        }
+
+        // Issue #20, #24, #25 mocked unit checks on MsvcToolchain, ClangClToolchain, Win Clang
+        {
+            // #20: MSVC std_fingerprint normalization (O2 == O3, dedup/reorder, unconditional strip)
+            auto m_o2 = release_opts;
+            m_o2.opt_level = 2;
+            auto m_o3 = release_opts;
+            m_o3.opt_level = 3;
+            ctx.expect_eq(msvc_tc.std_fingerprint(m_o2), msvc_tc.std_fingerprint(m_o3),
+                          "MSVC std_fingerprint treats O2 and O3 identically (/O2)");
+
+            auto m_redundant = m_o2;
+            m_redundant.lto = "thin";
+            m_redundant.flags = {"/permissive-", "/EHsc", "/nologo", "/utf-8", "/MD", "/GL",
+                                 "/fp:fast", "/arch:AVX2", "/fp:fast", "-D_CRT_SECURE_NO_WARNINGS"};
+            auto m_clean = m_o3;
+            m_clean.lto = "fat";
+            m_clean.defines = {"_CRT_SECURE_NO_WARNINGS"};
+            m_clean.flags = {"/arch:AVX2", "/fp:fast"};
+            ctx.expect_eq(msvc_tc.std_fingerprint(m_redundant), msvc_tc.std_fingerprint(m_clean),
+                          "MSVC std_fingerprint strips unconditional/duplicate flags and sorts");
+
+            // #20: Failed MSVC ensure_std_module removes empty out_dir
+            FakeProcessRunner m_fail_fake;
+            m_fail_fake.next_exit_code = 1;
+            const auto m_fail_dir = tmp->path() / "failed_msvc_std";
+            ctx.expect(!msvc_tc.ensure_std_module(m_fail_dir, debug_opts, m_fail_fake).has_value(),
+                       "failing MSVC ensure_std_module returns error");
+            ctx.expect(!argo::fs::exists(m_fail_dir).value_or(true),
+                       "failing MSVC ensure_std_module cleans up empty out_dir");
+
+            // #24.3: MSVC LTO thin -> /LTCG:incremental, fat -> /LTCG
+            FakeProcessRunner lto_msvc_fake;
+            auto thin_m = release_opts;
+            thin_m.lto = "thin";
+            auto fat_m = release_opts;
+            fat_m.lto = "fat";
+            ctx.expect(msvc_tc
+                           .link_executable(mobjs, tmp->path() / "msvc_lto" / "thin.exe", thin_m,
+                                            lto_msvc_fake)
+                           .has_value(),
+                       "MSVC thin LTO link_executable succeeds");
+            ctx.expect(msvc_tc
+                           .link_shared_lib(mobjs, tmp->path() / "msvc_lto" / "thin.dll", thin_m,
+                                            lto_msvc_fake)
+                           .has_value(),
+                       "MSVC thin LTO link_shared_lib succeeds");
+            ctx.expect(msvc_tc
+                           .link_executable(mobjs, tmp->path() / "msvc_lto" / "fat.exe", fat_m,
+                                            lto_msvc_fake)
+                           .has_value(),
+                       "MSVC fat LTO link_executable succeeds");
+            if (lto_msvc_fake.recorded.size() == 3) {
+                ctx.expect(has_arg(lto_msvc_fake.recorded[0].args, "/LTCG:incremental") &&
+                               !has_arg(lto_msvc_fake.recorded[0].args, "/LTCG"),
+                           "MSVC thin LTO exe emits /LTCG:incremental");
+                ctx.expect(has_arg(lto_msvc_fake.recorded[1].args, "/LTCG:incremental") &&
+                               !has_arg(lto_msvc_fake.recorded[1].args, "/LTCG"),
+                           "MSVC thin LTO dll emits /LTCG:incremental");
+                ctx.expect(has_arg(lto_msvc_fake.recorded[2].args, "/LTCG") &&
+                               !has_arg(lto_msvc_fake.recorded[2].args, "/LTCG:incremental"),
+                           "MSVC fat LTO exe emits /LTCG");
+            }
+
+            // #25: MSVC native PGO fingerprint + /GL + /GENPROFILE + /PGD + /USEPROFILE:PGD=
+            auto pgo_gen = release_opts;
+            pgo_gen.pgo_generate = true;
+            pgo_gen.lto = "thin"; // PGO must replace /LTCG:incremental and avoid duplicate /GL
+            auto pgo_use = release_opts;
+            pgo_use.pgo_use = tmp->path() / "msvc_pgo_unit" / "app.pgd";
+            ctx.expect(argo::fs::create_directories(pgo_use.pgo_use.parent_path()).has_value(),
+                       "create msvc_pgo_unit dir");
+            ctx.expect(argo::fs::write_text_file(pgo_use.pgo_use, "PGD_V1").has_value(),
+                       "write unit app.pgd v1");
+
+            const auto fp_base = msvc_tc.fingerprint(release_opts);
+            const auto fp_gen = msvc_tc.fingerprint(pgo_gen);
+            const auto fp_use1 = msvc_tc.fingerprint(pgo_use);
+            ctx.expect(fp_gen != fp_base && fp_use1 != fp_base && fp_gen != fp_use1,
+                       "MSVC fingerprint distinguishes base, pgo_generate, and pgo_use");
+            ctx.expect(argo::fs::write_text_file(pgo_use.pgo_use, "PGD_V2").has_value(),
+                       "overwrite unit app.pgd v2");
+            ctx.expect(msvc_tc.fingerprint(pgo_use) != fp_use1,
+                       "MSVC fingerprint invalidates when .pgd contents change");
+
+            const auto pgo_src_args =
+                msvc_tc.source_compile_args("src/main.cpp", "obj/main.obj", {}, pgo_gen);
+            ctx.expect_eq(std::ranges::count(pgo_src_args, std::string("/GL")), std::ptrdiff_t{1},
+                          "MSVC pgo_generate + lto emits exactly one /GL");
+
+            FakeProcessRunner pgo_msvc_fake;
+            const auto pgo_exe = tmp->path() / "msvc_pgo_unit" / "bench.exe";
+            const auto pgo_dll = tmp->path() / "msvc_pgo_unit" / "bench.dll";
+            ctx.expect(msvc_tc.link_executable(mobjs, pgo_exe, pgo_gen, pgo_msvc_fake).has_value(),
+                       "MSVC pgo_generate link_executable succeeds");
+            ctx.expect(msvc_tc.link_shared_lib(mobjs, pgo_dll, pgo_gen, pgo_msvc_fake).has_value(),
+                       "MSVC pgo_generate link_shared_lib succeeds");
+            ctx.expect(msvc_tc.link_executable(mobjs, pgo_exe, pgo_use, pgo_msvc_fake).has_value(),
+                       "MSVC pgo_use link_executable succeeds");
+            ctx.expect(msvc_tc.link_shared_lib(mobjs, pgo_dll, pgo_use, pgo_msvc_fake).has_value(),
+                       "MSVC pgo_use link_shared_lib succeeds");
+            if (pgo_msvc_fake.recorded.size() == 4) {
+                const auto exp_exe_pgd = (tmp->path() / "msvc_pgo_unit" / "bench.pgd").string();
+                ctx.expect(has_arg(pgo_msvc_fake.recorded[0].args, "/LTCG") &&
+                               has_arg(pgo_msvc_fake.recorded[0].args, "/GENPROFILE") &&
+                               has_arg(pgo_msvc_fake.recorded[0].args, "/PGD:" + exp_exe_pgd) &&
+                               !has_arg(pgo_msvc_fake.recorded[0].args, "/LTCG:incremental"),
+                           "MSVC pgo_generate exe emits /LTCG /GENPROFILE /PGD: (no /LTCG:incremental)");
+                ctx.expect(has_arg(pgo_msvc_fake.recorded[1].args, "/LTCG") &&
+                               has_arg(pgo_msvc_fake.recorded[1].args, "/GENPROFILE") &&
+                               has_arg_prefix(pgo_msvc_fake.recorded[1].args, "/PGD:") &&
+                               !has_arg(pgo_msvc_fake.recorded[1].args, "/LTCG:incremental"),
+                           "MSVC pgo_generate dll emits /LTCG /GENPROFILE /PGD:");
+                ctx.expect(has_arg(pgo_msvc_fake.recorded[2].args, "/LTCG") &&
+                               has_arg(pgo_msvc_fake.recorded[2].args,
+                                       "/USEPROFILE:PGD=" + pgo_use.pgo_use.string()) &&
+                               !has_arg(pgo_msvc_fake.recorded[2].args, "/LTCG:incremental"),
+                           "MSVC pgo_use exe emits /LTCG /USEPROFILE:PGD= (no /LTCG:incremental)");
+                ctx.expect(has_arg(pgo_msvc_fake.recorded[3].args, "/LTCG") &&
+                               has_arg(pgo_msvc_fake.recorded[3].args,
+                                       "/USEPROFILE:PGD=" + pgo_use.pgo_use.string()),
+                           "MSVC pgo_use dll emits /LTCG /USEPROFILE:PGD=");
+            }
         }
 
         // Mocked ClangClToolchain contract & flags
@@ -387,6 +511,76 @@ int main() {
                        has_arg(ccl_mod, "/clang:-x") &&
                        has_arg(ccl_mod, "/clang:c++-module"),
                    "clang-cl module_compile_args passes /clang:--precompile and c++-module");
+
+        // #24.4 & #24.3 & #20 on clang-cl and Windows Clang
+        {
+            auto ccl_o2 = release_opts;
+            ccl_o2.opt_level = 2;
+            auto ccl_o3 = release_opts;
+            ccl_o3.opt_level = 3;
+            const auto args_o2 =
+                ccl_tc.source_compile_args("src/a.cpp", "obj/a.obj", std_only, ccl_o2);
+            const auto args_o3 =
+                ccl_tc.source_compile_args("src/a.cpp", "obj/a.obj", std_only, ccl_o3);
+            ctx.expect(has_arg(args_o2, "/O2") && !has_arg(args_o2, "/clang:-O3"),
+                       "clang-cl opt_level=2 emits /O2 without /clang:-O3");
+            ctx.expect(has_arg(args_o3, "/O2") && has_arg(args_o3, "/clang:-O3"),
+                       "clang-cl opt_level=3 emits /O2 + /clang:-O3");
+            ctx.expect(ccl_tc.std_fingerprint(ccl_o2) != ccl_tc.std_fingerprint(ccl_o3),
+                       "clang-cl std_fingerprint distinguishes opt_level=2 from opt_level=3");
+
+            auto ccl_norm_a = ccl_o3;
+            ccl_norm_a.flags = {"/permissive-", "/EHsc", "/nologo", "/utf-8", "/MD",
+                                "/arch:AVX2", "/fp:fast", "/fp:fast"};
+            auto ccl_norm_b = ccl_o3;
+            ccl_norm_b.flags = {"/fp:fast", "/arch:AVX2"};
+            ctx.expect_eq(ccl_tc.std_fingerprint(ccl_norm_a), ccl_tc.std_fingerprint(ccl_norm_b),
+                          "clang-cl std_fingerprint strips unconditional/duplicate flags and sorts");
+
+            // Failed clang-cl ensure_std_module removes empty out_dir
+            FakeProcessRunner ccl_fail_fake;
+            ccl_fail_fake.next_exit_code = 1;
+            const auto ccl_fail_dir = tmp->path() / "failed_ccl_std";
+            ctx.expect(!ccl_tc.ensure_std_module(ccl_fail_dir, debug_opts, ccl_fail_fake).has_value(),
+                       "failing clang-cl ensure_std_module returns error");
+            ctx.expect(!argo::fs::exists(ccl_fail_dir).value_or(true),
+                       "failing clang-cl ensure_std_module cleans up empty out_dir");
+
+            // ThinLTO incremental cache on clang-cl & Windows Clang
+            auto thin_opts = release_opts;
+            thin_opts.lto = "thin";
+            auto thin_custom = thin_opts;
+            thin_custom.lto_cache_dir = tmp->path() / "custom_thinlto_cache";
+
+            FakeProcessRunner thin_fake;
+            const auto ccl_thin_exe = tmp->path() / "ccl_thin" / "app.exe";
+            const auto ccl_thin_dll = tmp->path() / "ccl_thin" / "app.dll";
+            ctx.expect(ccl_tc.link_executable(wobjs, ccl_thin_exe, thin_opts, thin_fake).has_value(),
+                       "clang-cl thin LTO link_executable (default cache) succeeds");
+            ctx.expect(ccl_tc.link_shared_lib(wobjs, ccl_thin_dll, thin_custom, thin_fake).has_value(),
+                       "clang-cl thin LTO link_shared_lib (custom cache) succeeds");
+            ctx.expect(win_clang.link_executable(wobjs, "out/app.exe", thin_custom, thin_fake)
+                           .has_value(),
+                       "Win Clang thin LTO link_executable succeeds");
+            ctx.expect(win_clang.link_shared_lib(wobjs, "out/app.dll", thin_custom, thin_fake)
+                           .has_value(),
+                       "Win Clang thin LTO link_shared_lib succeeds");
+            if (thin_fake.recorded.size() == 4) {
+                const auto def_dir =
+                    (ccl_thin_exe.parent_path() / "deps" / "lto-cache").string();
+                const auto cust_dir = thin_custom.lto_cache_dir.string();
+                ctx.expect(has_arg(thin_fake.recorded[0].args, "/lldltocache:" + def_dir),
+                           "clang-cl thin LTO exe emits default /lldltocache:");
+                ctx.expect(has_arg(thin_fake.recorded[1].args, "/lldltocache:" + cust_dir),
+                           "clang-cl thin LTO dll emits custom /lldltocache:");
+                ctx.expect(has_arg(thin_fake.recorded[2].args, "-Wl,/lldltocache:" + cust_dir),
+                           "Win Clang thin LTO exe emits -Wl,/lldltocache:");
+                ctx.expect(has_arg(thin_fake.recorded[3].args, "-Wl,/lldltocache:" + cust_dir),
+                           "Win Clang thin LTO dll emits -Wl,/lldltocache:");
+                ctx.expect(argo::fs::exists(thin_custom.lto_cache_dir).value_or(false),
+                           "resolve_thinlto_cache_dir created custom cache dir");
+            }
+        }
 
         // Issue #14: Sanitizer linking and BMI/CRT compatibility on clang-cl & Windows clang
         {
@@ -637,10 +831,15 @@ int main() {
             sample_env.cl_exe = R"(C:\VS\cl.exe)";
             sample_env.link_exe = R"(C:\VS\link.exe)";
             sample_env.lib_exe = R"(C:\VS\lib.exe)";
+            sample_env.pgomgr_exe = R"(C:\VS\pgomgr.exe)";
             sample_env.std_ixx = R"(C:\VS\modules\std.ixx)";
             sample_env.install_dir = R"(C:\VS)";
             sample_env.msvc_version = "14.50.35717";
             sample_env.env_overrides = parsed_env;
+            sample_env.supports_cpp23preview = true;
+            sample_env.arch = "amd64";
+            sample_env.cl_mtime_ns = 123456789;
+            sample_env.cl_size = 65536;
 
             const auto cache_file = tmp->path() / "vs_cache" / (k1 + ".json");
             ctx.expect(argo::toolchain::save_vs_env_cache(cache_file, sample_env).has_value(),
@@ -650,6 +849,15 @@ int main() {
             if (loaded) {
                 ctx.expect_eq(loaded->cl_exe.string(), sample_env.cl_exe.string(),
                               "cached cl_exe matches");
+                ctx.expect_eq(loaded->pgomgr_exe.string(), sample_env.pgomgr_exe.string(),
+                              "cached pgomgr_exe matches");
+                ctx.expect(loaded->supports_cpp23preview.has_value() &&
+                               *loaded->supports_cpp23preview,
+                           "cached supports_cpp23preview round-trips cleanly");
+                ctx.expect_eq(loaded->arch, std::string("amd64"), "cached arch matches");
+                ctx.expect_eq(loaded->cl_mtime_ns, std::int64_t{123456789},
+                              "cached cl_mtime_ns matches");
+                ctx.expect_eq(loaded->cl_size, std::uintmax_t{65536}, "cached cl_size matches");
                 ctx.expect_eq(loaded->std_ixx.string(), sample_env.std_ixx.string(),
                               "cached std_ixx matches");
                 ctx.expect_eq(loaded->msvc_version, sample_env.msvc_version,
@@ -726,14 +934,38 @@ int main() {
                            "cold discover_vs_env captures INCLUDE and LIB overrides");
             }
 
-            // Clear in-process memory cache -> second call MUST hit disk JSON with 0 cmd.exe calls!
+            // Clear in-process memory cache -> second call MUST hit fast-path disk JSON with
+            // 0 cmd.exe AND 0 vswhere.exe calls!
+            const std::size_t calls_after_cold = count_runner.recorded.size();
             argo::toolchain::clear_vs_env_memory_cache();
             const auto warm_vs = argo::toolchain::discover_vs_env(
                 count_runner, vs_cache_dir, "amd64", /*allow_fast_path=*/false);
             ctx.expect(warm_vs.has_value(), "warm disk-cached discover_vs_env succeeds");
             ctx.expect_eq(count_cmd_calls(count_runner), std::size_t{1},
                           "disk-cached discover_vs_env invokes 0 additional vcvarsall.bat calls");
+            ctx.expect_eq(count_runner.recorded.size(), calls_after_cold,
+                          "fast-path disk-cached discover_vs_env invokes 0 vswhere.exe and 0 cmd.exe");
+
+            // #24.1: discover_msvc_config persists supports_cpp23preview -> steady-state spawns
+            // ZERO vswhere.exe, ZERO cmd.exe, and ZERO cl.exe /Zs subprocesses!
             argo::toolchain::clear_vs_env_memory_cache();
+            argo::toolchain::clear_msvc_probe_cache();
+            const auto msvc_cold = argo::toolchain::discover_msvc_config(
+                count_runner, vs_cache_dir, /*allow_fast_path=*/false);
+            ctx.expect(msvc_cold.has_value() && msvc_cold->supports_cpp23preview,
+                       "first discover_msvc_config probes and persists supports_cpp23preview");
+            const std::size_t calls_after_msvc_cold = count_runner.recorded.size();
+
+            argo::toolchain::clear_vs_env_memory_cache();
+            argo::toolchain::clear_msvc_probe_cache();
+            const auto msvc_warm = argo::toolchain::discover_msvc_config(
+                count_runner, vs_cache_dir, /*allow_fast_path=*/false);
+            ctx.expect(msvc_warm.has_value() && msvc_warm->supports_cpp23preview,
+                       "second discover_msvc_config loads persisted supports_cpp23preview");
+            ctx.expect_eq(count_runner.recorded.size(), calls_after_msvc_cold,
+                          "warm discover_msvc_config spawns ZERO subprocesses (0 vswhere, 0 cmd, 0 cl /Zs)");
+            argo::toolchain::clear_vs_env_memory_cache();
+            argo::toolchain::clear_msvc_probe_cache();
 
             const auto llvm = argo::toolchain::discover_windows_llvm_tools(
                 fast_vs ? fast_vs->install_dir : std::filesystem::path{});
@@ -937,6 +1169,109 @@ int main() {
                     real_msvc.compile_source(main_cpp, rsp_obj, main_deps, rsp_opts, live_runner)
                         .has_value(),
                     "live MSVC cl.exe compiles cleanly via >8192-byte @rsp spill");
+
+                // #25 LIVE MSVC PGO E2E on VS 18:
+                // pgo_generate (/GL + /GENPROFILE + /PGD) -> run instrumented .exe (pgort140.dll)
+                // -> merge_msvc_pgo_profiles (pgomgr.exe /merge) -> pgo_use (/USEPROFILE:PGD=)
+                // -> run optimized .exe!
+                {
+                    const auto pgo_dir = mdir / "pgo_live";
+                    ctx.expect(argo::fs::create_directories(pgo_dir).has_value(),
+                               "create live MSVC PGO dir");
+                    const auto pgo_src = pgo_dir / "pgo_app.cpp";
+                    ctx.expect(argo::fs::write_text_file(
+                                   pgo_src,
+                                   "import std;\n"
+                                   "__declspec(noinline) int hot_add(int n) {\n"
+                                   "    int acc = 0;\n"
+                                   "    for (int i = 1; i <= n; ++i) { acc += i; }\n"
+                                   "    return acc;\n"
+                                   "}\n"
+                                   "int main() {\n"
+                                   "    const int sum = hot_add(10);\n"
+                                   "    return sum == 55 ? 0 : 1;\n"
+                                   "}\n")
+                                   .has_value(),
+                               "write pgo_app.cpp");
+
+                    auto gen_opts = release_opts;
+                    gen_opts.opt_level = 2;
+                    gen_opts.pgo_generate = true;
+                    const auto pgo_std =
+                        real_msvc.ensure_std_module(pgo_dir / "std", gen_opts, live_runner);
+                    ctx.expect(pgo_std.has_value(), "live MSVC PGO build std.ifc+std.obj");
+                    if (pgo_std) {
+                        const std::array<ModuleMapping, 1> pgo_std_dep{
+                            ModuleMapping{"std", pgo_std->pcm}};
+                        const auto pgo_obj = pgo_dir / "pgo_app.obj";
+                        const auto inst_exe = pgo_dir / "pgo_inst.exe";
+                        const auto raw_pgd = pgo_dir / "pgo_inst.pgd";
+
+                        ctx.expect(real_msvc
+                                       .compile_source(pgo_src, pgo_obj, pgo_std_dep, gen_opts,
+                                                       live_runner)
+                                       .has_value(),
+                                   "live MSVC PGO compile with /GL succeeds");
+                        const std::array<std::filesystem::path, 2> pgo_objs{pgo_obj, pgo_std->obj};
+                        ctx.expect(real_msvc
+                                       .link_executable(pgo_objs, inst_exe, gen_opts, live_runner)
+                                       .has_value(),
+                                   "live MSVC PGO /GENPROFILE link succeeds");
+                        ctx.expect(argo::fs::exists(raw_pgd).value_or(false),
+                                   "live MSVC /GENPROFILE produced .pgd database");
+
+                        // Ensure pgort140.dll (next to cl.exe) is on PATH when running instrumented exe.
+                        auto run_env = msvc_cfg->env_overrides;
+                        const auto cl_dir = std::filesystem::path(msvc_cfg->compiler).parent_path();
+                        if (!run_env.contains("PATH")) {
+                            const char* cur_path = std::getenv("PATH");
+                            run_env["PATH"] = cl_dir.string() +
+                                              (cur_path ? (";" + std::string(cur_path)) : "");
+                        }
+                        argo::process::CommandSpec inst_spec;
+                        inst_spec.args = {inst_exe.string()};
+                        inst_spec.working_dir = pgo_dir;
+                        inst_spec.capture_output = true;
+                        inst_spec.env_overrides = run_env;
+                        const auto inst_run = live_runner.run(inst_spec);
+                        ctx.expect(inst_run.has_value() && inst_run->exit_code == 0,
+                                   "live MSVC PGO instrumented .exe runs and exits 0");
+
+                        // Verify at least one .pgc file was emitted
+                        bool found_pgc = false;
+                        std::error_code dir_ec;
+                        for (const auto& e : std::filesystem::directory_iterator(pgo_dir, dir_ec)) {
+                            if (e.is_regular_file() && e.path().extension() == ".pgc") {
+                                found_pgc = true;
+                                break;
+                            }
+                        }
+                        ctx.expect(found_pgc, "live MSVC PGO instrumented run emitted .pgc file");
+
+                        const auto merged_pgd = pgo_dir / "merged" / "pgo_merged.pgd";
+                        const auto merge_res = argo::toolchain::merge_msvc_pgo_profiles(
+                            raw_pgd, merged_pgd, run_env, live_runner);
+                        ctx.expect(merge_res.has_value() &&
+                                       argo::fs::exists(merged_pgd).value_or(false),
+                                   "live merge_msvc_pgo_profiles (pgomgr.exe) succeeds");
+
+                        if (merge_res) {
+                            auto use_opts = release_opts;
+                            use_opts.opt_level = 2;
+                            use_opts.pgo_use = *merge_res;
+                            const auto opt_exe = pgo_dir / "pgo_opt.exe";
+                            ctx.expect(
+                                real_msvc
+                                    .link_executable(pgo_objs, opt_exe, use_opts, live_runner)
+                                    .has_value(),
+                                "live MSVC PGO /USEPROFILE:PGD= link succeeds");
+                            const auto opt_run = live_runner.run(argo::process::CommandSpec{
+                                {opt_exe.string()}, pgo_dir, /*capture_output=*/true});
+                            ctx.expect(opt_run.has_value() && opt_run->exit_code == 0,
+                                       "live MSVC PGO-optimized .exe runs and exits 0");
+                        }
+                    }
+                }
             }
         }
 
@@ -1056,6 +1391,35 @@ int main() {
                     argo::process::CommandSpec{{exe_path.string()}, cdir, /*capture_output=*/true});
                 ctx.expect(run_res.has_value() && run_res->exit_code == 0,
                            "live clang-cl C++23 module + C17 + DLL binary runs and exits 0");
+
+                // #24.3 & #24.4 live clang-cl -O3 + ThinLTO /lldltocache smoke test
+                {
+                    auto o3_thin = release_opts;
+                    o3_thin.opt_level = 3;
+                    o3_thin.lto = "thin";
+                    o3_thin.lto_cache_dir = cdir / "thinlto_cache";
+                    const auto o3_src = cdir / "o3_thin.cpp";
+                    const auto o3_obj = cdir / "obj" / "o3_thin.obj";
+                    const auto o3_exe = cdir / "o3_thin.exe";
+                    ctx.expect(argo::fs::write_text_file(
+                                   o3_src,
+                                   "int main() { volatile int x = 21; return (x * 2 == 42) ? 0 : 1; }\n")
+                                   .has_value(),
+                               "write o3_thin.cpp");
+                    ctx.expect(real_ccl.compile_source(o3_src, o3_obj, {}, o3_thin, live_runner)
+                                   .has_value(),
+                               "live clang-cl opt_level=3 (/clang:-O3) + ThinLTO compile succeeds");
+                    const std::array<std::filesystem::path, 1> o3_objs{o3_obj};
+                    ctx.expect(real_ccl.link_executable(o3_objs, o3_exe, o3_thin, live_runner)
+                                   .has_value(),
+                               "live clang-cl ThinLTO /lldltocache link succeeds");
+                    ctx.expect(argo::fs::exists(o3_thin.lto_cache_dir).value_or(false),
+                               "live clang-cl ThinLTO cache directory exists");
+                    const auto o3_run = live_runner.run(argo::process::CommandSpec{
+                        {o3_exe.string()}, cdir, /*capture_output=*/true});
+                    ctx.expect(o3_run.has_value() && o3_run->exit_code == 0,
+                               "live clang-cl -O3 ThinLTO binary runs and exits 0");
+                }
             }
         }
 
