@@ -427,6 +427,14 @@ const TableArray* Document::get_table_array(std::string_view table_name,
 namespace {
 
 constexpr std::size_t kMaxNestingDepth = 128;
+constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
+
+[[nodiscard]] std::string_view strip_utf8_bom(std::string_view input) noexcept {
+    if (input.starts_with(kUtf8Bom)) {
+        input.remove_prefix(kUtf8Bom.size());
+    }
+    return input;
+}
 
 [[nodiscard]] bool is_bare_key_char(char c) noexcept {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
@@ -2049,7 +2057,7 @@ struct ParsedHeader {
 // ---------------------------------------------------------------------------
 
 std::expected<Document, std::string> parse(std::string_view input) {
-    Parser parser(input);
+    Parser parser(strip_utf8_bom(input));
     return parser.parse_document();
 }
 
@@ -2058,6 +2066,7 @@ std::expected<Document, std::string> parse(std::string_view input) {
 // ---------------------------------------------------------------------------
 
 std::expected<Editor, std::string> Editor::parse(std::string_view input) {
+    input = strip_utf8_bom(input);
     if (auto parsed = argo::toml::parse(input); !parsed) {
         return std::unexpected(parsed.error());
     }

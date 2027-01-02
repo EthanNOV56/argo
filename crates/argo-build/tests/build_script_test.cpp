@@ -324,5 +324,144 @@ int main() {
         }
     }
 
+    // 5. ARGO_PROFILE_DIR, ARGO_TARGET_DIR, ARGO_TARGET_OS, ARGO_TARGET_ARCH
+    {
+        const auto tmp = argo::test::TempDir::create("build-script-target-env");
+        ctx.expect(tmp.has_value(), "created temp dir for target env tests");
+        if (tmp) {
+            const auto root = tmp->path();
+            const auto bin = root / "build_script";
+            ctx.expect(argo::fs::write_text_file(bin, "bin").has_value(), "wrote fake script bin");
+
+            // 5a. Native host build with standard <target>/<profile>/build/<pkg>-<hash>/out layout
+            {
+                const auto target_dir = root / "target";
+                const auto profile_dir = target_dir / "debug";
+                const auto out_dir = profile_dir / "build" / "demo-12345678" / "out";
+
+                argo::build::BuildScriptEnv env{
+                    .manifest_dir = root,
+                    .out_dir = out_dir,
+                    .pkg_name = "demo",
+                    .pkg_version = "0.1.0",
+                    .profile = "debug",
+                    .target = "",
+                };
+
+                MockBuildScriptRunner runner;
+                const auto res =
+                    argo::build::execute_build_script(bin, {}, env, runner);
+                ctx.expect(res.has_value() && res->ran, "native build script executed");
+                if (!runner.recorded.empty()) {
+                    const auto& em = runner.recorded[0].env_overrides;
+                    ctx.expect_eq(em.at("ARGO_PROFILE_DIR"), profile_dir.string(),
+                                  "native ARGO_PROFILE_DIR derived from OUT_DIR");
+                    ctx.expect_eq(em.at("ARGO_TARGET_DIR"), target_dir.string(),
+                                  "native ARGO_TARGET_DIR derived from profile_dir");
+
+#if defined(_WIN32)
+                    ctx.expect_eq(em.at("ARGO_TARGET_OS"), std::string("windows"),
+                                  "native ARGO_TARGET_OS == windows on Windows");
+#elif defined(__APPLE__)
+                    ctx.expect_eq(em.at("ARGO_TARGET_OS"), std::string("macos"),
+                                  "native ARGO_TARGET_OS == macos on macOS");
+#elif defined(__linux__)
+                    ctx.expect_eq(em.at("ARGO_TARGET_OS"), std::string("linux"),
+                                  "native ARGO_TARGET_OS == linux on Linux");
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)
+                    ctx.expect_eq(em.at("ARGO_TARGET_ARCH"), std::string("x86_64"),
+                                  "native ARGO_TARGET_ARCH == x86_64 on x64 host");
+#elif defined(__aarch64__) || defined(_M_ARM64)
+                    ctx.expect_eq(em.at("ARGO_TARGET_ARCH"), std::string("aarch64"),
+                                  "native ARGO_TARGET_ARCH == aarch64 on arm64 host");
+#endif
+                }
+            }
+
+            // 5b. Cross-target Linux aarch64 build with <target>/<triple>/<profile>/build/<pkg>/out
+            {
+                const auto target_dir = root / "target";
+                const auto profile_dir = target_dir / "aarch64-unknown-linux-gnu" / "release";
+                const auto out_dir = profile_dir / "build" / "demo-12345678" / "out";
+
+                argo::build::BuildScriptEnv env{
+                    .manifest_dir = root,
+                    .out_dir = out_dir,
+                    .pkg_name = "demo",
+                    .pkg_version = "0.1.0",
+                    .profile = "release",
+                    .opt_level = 3,
+                    .debug = false,
+                    .target = "aarch64-unknown-linux-gnu",
+                };
+
+                MockBuildScriptRunner runner;
+                const auto res = argo::build::execute_build_script(bin, {}, env, runner);
+                ctx.expect(res.has_value() && res->ran, "cross Linux build script executed");
+                if (!runner.recorded.empty()) {
+                    const auto& em = runner.recorded[0].env_overrides;
+                    ctx.expect_eq(em.at("ARGO_PROFILE_DIR"), profile_dir.string(),
+                                  "cross ARGO_PROFILE_DIR includes target triple");
+                    ctx.expect_eq(em.at("ARGO_TARGET_DIR"), target_dir.string(),
+                                  "cross ARGO_TARGET_DIR strips target triple");
+                    ctx.expect_eq(em.at("ARGO_TARGET_OS"), std::string("linux"),
+                                  "cross ARGO_TARGET_OS == linux");
+                    ctx.expect_eq(em.at("ARGO_TARGET_ARCH"), std::string("aarch64"),
+                                  "cross ARGO_TARGET_ARCH == aarch64");
+                }
+            }
+
+            // 5c. Explicit Windows and macOS triples + explicit profile_dir/target_dir overrides
+            {
+                const auto custom_target = root / "custom-target";
+                const auto custom_profile = custom_target / "custom-prof";
+
+                argo::build::BuildScriptEnv win_env{
+                    .manifest_dir = root,
+                    .out_dir = root / "out_win",
+                    .pkg_name = "demo",
+                    .pkg_version = "0.1.0",
+                    .target = "x86_64-pc-windows-msvc",
+                    .profile_dir = custom_profile,
+                    .target_dir = custom_target,
+                };
+                MockBuildScriptRunner win_runner;
+                const auto win_res = argo::build::execute_build_script(bin, {}, win_env, win_runner);
+                ctx.expect(win_res.has_value() && win_res->ran, "windows triple script executed");
+                if (!win_runner.recorded.empty()) {
+                    const auto& em = win_runner.recorded[0].env_overrides;
+                    ctx.expect_eq(em.at("ARGO_PROFILE_DIR"), custom_profile.string(),
+                                  "explicit profile_dir honored");
+                    ctx.expect_eq(em.at("ARGO_TARGET_DIR"), custom_target.string(),
+                                  "explicit target_dir honored");
+                    ctx.expect_eq(em.at("ARGO_TARGET_OS"), std::string("windows"),
+                                  "x86_64-pc-windows-msvc -> ARGO_TARGET_OS == windows");
+                    ctx.expect_eq(em.at("ARGO_TARGET_ARCH"), std::string("x86_64"),
+                                  "x86_64-pc-windows-msvc -> ARGO_TARGET_ARCH == x86_64");
+                }
+
+                argo::build::BuildScriptEnv mac_env{
+                    .manifest_dir = root,
+                    .out_dir = root / "out_mac",
+                    .pkg_name = "demo",
+                    .pkg_version = "0.1.0",
+                    .target = "arm64-apple-darwin",
+                };
+                MockBuildScriptRunner mac_runner;
+                const auto mac_res = argo::build::execute_build_script(bin, {}, mac_env, mac_runner);
+                ctx.expect(mac_res.has_value() && mac_res->ran, "macos triple script executed");
+                if (!mac_runner.recorded.empty()) {
+                    const auto& em = mac_runner.recorded[0].env_overrides;
+                    ctx.expect_eq(em.at("ARGO_TARGET_OS"), std::string("macos"),
+                                  "arm64-apple-darwin -> ARGO_TARGET_OS == macos");
+                    ctx.expect_eq(em.at("ARGO_TARGET_ARCH"), std::string("aarch64"),
+                                  "arm64-apple-darwin -> ARGO_TARGET_ARCH == aarch64");
+                }
+            }
+        }
+    }
+
     return ctx.summary();
 }

@@ -32,6 +32,15 @@ int main() {
         const auto prov = argo::build::collect_bench_provenance("0-3", "clang++-21", "thin", "use",
                                                                 "release");
         ctx.expect(!prov.cpu_model.empty(), "cpu_model is non-empty");
+#if defined(_WIN32) &&                                                                             \
+    (defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__))
+        ctx.expect(prov.cpu_model != "unknown",
+                   "Windows x86/x64 detect_cpu_model returns real CPU brand string");
+        ctx.expect(prov.cpu_model.front() != ' ' && prov.cpu_model.back() != ' ',
+                   "Windows cpu_model has no leading or trailing whitespace");
+        ctx.expect(prov.cpu_model.find("  ") == std::string::npos,
+                   "Windows cpu_model collapses consecutive internal whitespace");
+#endif
         ctx.expect_eq(prov.pin_cpus, std::string("0-3"), "pin_cpus preserved");
         ctx.expect_eq(prov.compiler, std::string("clang++-21"), "compiler preserved");
         ctx.expect_eq(prov.lto, std::string("thin"), "lto preserved");

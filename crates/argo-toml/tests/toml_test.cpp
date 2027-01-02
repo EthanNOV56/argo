@@ -1,6 +1,7 @@
 import std;
 import argo.test;
 import argo.toml;
+import argo.manifest;
 
 int main() {
     argo::test::Context ctx;
@@ -855,6 +856,84 @@ int main() {
                 ctx.expect(validated->get_inline_table("target.\"cfg(msvc)\".dependencies",
                                                        "win-sdk") == nullptr,
                            "validated removed win-sdk dependency");
+            }
+        }
+    }
+
+    // 15. UTF-8 BOM stripping in parse(), Editor::parse(), and Manifest roundtrip
+    {
+        const std::string bom_manifest =
+            "\xEF\xBB\xBF[package]\r\n"
+            "name = \"win-bom\"\r\n"
+            "version = \"0.1.0\"\r\n"
+            "edition = \"23\"\r\n"
+            "\r\n"
+            "[dependencies]\r\n"
+            "foo = { path = \"../foo\" }\r\n";
+
+        // 15a. argo::toml::parse strips leading UTF-8 BOM
+        const auto doc = argo::toml::parse(bom_manifest);
+        ctx.expect(doc.has_value(), "argo::toml::parse handles leading UTF-8 BOM");
+        if (doc) {
+            ctx.expect(doc->get_string("package", "name") == "win-bom",
+                       "BOM parse preserves package.name");
+            ctx.expect(doc->get_string("package", "version") == "0.1.0",
+                       "BOM parse preserves package.version");
+        }
+
+        // 15b. BOM-only input parses as empty document
+        const auto bom_only = argo::toml::parse("\xEF\xBB\xBF");
+        ctx.expect(bom_only.has_value() && bom_only->root.empty(),
+                   "BOM-only TOML parses as empty document");
+
+        // 15c. Line numbers on errors remain accurate after BOM stripping
+        const auto bom_err1 = argo::toml::parse("\xEF\xBB\xBF[unclosed\nname = \"a\"\n");
+        ctx.expect(!bom_err1.has_value() && bom_err1.error().contains("line 1"),
+                   "BOM-prefixed line 1 error still reports line 1");
+        const auto bom_err2 = argo::toml::parse("\xEF\xBB\xBF[package]\nbad_line\n");
+        ctx.expect(!bom_err2.has_value() && bom_err2.error().contains("line 2"),
+                   "BOM-prefixed line 2 error still reports line 2");
+
+        // 15d. Manifest parse works directly on BOM-prefixed Argo.toml
+        const auto manifest = argo::manifest::parse_manifest(bom_manifest);
+        ctx.expect(manifest.has_value(), "argo::manifest::parse_manifest accepts UTF-8 BOM");
+        if (manifest) {
+            ctx.expect_eq(manifest->package.name, std::string("win-bom"),
+                          "BOM Manifest package.name");
+            ctx.expect_eq(manifest->package.version, std::string("0.1.0"),
+                          "BOM Manifest package.version");
+            ctx.expect_eq(manifest->dependencies.size(), std::size_t{1},
+                          "BOM Manifest dependencies count");
+        }
+
+        // 15e. Editor::parse handles leading UTF-8 BOM without duplicating [package] or corrupting
+        // render(), and edited output round-trips through parse_manifest cleanly
+        auto ed = argo::toml::Editor::parse(bom_manifest);
+        ctx.expect(ed.has_value(), "Editor::parse succeeds on BOM-prefixed manifest");
+        if (ed) {
+            ed->set_entry("package", "version", "\"0.2.0\"");
+            ed->set_entry("dependencies", "bar", "{ path = \"../bar\" }");
+            const auto rendered = ed->render();
+            ctx.expect(!rendered.starts_with("\xEF\xBB\xBF"),
+                       "Editor::render strips UTF-8 BOM cleanly");
+            ctx.expect(rendered.starts_with("[package]\r\n"),
+                       "Editor::render starts cleanly at [package] preserving CRLF");
+            ctx.expect_eq(rendered.find("[package]", 1), std::string::npos,
+                          "Editor did not duplicate [package] header after BOM");
+
+            const auto validated = ed->validate();
+            ctx.expect(validated.has_value(), "edited BOM manifest validates cleanly");
+
+            const auto manifest_rt = argo::manifest::parse_manifest(rendered);
+            ctx.expect(manifest_rt.has_value(),
+                       "edited BOM manifest round-trips through parse_manifest");
+            if (manifest_rt) {
+                ctx.expect_eq(manifest_rt->package.name, std::string("win-bom"),
+                              "round-trip Manifest package.name");
+                ctx.expect_eq(manifest_rt->package.version, std::string("0.2.0"),
+                              "round-trip Manifest updated version");
+                ctx.expect_eq(manifest_rt->dependencies.size(), std::size_t{2},
+                              "round-trip Manifest dependencies count == 2");
             }
         }
     }

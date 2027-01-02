@@ -1,3 +1,10 @@
+module;
+
+#if defined(_WIN32) &&                                                                             \
+    (defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__))
+#include <intrin.h>
+#endif
+
 export module argo.build.bench_baseline;
 
 import std;
@@ -58,8 +65,9 @@ struct BenchComparisonReport {
 // rejects `.`, `..`, and any path traversal characters.
 [[nodiscard]] std::expected<void, std::string> validate_baseline_name(std::string_view name);
 
-// Captures current benchmark provenance, reading the CPU model name from
-// `/proc/cpuinfo` on Linux without spawning a subprocess (falls back to `"unknown"`).
+// Captures current benchmark provenance, detecting the CPU model name without
+// spawning a subprocess (via `__cpuid` on Windows x86/x64 and `/proc/cpuinfo`
+// on Linux; falls back to `"unknown"`).
 [[nodiscard]] BenchProvenance collect_bench_provenance(std::string_view pin_cpus,
                                                        std::string_view compiler,
                                                        std::string_view lto, std::string_view pgo,
@@ -114,6 +122,40 @@ namespace {
 }
 
 [[nodiscard]] std::string detect_cpu_model() {
+#if defined(_WIN32) &&                                                                             \
+    (defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__))
+    int info[4] = {0, 0, 0, 0};
+    __cpuid(info, static_cast<int>(0x80000000u));
+    const auto max_ext_leaf = static_cast<std::uint32_t>(info[0]);
+    if (max_ext_leaf < 0x80000004u) {
+        return "unknown";
+    }
+
+    char brand[49] = {};
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        int regs[4] = {0, 0, 0, 0};
+        __cpuid(regs, static_cast<int>(0x80000002u + i));
+        std::memcpy(brand + (static_cast<std::size_t>(i) * 16u), regs, 16u);
+    }
+    brand[48] = '\0';
+
+    const std::string_view trimmed = trim_ascii(std::string_view(brand));
+    std::string cleaned;
+    cleaned.reserve(trimmed.size());
+    bool prev_ws = false;
+    for (const char c : trimmed) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!prev_ws) {
+                cleaned.push_back(' ');
+                prev_ws = true;
+            }
+        } else {
+            cleaned.push_back(c);
+            prev_ws = false;
+        }
+    }
+    return cleaned.empty() ? std::string("unknown") : cleaned;
+#else
     std::ifstream in("/proc/cpuinfo", std::ios::binary);
     if (!in) {
         return "unknown";
@@ -134,6 +176,7 @@ namespace {
         }
     }
     return "unknown";
+#endif
 }
 
 [[nodiscard]] std::string display_or_unset(std::string_view value,

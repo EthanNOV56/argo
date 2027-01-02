@@ -46,6 +46,8 @@ struct BuildScriptEnv {
     std::string cflags = {};
     std::string stdlib = {};
     std::size_t jobs = 1;
+    std::filesystem::path profile_dir = {};
+    std::filesystem::path target_dir = {};
 };
 
 struct BuildScriptRunResult {
@@ -113,6 +115,205 @@ struct BuildScriptCache {
     return s;
 }
 
+[[nodiscard]] std::filesystem::path strip_trailing_sep(std::filesystem::path p) {
+    while (p.filename().empty() && p.has_parent_path() && p.parent_path() != p) {
+        p = p.parent_path();
+    }
+    return p;
+}
+
+[[nodiscard]] std::filesystem::path resolve_profile_dir(const BuildScriptEnv& env) {
+    if (!env.profile_dir.empty()) {
+        return env.profile_dir;
+    }
+    if (!env.out_dir.empty()) {
+        const auto out = strip_trailing_sep(env.out_dir);
+        const auto p1 = out.parent_path();
+        if (!p1.empty()) {
+            // Layout: <profile_dir>/build/out
+            if (p1.filename() == "build" && !p1.parent_path().empty()) {
+                return p1.parent_path();
+            }
+            const auto p2 = p1.parent_path();
+            // Layout: <profile_dir>/build/<pkg>-<hash>/out
+            if (!p2.empty() && p2.filename() == "build" && !p2.parent_path().empty()) {
+                return p2.parent_path();
+            }
+            if (!env.profile.empty() && p1.filename() == env.profile) {
+                return p1;
+            }
+        }
+    }
+    if (!env.target_dir.empty() && !env.profile.empty()) {
+        return env.target.empty() ? (env.target_dir / env.profile)
+                                  : (env.target_dir / env.target / env.profile);
+    }
+    if (!env.manifest_dir.empty() && !env.profile.empty()) {
+        const auto base = env.manifest_dir / "target";
+        return env.target.empty() ? (base / env.profile) : (base / env.target / env.profile);
+    }
+    if (!env.out_dir.empty()) {
+        return strip_trailing_sep(env.out_dir).parent_path();
+    }
+    return {};
+}
+
+[[nodiscard]] std::filesystem::path
+resolve_target_dir(const BuildScriptEnv& env, const std::filesystem::path& profile_dir) {
+    if (!env.target_dir.empty()) {
+        return env.target_dir;
+    }
+    if (!profile_dir.empty()) {
+        const auto p = strip_trailing_sep(profile_dir);
+        auto parent = p.parent_path();
+        if (!parent.empty()) {
+            // Cross-target layout: <target_dir>/<target_triple>/<profile>
+            if (!env.target.empty() && parent.filename() == env.target &&
+                !parent.parent_path().empty()) {
+                return parent.parent_path();
+            }
+            return parent;
+        }
+    }
+    if (!env.manifest_dir.empty()) {
+        return env.manifest_dir / "target";
+    }
+    return {};
+}
+
+[[nodiscard]] std::string_view detect_host_os() noexcept {
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "macos";
+#elif defined(__linux__)
+    return "linux";
+#elif defined(__FreeBSD__)
+    return "freebsd";
+#else
+    return "unknown";
+#endif
+}
+
+[[nodiscard]] std::string_view detect_host_arch() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)
+    return "x86_64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return "aarch64";
+#elif defined(__i386__) || defined(_M_IX86)
+    return "x86";
+#elif defined(__arm__) || defined(_M_ARM)
+    return "arm";
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    return "riscv64";
+#else
+    return "unknown";
+#endif
+}
+
+[[nodiscard]] std::string to_lower_ascii(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (const char c : s) {
+        if (c >= 'A' && c <= 'Z') {
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] std::string resolve_target_os(std::string_view target_triple) {
+    if (target_triple.empty()) {
+        return std::string(detect_host_os());
+    }
+    const std::string lower = to_lower_ascii(target_triple);
+    std::vector<std::string_view> parts;
+    std::size_t pos = 0;
+    while (pos <= lower.size()) {
+        const std::size_t dash = lower.find('-', pos);
+        if (dash == std::string::npos) {
+            parts.push_back(std::string_view(lower).substr(pos));
+            break;
+        }
+        parts.push_back(std::string_view(lower).substr(pos, dash - pos));
+        pos = dash + 1;
+    }
+
+    // Check android before linux so `aarch64-linux-android` resolves to `android`.
+    for (std::size_t i = 1; i < parts.size(); ++i) {
+        const std::string_view tok = parts[i];
+        if (tok == "android" || tok.starts_with("android")) {
+            return "android";
+        }
+    }
+    for (std::size_t i = 1; i < parts.size(); ++i) {
+        const std::string_view tok = parts[i];
+        if (tok == "windows" || tok.starts_with("windows") || tok == "win32" ||
+            tok.starts_with("mingw") || tok == "cygwin") {
+            return "windows";
+        }
+        if (tok == "darwin" || tok.starts_with("darwin") || tok == "macos" ||
+            tok.starts_with("macos") || tok.starts_with("macosx")) {
+            return "macos";
+        }
+        if (tok == "linux" || tok.starts_with("linux")) {
+            return "linux";
+        }
+        if (tok == "ios" || tok.starts_with("ios")) {
+            return "ios";
+        }
+        if (tok == "freebsd" || tok.starts_with("freebsd")) {
+            return "freebsd";
+        }
+        if (tok == "netbsd" || tok.starts_with("netbsd")) {
+            return "netbsd";
+        }
+        if (tok == "openbsd" || tok.starts_with("openbsd")) {
+            return "openbsd";
+        }
+        if (tok == "wasi" || tok.starts_with("wasi")) {
+            return "wasi";
+        }
+        if (tok == "emscripten") {
+            return "emscripten";
+        }
+    }
+    return "unknown";
+}
+
+[[nodiscard]] std::string resolve_target_arch(std::string_view target_triple) {
+    if (target_triple.empty()) {
+        return std::string(detect_host_arch());
+    }
+    const std::size_t dash = target_triple.find('-');
+    const std::string arch =
+        to_lower_ascii(dash == std::string_view::npos ? target_triple : target_triple.substr(0, dash));
+    if (arch.empty()) {
+        return std::string(detect_host_arch());
+    }
+    if (arch == "x86_64" || arch == "amd64" || arch == "x64") {
+        return "x86_64";
+    }
+    if (arch == "aarch64" || arch == "arm64") {
+        return "aarch64";
+    }
+    if (arch == "i386" || arch == "i486" || arch == "i586" || arch == "i686" || arch == "x86") {
+        return "x86";
+    }
+    if (arch == "arm" || arch.starts_with("armv") || arch.starts_with("thumb")) {
+        return "arm";
+    }
+    if (arch.starts_with("riscv64")) {
+        return "riscv64";
+    }
+    if (arch.starts_with("riscv32")) {
+        return "riscv32";
+    }
+    return arch;
+}
+
 [[nodiscard]] std::map<std::string, std::string>
 build_env_map(const BuildScriptEnv& env, const std::map<std::string, std::string>& extra_env) {
     std::map<std::string, std::string> merged = extra_env;
@@ -121,9 +322,19 @@ build_env_map(const BuildScriptEnv& env, const std::map<std::string, std::string
     merged.insert_or_assign("ARGO_PKG_NAME", env.pkg_name);
     merged.insert_or_assign("ARGO_PKG_VERSION", env.pkg_version);
     merged.insert_or_assign("ARGO_PROFILE", env.profile);
+    if (const auto profile_dir = resolve_profile_dir(env); !profile_dir.empty()) {
+        merged.insert_or_assign("ARGO_PROFILE_DIR", profile_dir.string());
+        if (const auto target_dir = resolve_target_dir(env, profile_dir); !target_dir.empty()) {
+            merged.insert_or_assign("ARGO_TARGET_DIR", target_dir.string());
+        }
+    } else if (!env.target_dir.empty()) {
+        merged.insert_or_assign("ARGO_TARGET_DIR", env.target_dir.string());
+    }
     merged.insert_or_assign("ARGO_OPT_LEVEL", std::to_string(env.opt_level));
     merged.insert_or_assign("ARGO_DEBUG", env.debug ? "true" : "false");
     merged.insert_or_assign("ARGO_TARGET", env.target);
+    merged.insert_or_assign("ARGO_TARGET_OS", resolve_target_os(env.target));
+    merged.insert_or_assign("ARGO_TARGET_ARCH", resolve_target_arch(env.target));
     merged.insert_or_assign("ARGO_TOOLCHAIN", env.toolchain);
     if (!env.cxx_compiler.empty()) {
         merged.insert_or_assign("ARGO_CXX", env.cxx_compiler);
