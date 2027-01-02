@@ -7,7 +7,7 @@ import argo.process;
 // ---------------------------------------------------------------------------
 // Public API (exported from `argo.build.doctor`)
 // Environment & toolchain diagnostics (`argo doctor`):
-// - Probes C++23 compilers (`clang++-21`/`clang++`, `g++-15`/`g++`), std module
+// - Probes C++23 compilers (`clang++-21`/`clang++`, `g++-16`/`g++-15`/`g++`), std module
 //   sources (`std.cppm`, `bits/std.cc`), fast linkers (`mold`, `ld.lld`), `ar`,
 //   companion developer tools (`clangd`, `clang-format`, `clang-tidy`, `clang-scan-deps`,
 //   `llvm-profdata`, `pkg-config`, `git`, `tar`, `gzip`, `curl`, `sccache`).

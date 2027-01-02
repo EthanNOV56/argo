@@ -590,10 +590,10 @@ struct Dispatcher {
                 if (cmd.bin && !built->binaries.contains(*cmd.bin)) {
                     return std::unexpected(std::format("no binary target named '{}'", *cmd.bin));
                 }
-                if (built->staticlib_path) {
+                if (built->staticlib_path && built->staticlib_rebuilt) {
                     reporter.status("Archiving", built->staticlib_path->string());
                 }
-                if (built->cdylib_path) {
+                if (built->cdylib_path && built->cdylib_rebuilt) {
                     reporter.status("Linking", built->cdylib_path->string());
                 }
                 total_cas_hits += built->cas_hits;
@@ -2748,6 +2748,57 @@ struct Dispatcher {
             }
         }
         return any_max_exceeded ? 1 : 0;
+    }
+
+    [[nodiscard]] Result<int> operator()(const argo::cli::MigrateCommand& cmd) const {
+        argo::build::MigrateOptions opts;
+        opts.from = cmd.from;
+        opts.output = cmd.output;
+        opts.dry_run = cmd.dry_run;
+        opts.force = cmd.force;
+        opts.deps_only = cmd.deps_only;
+        opts.no_configure = cmd.no_configure;
+        opts.edition_override = cmd.edition;
+
+        const auto report = argo::build::migrate_project(cwd, opts, runner);
+        if (!report) {
+            return std::unexpected(report.error());
+        }
+
+        if (cmd.dry_run) {
+            std::print("{}", report->generated_toml);
+            if (!report->generated_toml.empty() && report->generated_toml.back() != '\n') {
+                std::println("");
+            }
+            if (report->generated_build_cpp && !report->generated_build_cpp->empty()) {
+                reporter.status("Note", "build.cpp scaffold generated (skipped in --dry-run)");
+            }
+            for (const auto& note : report->notes) {
+                reporter.status("Note", note);
+            }
+            return 0;
+        }
+
+        const std::string written =
+            report->written_path.empty() ? std::string("Argo.toml") : report->written_path.string();
+        reporter.status("Migrated",
+                        std::format("{} -> {} ({} target(s), {} dep(s))", report->source_kind,
+                                    written, report->detected_targets.size(),
+                                    report->imported_deps.size()));
+        if (report->generated_build_cpp && !report->generated_build_cpp->empty()) {
+            const auto build_cpp_path = cwd / "build.cpp";
+            if (const auto ex = argo::fs::exists(build_cpp_path); ex && *ex) {
+                reporter.status("Generated", build_cpp_path.string());
+            } else {
+                reporter.status("Note",
+                                "build.cpp scaffold suggested for generated headers (use "
+                                "'--dry-run' or '--force' to inspect/write)");
+            }
+        }
+        for (const auto& note : report->notes) {
+            reporter.status("Note", note);
+        }
+        return 0;
     }
 };
 

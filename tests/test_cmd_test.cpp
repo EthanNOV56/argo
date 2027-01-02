@@ -622,6 +622,137 @@ int main() {
                                    bad20_test.error().contains("import std;"),
                                "edition = \"20\" test error mentions edition 20 and import std;");
                 }
+
+                // Multi-file `[[test]]` in `test/` (singular, Catch2-style 2-TU test without
+                // `tests/` dir) + per-target `include_dirs`, `system_include_dirs`, `exclude`,
+                // `defines`, `link_flags`!
+                {
+                    const auto mf_proj = tmp->path() / "multifile_test_pkg";
+                    ctx.expect(argo::fs::create_directories(mf_proj / "include").has_value(),
+                               "mkdir multifile_test_pkg/include");
+                    ctx.expect(argo::fs::create_directories(mf_proj / "src").has_value(),
+                               "mkdir multifile_test_pkg/src");
+                    ctx.expect(argo::fs::create_directories(mf_proj / "test").has_value(),
+                               "mkdir multifile_test_pkg/test");
+                    ctx.expect(argo::fs::create_directories(mf_proj / "third_party").has_value(),
+                               "mkdir multifile_test_pkg/third_party");
+
+                    ctx.expect(argo::fs::write_text_file(
+                                   mf_proj / "include" / "calc.hpp",
+                                   "#pragma once\nint calc_base();\n")
+                                   .has_value(),
+                               "write calc.hpp");
+                    ctx.expect(argo::fs::write_text_file(
+                                   mf_proj / "src" / "calc.cpp",
+                                   "#include \"calc.hpp\"\nint calc_base() { return 20; }\n")
+                                   .has_value(),
+                               "write src/calc.cpp");
+                    ctx.expect(argo::fs::write_text_file(
+                                   mf_proj / "third_party" / "warn_hdr.hpp",
+                                   "#pragma once\n"
+                                   "inline int tp_val(int unused_x) { return 22; }\n")
+                                   .has_value(),
+                               "write third_party/warn_hdr.hpp");
+                    ctx.expect(argo::fs::write_text_file(
+                                   mf_proj / "test" / "suite.hpp",
+                                   "#pragma once\nint run_suite_a();\n")
+                                   .has_value(),
+                               "write test/suite.hpp");
+                    ctx.expect(argo::fs::write_text_file(
+                                   mf_proj / "test" / "runner_main.cpp",
+                                   "#include \"calc.hpp\"\n"
+                                   "#include \"suite.hpp\"\n"
+                                   "int main() {\n"
+                                   "    return (calc_base() + run_suite_a() == SUITE_EXPECTED) "
+                                   "? 0 : 1;\n"
+                                   "}\n")
+                                   .has_value(),
+                               "write test/runner_main.cpp");
+                    ctx.expect(argo::fs::write_text_file(
+                                   mf_proj / "test" / "suite_a.cpp",
+                                   "#include \"suite.hpp\"\n"
+                                   "#include \"warn_hdr.hpp\"\n"
+                                   "int run_suite_a() { return tp_val(0); }\n")
+                                   .has_value(),
+                               "write test/suite_a.cpp");
+                    ctx.expect(argo::fs::write_text_file(
+                                   mf_proj / "test" / "ignored_bad.cpp",
+                                   "#error \"ignored_bad.cpp must be excluded by [[test]].exclude\"\n")
+                                   .has_value(),
+                               "write test/ignored_bad.cpp");
+                    ctx.expect(argo::fs::write_text_file(
+                                   mf_proj / "Argo.toml",
+                                   "[package]\n"
+                                   "name = \"multifile_test_pkg\"\n"
+                                   "version = \"0.1.0\"\n"
+                                   "edition = \"17\"\n\n"
+                                   "[build]\n"
+                                   "flags = [\"-Wall\", \"-Wextra\", \"-Werror\"]\n\n"
+                                   "[[test]]\n"
+                                   "name = \"unit_suite\"\n"
+                                   "path = \"test/runner_main.cpp\"\n"
+                                   "sources = [\"test/**/*.cpp\"]\n"
+                                   "exclude = [\"test/ignored_bad.cpp\"]\n"
+                                   "include_dirs = [\"test\"]\n"
+                                   "system_include_dirs = [\"third_party\"]\n"
+                                   "defines = [\"SUITE_EXPECTED=42\"]\n"
+                                   "link_flags = [\"-pthread\"]\n")
+                                   .has_value(),
+                               "write multifile_test_pkg Argo.toml");
+
+                    argo::process::PosixProcessRunner mf_runner;
+                    const auto built_mf = argo::build::build_test_targets(
+                        mf_proj, BuildProfile::Debug, "", ed17_tc, mf_runner, 2);
+                    ctx.expect(built_mf.has_value() && built_mf->size() == 1,
+                               built_mf ? "multi-file [[test]] build_test_targets built 1 exe"
+                                        : ("multi-file [[test]] build failed: " +
+                                           built_mf.error()));
+                    const auto expected_mf_obj_dir = mf_proj / "target" / "debug" / "tests" /
+                                                     "multifile_test_pkg" / "obj" / "unit_suite";
+                    ctx.expect(argo::fs::is_directory(expected_mf_obj_dir).value_or(false),
+                               "multi-file [[test]] uses target/<profile>/tests/<pkg>/obj/<name>/");
+
+                    const auto mf_sum = argo::build::test_project(
+                        mf_proj, BuildProfile::Debug, "unit_suite", ed17_tc, mf_runner, 2);
+                    ctx.expect(mf_sum.has_value() && mf_sum->passed == 1 && mf_sum->failed == 0,
+                               mf_sum ? "multi-file [[test]] executes & passes cleanly"
+                                      : ("multi-file [[test]] run failed: " + mf_sum.error()));
+                }
+
+                // Auto-discovery of `.cc` test files under `tests/`
+                {
+                    const auto cc_test_proj = tmp->path() / "cc_auto_test_pkg";
+                    ctx.expect(argo::fs::create_directories(cc_test_proj / "src").has_value(),
+                               "mkdir cc_auto_test_pkg/src");
+                    ctx.expect(argo::fs::create_directories(cc_test_proj / "tests").has_value(),
+                               "mkdir cc_auto_test_pkg/tests");
+                    ctx.expect(argo::fs::write_text_file(
+                                   cc_test_proj / "Argo.toml",
+                                   "[package]\n"
+                                   "name = \"cc_auto_test_pkg\"\n"
+                                   "version = \"0.1.0\"\n"
+                                   "edition = \"17\"\n")
+                                   .has_value(),
+                               "write cc_auto_test_pkg Argo.toml");
+                    ctx.expect(argo::fs::write_text_file(
+                                   cc_test_proj / "src" / "lib.cc",
+                                   "int cc_lib_val() { return 42; }\n")
+                                   .has_value(),
+                               "write src/lib.cc");
+                    ctx.expect(argo::fs::write_text_file(
+                                   cc_test_proj / "tests" / "smoke_cc.cc",
+                                   "int cc_lib_val();\n"
+                                   "int main() { return cc_lib_val() == 42 ? 0 : 1; }\n")
+                                   .has_value(),
+                               "write tests/smoke_cc.cc");
+
+                    argo::process::PosixProcessRunner cc_runner;
+                    const auto cc_sum = argo::build::test_project(
+                        cc_test_proj, BuildProfile::Debug, "", ed17_tc, cc_runner, 2);
+                    ctx.expect(cc_sum.has_value() && cc_sum->passed == 1 && cc_sum->failed == 0,
+                               cc_sum ? "tests/smoke_cc.cc auto-discovered & passed cleanly"
+                                      : ("tests/smoke_cc.cc failed: " + cc_sum.error()));
+                }
             }
         }
     }

@@ -1169,5 +1169,235 @@ int main() {
                    "workspace.package.edition = 98 is rejected");
     }
 
+    // 13. Foundation Pack: [build].exclude & system_include_dirs, per-target [lib]/[[bin]]/[[test]]
+    //     fields, bare Dependency exclude/system_include_dirs, and zero unknown-key warnings
+    {
+        constexpr std::string_view kFoundation =
+            "[package]\n"
+            "name = \"foundation-demo\"\n"
+            "version = \"0.1.0\"\n"
+            "edition = \"17\"\n"
+            "\n"
+            "[build]\n"
+            "sources = [\"src/**/*.cpp\"]\n"
+            "exclude = [\"src/win_only.cpp\", \"src/cuda/**/*.cpp\"]\n"
+            "include_dirs = [\"include\"]\n"
+            "system_include_dirs = [\"third_party\", \"vendor/eigen\"]\n"
+            "private_defines = [\"_POSIX_SOURCE\", \"INTERNAL_ONLY=1\"]\n"
+            "public_defines = [\"EXPORTED_API=1\"]\n"
+            "\n"
+            "[lib]\n"
+            "name = \"foundation_core\"\n"
+            "crate-type = [\"staticlib\", \"cdylib\"]\n"
+            "sources = [\"src/c_api.cpp\"]\n"
+            "exclude = [\"src/cli_only.cpp\"]\n"
+            "include_dirs = [\"src/internal\"]\n"
+            "system_include_dirs = [\"third_party/lib_only\"]\n"
+            "defines = [\"BUILDING_LIB=1\"]\n"
+            "flags = [\"-fvisibility=hidden\"]\n"
+            "link_flags = [\"-Wl,--version-script=exports.map\"]\n"
+            "\n"
+            "[[bin]]\n"
+            "name = \"cli-tool\"\n"
+            "path = \"src/cli/main.cpp\"\n"
+            "sources = [\"src/cli/args.cpp\"]\n"
+            "exclude = [\"src/cli/legacy.cpp\"]\n"
+            "include_dirs = [\"src/cli\"]\n"
+            "system_include_dirs = [\"third_party/cli\"]\n"
+            "defines = [\"CLI_MODE=1\"]\n"
+            "flags = [\"-Wno-unused-parameter\"]\n"
+            "link_flags = [\"-pthread\"]\n"
+            "\n"
+            "[[bin]]\n"
+            "name = \"sources-only-bin\"\n"
+            "sources = [\"tools/entry.cpp\", \"tools/helper.cpp\"]\n"
+            "\n"
+            "[[test]]\n"
+            "name = \"unit_suite\"\n"
+            "path = \"test/setup.cpp\"\n"
+            "sources = [\"test/**/*.cpp\"]\n"
+            "exclude = [\"test/slow_*.cpp\"]\n"
+            "include_dirs = [\"test\"]\n"
+            "system_include_dirs = [\"third_party/catch2\"]\n"
+            "defines = [\"TEST_SUITE=1\"]\n"
+            "flags = [\"-Wno-shadow\"]\n"
+            "link_flags = [\"-pthread\"]\n"
+            "harness = false\n"
+            "\n"
+            "[[test]]\n"
+            "name = \"sources_only_test\"\n"
+            "sources = [\"test/a.cpp\", \"test/b.cpp\"]\n"
+            "\n"
+            "[dependencies]\n"
+            "bare-dep = { path = \"../bare\", include_dirs = [\"inc\"], "
+            "system_include_dirs = [\"third_party\"], sources = [\"src/*.cpp\"], "
+            "exclude = [\"src/test_*.cpp\"] }\n";
+
+        const auto res = argo::manifest::parse_manifest(kFoundation);
+        ctx.expect(res.has_value(), "foundation pack manifest parses cleanly");
+        if (res) {
+            ctx.expect(res->warnings.empty(),
+                       "foundation pack manifest emits zero unknown-key warnings");
+
+            // [build]
+            ctx.expect(res->build.exclude ==
+                           std::vector<std::string>{"src/win_only.cpp", "src/cuda/**/*.cpp"},
+                       "build.exclude parsed");
+            ctx.expect(res->build.system_include_dirs ==
+                           std::vector<std::string>{"third_party", "vendor/eigen"},
+                       "build.system_include_dirs parsed");
+            ctx.expect(res->build.private_defines ==
+                           std::vector<std::string>{"_POSIX_SOURCE", "INTERNAL_ONLY=1"},
+                       "build.private_defines parsed");
+            ctx.expect(res->build.public_defines == std::vector<std::string>{"EXPORTED_API=1"},
+                       "build.public_defines parsed");
+
+            // [lib]
+            ctx.expect(res->lib.sources == std::vector<std::string>{"src/c_api.cpp"},
+                       "lib.sources parsed");
+            ctx.expect(res->lib.exclude == std::vector<std::string>{"src/cli_only.cpp"},
+                       "lib.exclude parsed");
+            ctx.expect(res->lib.include_dirs == std::vector<std::string>{"src/internal"},
+                       "lib.include_dirs parsed");
+            ctx.expect(res->lib.system_include_dirs ==
+                           std::vector<std::string>{"third_party/lib_only"},
+                       "lib.system_include_dirs parsed");
+            ctx.expect(res->lib.defines == std::vector<std::string>{"BUILDING_LIB=1"},
+                       "lib.defines parsed");
+            ctx.expect(res->lib.flags == std::vector<std::string>{"-fvisibility=hidden"},
+                       "lib.flags parsed");
+            ctx.expect(res->lib.link_flags ==
+                           std::vector<std::string>{"-Wl,--version-script=exports.map"},
+                       "lib.link_flags parsed");
+
+            // [[bin]]
+            ctx.expect_eq(res->bins.size(), std::size_t{2}, "2 [[bin]] targets parsed");
+            if (res->bins.size() == 2) {
+                const auto& b0 = res->bins[0];
+                ctx.expect_eq(b0.name, std::string("cli-tool"), "bin[0].name");
+                ctx.expect_eq(b0.path.string(), std::string("src/cli/main.cpp"), "bin[0].path");
+                ctx.expect(b0.sources == std::vector<std::string>{"src/cli/args.cpp"},
+                           "bin[0].sources");
+                ctx.expect(b0.exclude == std::vector<std::string>{"src/cli/legacy.cpp"},
+                           "bin[0].exclude");
+                ctx.expect(b0.include_dirs == std::vector<std::string>{"src/cli"},
+                           "bin[0].include_dirs");
+                ctx.expect(b0.system_include_dirs == std::vector<std::string>{"third_party/cli"},
+                           "bin[0].system_include_dirs");
+                ctx.expect(b0.defines == std::vector<std::string>{"CLI_MODE=1"}, "bin[0].defines");
+                ctx.expect(b0.flags == std::vector<std::string>{"-Wno-unused-parameter"},
+                           "bin[0].flags");
+                ctx.expect(b0.link_flags == std::vector<std::string>{"-pthread"},
+                           "bin[0].link_flags");
+                ctx.expect(b0.harness, "bin[0].harness defaults to true");
+
+                const auto& b1 = res->bins[1];
+                ctx.expect_eq(b1.name, std::string("sources-only-bin"), "bin[1].name");
+                ctx.expect(b1.path.empty(), "bin[1].path omitted");
+                ctx.expect(b1.sources ==
+                               std::vector<std::string>{"tools/entry.cpp", "tools/helper.cpp"},
+                           "bin[1].sources parsed");
+            }
+
+            // [[test]]
+            ctx.expect_eq(res->tests.size(), std::size_t{2}, "2 [[test]] targets parsed");
+            if (res->tests.size() == 2) {
+                const auto& t0 = res->tests[0];
+                ctx.expect_eq(t0.name, std::string("unit_suite"), "test[0].name");
+                ctx.expect_eq(t0.path.string(), std::string("test/setup.cpp"), "test[0].path");
+                ctx.expect(t0.sources == std::vector<std::string>{"test/**/*.cpp"},
+                           "test[0].sources");
+                ctx.expect(t0.exclude == std::vector<std::string>{"test/slow_*.cpp"},
+                           "test[0].exclude");
+                ctx.expect(t0.include_dirs == std::vector<std::string>{"test"},
+                           "test[0].include_dirs");
+                ctx.expect(t0.system_include_dirs ==
+                               std::vector<std::string>{"third_party/catch2"},
+                           "test[0].system_include_dirs");
+                ctx.expect(t0.defines == std::vector<std::string>{"TEST_SUITE=1"},
+                           "test[0].defines");
+                ctx.expect(t0.flags == std::vector<std::string>{"-Wno-shadow"}, "test[0].flags");
+                ctx.expect(t0.link_flags == std::vector<std::string>{"-pthread"},
+                           "test[0].link_flags");
+                ctx.expect(!t0.harness, "test[0].harness == false");
+
+                const auto& t1 = res->tests[1];
+                ctx.expect_eq(t1.name, std::string("sources_only_test"), "test[1].name");
+                ctx.expect(t1.path.empty(), "test[1].path omitted");
+                ctx.expect(t1.sources == std::vector<std::string>{"test/a.cpp", "test/b.cpp"},
+                           "test[1].sources parsed");
+                ctx.expect(t1.harness, "test[1].harness defaults to true");
+            }
+
+            // Bare dependency exclude & system_include_dirs + synthesize_bare_manifest
+            ctx.expect_eq(res->dependencies.size(), std::size_t{1}, "1 bare dep");
+            if (res->dependencies.size() == 1) {
+                const auto& dep = res->dependencies[0];
+                ctx.expect(dep.has_bare_config, "bare dep sets has_bare_config");
+                ctx.expect(dep.system_include_dirs == std::vector<std::string>{"third_party"},
+                           "dep.system_include_dirs parsed");
+                ctx.expect(dep.exclude == std::vector<std::string>{"src/test_*.cpp"},
+                           "dep.exclude parsed");
+
+                const auto synth = argo::manifest::synthesize_bare_manifest(dep, {});
+                ctx.expect(synth.build.system_include_dirs ==
+                               std::vector<std::string>{"third_party"},
+                           "synthesize_bare_manifest propagates system_include_dirs");
+                ctx.expect(synth.build.exclude == std::vector<std::string>{"src/test_*.cpp"},
+                           "synthesize_bare_manifest propagates exclude");
+            }
+        }
+
+        // TargetSpec aggregate initialization `{name, path}` still compiles
+        {
+            const argo::manifest::TargetSpec agg{"legacy", std::filesystem::path("src/a.cpp")};
+            ctx.expect_eq(agg.name, std::string("legacy"), "aggregate TargetSpec name");
+            ctx.expect_eq(agg.path.string(), std::string("src/a.cpp"), "aggregate TargetSpec path");
+            ctx.expect(agg.harness && agg.sources.empty(), "aggregate TargetSpec defaults");
+        }
+
+        // Negative validation cases for foundation pack fields
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[build]\nexclude = \"src/bad.cpp\"\n")
+                        .has_value(),
+                   "non-array build.exclude rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[build]\nsystem_include_dirs = \"third_party\"\n")
+                        .has_value(),
+                   "non-array build.system_include_dirs rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[build]\nprivate_defines = \"FOO=1\"\n")
+                        .has_value(),
+                   "non-array build.private_defines rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[build]\npublic_defines = 42\n")
+                        .has_value(),
+                   "non-array build.public_defines rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[lib]\nlink_flags = \"-Wl,-z\"\n")
+                        .has_value(),
+                   "non-array lib.link_flags rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[[bin]]\nname = \"empty_bin\"\n")
+                        .has_value(),
+                   "[[bin]] without path or sources rejected");
+        ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                                                   "[[test]]\nname = \"empty_test\"\n")
+                        .has_value(),
+                   "[[test]] without path or sources rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[[test]]\nname = \"dup\"\npath = \"test/a.cpp\"\n"
+                        "[[test]]\nname = \"dup\"\npath = \"test/b.cpp\"\n")
+                        .has_value(),
+                   "duplicate [[test]] target name rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[[test]]\nname = \"t\"\npath = \"test/a.cpp\"\nharness = \"yes\"\n")
+                        .has_value(),
+                   "non-bool [[test]].harness rejected");
+    }
+
     return ctx.summary();
 }

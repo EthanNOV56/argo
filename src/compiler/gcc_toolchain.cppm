@@ -25,7 +25,7 @@ struct GccConfig {
     bool use_global_std_cache = false;
 };
 
-// Locates `g++-15` (or fallback `g++`) paired with libstdc++ `bits/std.cc` and
+// Locates `g++-16`, `g++-15` (or fallback `g++`) paired with libstdc++ `bits/std.cc` and
 // auto-detects the fastest available linker (`mold` > `lld` > system default `ld`).
 [[nodiscard]] std::expected<GccConfig, std::string> discover_gcc_config();
 
@@ -499,10 +499,10 @@ std::expected<GccConfig, std::string> discover_gcc_config() {
         std::string_view std_cc_path;
     };
     constexpr std::array<PairedCandidate, 4> kPaired = {{
-        {"/usr/bin/g++-15", "g++-15", "/usr/include/c++/15/bits/std.cc"},
-        {"/usr/local/bin/g++-15", "g++-15", "/usr/local/include/c++/15/bits/std.cc"},
         {"/usr/bin/g++-16", "g++-16", "/usr/include/c++/16/bits/std.cc"},
         {"/usr/local/bin/g++-16", "g++-16", "/usr/local/include/c++/16/bits/std.cc"},
+        {"/usr/bin/g++-15", "g++-15", "/usr/include/c++/15/bits/std.cc"},
+        {"/usr/local/bin/g++-15", "g++-15", "/usr/local/include/c++/15/bits/std.cc"},
     }};
 
     for (const auto& cand : kPaired) {
@@ -520,11 +520,11 @@ std::expected<GccConfig, std::string> discover_gcc_config() {
         "/usr/local/bin/g++",
     };
     constexpr std::array<std::string_view, 5> kStdCcCandidates = {
-        "/usr/include/c++/15/bits/std.cc",
         "/usr/include/c++/16/bits/std.cc",
-        "/usr/include/c++/14/bits/std.cc",
-        "/usr/local/include/c++/15/bits/std.cc",
         "/usr/local/include/c++/16/bits/std.cc",
+        "/usr/include/c++/15/bits/std.cc",
+        "/usr/local/include/c++/15/bits/std.cc",
+        "/usr/include/c++/14/bits/std.cc",
     };
 
     std::optional<std::filesystem::path> generic_bin;

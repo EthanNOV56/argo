@@ -5,7 +5,7 @@ import std;
 // ---------------------------------------------------------------------------
 // Public API (exported from `argo.cli.completions`)
 // Self-contained shell completion generators for Bash, Zsh, and Fish covering
-// all 34 Argo subcommands, global & subcommand flags, enum options, and
+// all 35 Argo subcommands, global & subcommand flags, enum options, and
 // dynamic workspace package / binary / example target discovery helpers.
 // ---------------------------------------------------------------------------
 
@@ -20,7 +20,7 @@ enum class ShellKind {
 // Parses `"bash"`, `"zsh"`, or `"fish"` (case-insensitive).
 [[nodiscard]] std::expected<ShellKind, std::string> parse_shell_kind(std::string_view raw);
 
-// Returns the canonical list of all 34 Argo subcommands.
+// Returns the canonical list of all 35 Argo subcommands.
 [[nodiscard]] std::span<const std::string_view> all_subcommands() noexcept;
 
 // Generates a complete, self-contained shell completion script for `shell`.
@@ -43,12 +43,12 @@ struct SubcommandMeta {
     std::string_view positional_choices;
 };
 
-constexpr std::array<std::string_view, 34> kAllSubcommands = {
-    "new",     "init",        "build",   "run",      "check",   "clean", "test",      "bench",
-    "bloat",   "fuzz",        "compdb",  "install",  "uninstall", "fmt", "clippy",    "tree",
-    "add",     "remove",      "update",  "fetch",    "metadata", "publish", "search", "yank",
-    "deny",    "irim",        "doctor",  "ide",      "fix",     "watch", "completions", "doc",
-    "version", "help",
+constexpr std::array<std::string_view, 35> kAllSubcommands = {
+    "new",      "init",        "migrate",  "build",     "run",     "check",   "clean", "test",
+    "bench",    "bloat",       "fuzz",     "compdb",    "install", "uninstall", "fmt", "clippy",
+    "tree",     "add",         "remove",   "update",    "fetch",   "metadata", "publish", "search",
+    "yank",     "deny",        "irim",     "doctor",    "ide",     "fix",     "watch", "completions",
+    "doc",      "version",     "help",
 };
 
 constexpr std::string_view kGlobalFlags =
@@ -56,11 +56,13 @@ constexpr std::string_view kGlobalFlags =
     "--toolchain --target --wrapper -p --package --workspace --cas --no-cas "
     "-V --version -h --help";
 
-constexpr std::array<SubcommandMeta, 34> kSubcommandSpecs = {{
+constexpr std::array<SubcommandMeta, 35> kSubcommandSpecs = {{
     {"new", "Create a new C++ project directory", "--bin --lib --edition --vcs --ide --no-compdb",
      ""},
     {"init", "Initialize a C++ project in an existing directory",
      "--bin --lib --edition --vcs --ide --no-compdb", ""},
+    {"migrate", "Migrate a CMake, Meson, compdb, or dependency manifest to Argo.toml",
+     "--from -o --output --dry-run --force --deps-only --no-configure --edition", ""},
     {"build", "Compile targets",
      "--release -j --jobs --bin --bins --example --examples --test --tests --bench --benches "
      "--all-targets --timings -F --features --all-features --no-default-features --pgo-generate "
@@ -134,9 +136,9 @@ constexpr std::array<SubcommandMeta, 34> kSubcommandSpecs = {{
      ""},
     {"version", "Print version information", "", ""},
     {"help", "Show help message", "",
-     "new init build run check clean test bench bloat fuzz compdb install uninstall fmt clippy "
-     "tree add remove update fetch metadata publish search yank deny irim doctor ide fix watch "
-     "completions doc version help"},
+     "new init migrate build run check clean test bench bloat fuzz compdb install uninstall fmt "
+     "clippy tree add remove update fetch metadata publish search yank deny irim doctor ide fix "
+     "watch completions doc version help"},
 }};
 
 static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
@@ -238,6 +240,9 @@ static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
            "        --edition)\n"
            "            COMPREPLY=( $(compgen -W \"11 14 17 20 23 26\" -- \"$cur\") )\n"
            "            return 0 ;;\n"
+           "        --from)\n"
+           "            COMPREPLY=( $(compgen -W \"auto cmake meson compdb vcpkg conan conan-py bazel gitmodules\" -- \"$cur\") )\n"
+           "            return 0 ;;\n"
            "        --vcs)\n"
            "            COMPREPLY=( $(compgen -W \"git none\" -- \"$cur\") )\n"
            "            return 0 ;;\n"
@@ -268,7 +273,7 @@ static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
            "        --bench)\n"
            "            COMPREPLY=( $(compgen -W \"$(_argo_bench_targets)\" -- \"$cur\") )\n"
            "            return 0 ;;\n"
-           "        --path|--root|--output|-w|--watch|--pgo-generate|--pgo-use)\n"
+           "        --path|--root|--output|-o|-w|--watch|--pgo-generate|--pgo-use)\n"
            "            COMPREPLY=( $(compgen -d -- \"$cur\") )\n"
            "            return 0 ;;\n"
            "    esac\n\n"
@@ -405,6 +410,10 @@ static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
                 out += " '--timings[Emit timing reports]::format:(html json html,json)'";
             } else if (flag == "--edition") {
                 out += " '--edition[C++ standard edition]:edition:(11 14 17 20 23 26)'";
+            } else if (flag == "--from") {
+                out += " '--from[Migration source]:source:(auto cmake meson compdb vcpkg conan conan-py bazel gitmodules)'";
+            } else if (flag == "-o") {
+                out += " '-o[Output manifest path]:file:_files'";
             } else if (flag == "--vcs") {
                 out += " '--vcs[Version control system]:vcs:(git none)'";
             } else if (flag == "--ide") {
@@ -547,6 +556,11 @@ static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
                 } else if (flag == "--edition") {
                     out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
                                        "-xa '11 14 17 20 23 26' -d 'C++ standard edition'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--from") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-xa 'auto cmake meson compdb vcpkg conan conan-py bazel gitmodules' "
+                                       "-d 'Migration source'\n",
                                        spec.name, long_opt);
                 } else if (flag == "--vcs") {
                     out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "

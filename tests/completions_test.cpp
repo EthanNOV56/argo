@@ -22,11 +22,13 @@ int main() {
                    "rejects unsupported shell");
     }
 
-    // 2. Canonical subcommand inventory (34 subcommands)
+    // 2. Canonical subcommand inventory (35 subcommands)
     const auto subcommands = argo::cli::all_subcommands();
-    ctx.expect_eq(subcommands.size(), std::size_t{34}, "exactly 34 Argo subcommands");
+    ctx.expect_eq(subcommands.size(), std::size_t{35}, "exactly 35 Argo subcommands");
     ctx.expect(std::ranges::find(subcommands, std::string_view{"bloat"}) != subcommands.end(),
                "all_subcommands() includes bloat");
+    ctx.expect(std::ranges::find(subcommands, std::string_view{"migrate"}) != subcommands.end(),
+               "all_subcommands() includes migrate");
 
     const std::string bash_script = argo::cli::generate_completions(argo::cli::ShellKind::Bash);
     const std::string zsh_script = argo::cli::generate_completions(argo::cli::ShellKind::Zsh);
@@ -48,14 +50,14 @@ int main() {
                 all_in_fish = false;
             }
         }
-        ctx.expect(all_in_bash, "all 34 subcommands present in Bash completions");
-        ctx.expect(all_in_zsh, "all 34 subcommands present in Zsh completions");
-        ctx.expect(all_in_fish, "all 34 subcommands present in Fish completions");
+        ctx.expect(all_in_bash, "all 35 subcommands present in Bash completions");
+        ctx.expect(all_in_zsh, "all 35 subcommands present in Zsh completions");
+        ctx.expect(all_in_fish, "all 35 subcommands present in Fish completions");
     }
 
     // 4. Key global & subcommand flags + dynamic helpers present across all 3 shells
     {
-        constexpr std::array<std::string_view, 24> kExpectedTokens = {
+        constexpr std::array<std::string_view, 27> kExpectedTokens = {
             "--locked",
             "--frozen",
             "--offline",
@@ -80,6 +82,9 @@ int main() {
             "--group-by",
             "--warn-symbol-size",
             "--max-symbol-size",
+            "--from",
+            "--deps-only",
+            "--no-configure",
         };
         for (const auto tok : kExpectedTokens) {
             ctx.expect(bash_script.find(tok) != std::string::npos,
@@ -107,14 +112,15 @@ int main() {
                        fish_script.find("function __argo_example_targets") != std::string::npos,
                    "Fish includes dynamic workspace/bin/example helper functions");
 
-        // `help` completions list all 34 subcommands including bloat, fuzz, fetch, metadata
+        // `help` completions list all 35 subcommands including migrate, bloat, fuzz, fetch, metadata
         const auto fish_help_pos = fish_script.find("__fish_seen_subcommand_from help");
         ctx.expect(fish_help_pos != std::string::npos &&
+                       fish_script.find("migrate", fish_help_pos) != std::string::npos &&
                        fish_script.find("bloat", fish_help_pos) != std::string::npos &&
                        fish_script.find("fuzz", fish_help_pos) != std::string::npos &&
                        fish_script.find("fetch", fish_help_pos) != std::string::npos &&
                        fish_script.find("metadata", fish_help_pos) != std::string::npos,
-                   "Fish `help` completion includes bloat, fuzz, fetch, metadata");
+                   "Fish `help` completion includes migrate, bloat, fuzz, fetch, metadata");
     }
 
     // 5. Real `bash -n` syntax validation on generated Bash completion script

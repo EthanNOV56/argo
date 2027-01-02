@@ -8,6 +8,7 @@ export import argo.build.fuzz;
 export import argo.build.metadata;
 export import argo.build.bench_baseline;
 export import argo.build.bloat;
+export import argo.build.migrate;
 export import argo.build.fmt;
 export import argo.build.clippy;
 export import argo.build.tree;

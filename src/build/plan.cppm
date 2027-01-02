@@ -37,6 +37,31 @@ struct BinaryTarget {
     std::filesystem::path source_path;
 };
 
+struct ResolvedTargetSources {
+    std::vector<std::filesystem::path> cpp_files = {};
+    std::vector<std::filesystem::path> c_files = {};
+};
+
+// Returns true if `file` (by its lexical path relative to `project_dir`) matches
+// any glob in `exclude_globs`.
+[[nodiscard]] bool matches_source_exclude(const std::filesystem::path& project_dir,
+                                          const std::filesystem::path& file,
+                                          std::span<const std::string> exclude_globs);
+
+// Resolves explicit `sources_globs` (literal paths or `*`/`?`/`**` globs) relative to
+// `project_dir` using symlink-safe lexical relative paths, filters out `exclude_globs`,
+// and deduplicates matched files by `weakly_canonical(p)` (falling back to
+// `lexically_normal`) so symlink aliases never produce duplicate objects.
+[[nodiscard]] std::expected<ResolvedTargetSources, std::string>
+resolve_target_sources(const std::filesystem::path& project_dir,
+                       std::span<const std::string> sources_globs,
+                       std::span<const std::string> exclude_globs = {});
+
+// Returns true if a `[[bin]]` TargetSpec declares per-target compile overrides
+// (`sources`, `exclude`, `include_dirs`, `system_include_dirs`, `defines`, or `flags`)
+// requiring compilation into a bin-private object directory.
+[[nodiscard]] bool has_bin_private_compile_config(const argo::manifest::TargetSpec& spec) noexcept;
+
 struct PackagePlan {
     std::vector<ModuleUnit> ordered_modules;
     std::vector<SourceUnit> sources;
@@ -218,6 +243,11 @@ struct ScannedPackage {
     std::vector<BinaryTarget> extra_bins;
 };
 
+[[nodiscard]] bool is_cpp_source_ext(const std::filesystem::path& p) noexcept {
+    const auto ext = p.extension();
+    return ext == ".cpp" || ext == ".cc" || ext == ".cxx";
+}
+
 [[nodiscard]] bool is_module_source_file(const std::filesystem::path& file) noexcept {
     const auto ext = file.extension();
     return ext == ".cppm" || ext == ".ixx";
@@ -252,7 +282,7 @@ scan_package_sources(const std::filesystem::path& src_dir,
             }
             if (file == main_cpp) {
                 scanned.has_main = true;
-            } else if (file.parent_path() == bin_dir && file.extension() == ".cpp") {
+            } else if (file.parent_path() == bin_dir && is_cpp_source_ext(file)) {
                 scanned.extra_bins.push_back(BinaryTarget{file.stem().string(), file});
             }
             scanned.sources.push_back(SourceUnit{file, {}, std::nullopt});
@@ -324,7 +354,7 @@ scan_package_sources(const std::filesystem::path& src_dir,
         } else {
             if (file == main_cpp) {
                 scanned.has_main = true;
-            } else if (file.parent_path() == bin_dir && file.extension() == ".cpp") {
+            } else if (file.parent_path() == bin_dir && is_cpp_source_ext(file)) {
                 scanned.extra_bins.push_back(BinaryTarget{file.stem().string(), file});
             }
             scanned.sources.push_back(SourceUnit{file, std::move(deps->imports), std::nullopt});
@@ -367,7 +397,7 @@ validate_source_imports(std::span<const SourceUnit> sources,
 
 [[nodiscard]] std::expected<std::vector<BinaryTarget>, std::string>
 discover_cpp_targets(const std::filesystem::path& dir) {
-    constexpr std::array<std::string_view, 1> kCppExt{".cpp"};
+    constexpr std::array<std::string_view, 3> kCppExt{".cpp", ".cc", ".cxx"};
     const auto files = argo::fs::list_files_recursive(dir, kCppExt);
     if (!files) {
         return std::unexpected(files.error());
@@ -390,14 +420,46 @@ void upsert_binary_target(std::vector<BinaryTarget>& list, BinaryTarget target) 
     list.push_back(std::move(target));
 }
 
+[[nodiscard]] std::filesystem::path normalize_dir_path(const std::filesystem::path& p) {
+    auto norm = p.lexically_normal();
+    while (norm.filename().empty() && norm.has_parent_path() && norm != norm.parent_path()) {
+        norm = norm.parent_path();
+    }
+    if (norm.filename() == "." && norm.has_parent_path() && norm != norm.parent_path()) {
+        norm = norm.parent_path();
+    }
+    return norm;
+}
+
+[[nodiscard]] std::filesystem::path canonical_identity(const std::filesystem::path& p) {
+    std::error_code ec;
+    auto resolved = std::filesystem::weakly_canonical(p, ec);
+    if (!ec) {
+        return resolved;
+    }
+    return p.lexically_normal();
+}
+
+[[nodiscard]] std::string normalize_glob_pattern(std::string_view raw) {
+    std::string pat(raw);
+    std::ranges::replace(pat, '\\', '/');
+    while (pat.starts_with("./")) {
+        pat.erase(0, 2);
+    }
+    return pat;
+}
+
 [[nodiscard]] std::expected<void, std::string> apply_explicit_targets(
     const std::filesystem::path& project_dir, const std::filesystem::path& src_dir,
-    const argo::manifest::Manifest& manifest, bool& has_main, std::vector<BinaryTarget>& extra_bins,
-    std::vector<BinaryTarget>& examples, std::vector<BinaryTarget>& benches) {
+    const argo::manifest::Manifest& manifest, std::span<const SourceUnit> scanned_sources,
+    bool& has_main, std::vector<BinaryTarget>& extra_bins, std::vector<BinaryTarget>& examples,
+    std::vector<BinaryTarget>& benches) {
+    const auto norm_proj = normalize_dir_path(project_dir);
     auto resolve_and_validate =
-        [&project_dir](const argo::manifest::TargetSpec& spec,
-                       std::string_view kind) -> std::expected<std::filesystem::path, std::string> {
-        const auto resolved = spec.path.is_relative() ? (project_dir / spec.path) : spec.path;
+        [&norm_proj](const argo::manifest::TargetSpec& spec,
+                     std::string_view kind) -> std::expected<std::filesystem::path, std::string> {
+        const auto resolved = spec.path.is_relative() ? (norm_proj / spec.path).lexically_normal()
+                                                      : spec.path.lexically_normal();
         const auto exists = argo::fs::exists(resolved);
         if (!exists) {
             return std::unexpected(exists.error());
@@ -409,17 +471,39 @@ void upsert_binary_target(std::vector<BinaryTarget>& list, BinaryTarget target) 
         return resolved;
     };
 
-    const auto main_cpp = src_dir / "main.cpp";
+    const auto main_cpp = (src_dir / "main.cpp").lexically_normal();
     for (const auto& spec : manifest.bins) {
-        auto resolved = resolve_and_validate(spec, "bin");
-        if (!resolved) {
-            return std::unexpected(resolved.error());
+        std::filesystem::path resolved;
+        if (!spec.path.empty()) {
+            auto r = resolve_and_validate(spec, "bin");
+            if (!r) {
+                return std::unexpected(r.error());
+            }
+            resolved = std::move(*r);
+        } else if (spec.sources.empty()) {
+            return std::unexpected(
+                std::format("configured [[bin]] '{}' has neither 'path' nor 'sources'", spec.name));
         }
-        if (*resolved == main_cpp && spec.name == manifest.package.name) {
+
+        const bool has_private = has_bin_private_compile_config(spec);
+        if (!has_private && !resolved.empty()) {
+            const auto resolved_canon = canonical_identity(resolved);
+            for (const auto& src : scanned_sources) {
+                if (canonical_identity(src.source_path) == resolved_canon) {
+                    resolved = src.source_path;
+                    break;
+                }
+            }
+        }
+
+        if (!has_private && resolved == main_cpp && spec.name == manifest.package.name) {
             has_main = true;
             continue;
         }
-        upsert_binary_target(extra_bins, BinaryTarget{spec.name, std::move(*resolved)});
+        if (!resolved.empty() && resolved == main_cpp) {
+            has_main = false;
+        }
+        upsert_binary_target(extra_bins, BinaryTarget{spec.name, std::move(resolved)});
     }
     for (const auto& spec : manifest.examples) {
         auto resolved = resolve_and_validate(spec, "example");
@@ -521,7 +605,7 @@ bool is_binary_entrypoint(const std::filesystem::path& src_dir, const std::files
     if (file == src_dir / "main.cpp") {
         return true;
     }
-    return file.parent_path() == (src_dir / "bin") && file.extension() == ".cpp";
+    return file.parent_path() == (src_dir / "bin") && is_cpp_source_ext(file);
 }
 
 std::string make_module_bmi_filename(std::string_view mod_name, std::string_view ext) {
@@ -735,33 +819,42 @@ scan_file_cached(const std::filesystem::path& file, ScanCache* cache,
 
 std::string make_obj_filename(const std::filesystem::path& src_dir,
                               const std::filesystem::path& file_path) {
-    auto norm_src = src_dir.lexically_normal();
-    if (norm_src.filename().empty() && norm_src.has_parent_path() &&
-        norm_src != norm_src.parent_path()) {
-        norm_src = norm_src.parent_path();
-    }
+    const auto norm_src = normalize_dir_path(src_dir);
     const auto parent_dir = (norm_src.has_parent_path() && norm_src != norm_src.parent_path())
                                 ? norm_src.parent_path()
                                 : (src_dir.has_parent_path() ? src_dir.parent_path()
                                                              : std::filesystem::path{});
 
     std::string prefixed_key;
-    std::error_code ec;
-    const auto rel_src = std::filesystem::relative(file_path, norm_src, ec).lexically_normal();
-    if (!ec && !rel_src.empty() && !starts_with_parent_ref(rel_src)) {
-        prefixed_key = "s/" + rel_src.generic_string();
+    const auto norm_file = file_path.lexically_normal();
+    const auto lex_rel_src = norm_file.lexically_relative(norm_src).lexically_normal();
+    if (!lex_rel_src.empty() && !starts_with_parent_ref(lex_rel_src)) {
+        prefixed_key = "s/" + lex_rel_src.generic_string();
     } else if (!parent_dir.empty() && parent_dir != norm_src) {
-        std::error_code ec2;
-        const auto rel_parent =
-            std::filesystem::relative(file_path, parent_dir, ec2).lexically_normal();
-        if (!ec2 && !rel_parent.empty() && !starts_with_parent_ref(rel_parent)) {
-            prefixed_key = "p/" + rel_parent.generic_string();
+        const auto lex_rel_parent = norm_file.lexically_relative(parent_dir).lexically_normal();
+        if (!lex_rel_parent.empty() && !starts_with_parent_ref(lex_rel_parent)) {
+            prefixed_key = "p/" + lex_rel_parent.generic_string();
         }
     }
 
     if (prefixed_key.empty()) {
-        const std::string norm_file = file_path.lexically_normal().generic_string();
-        prefixed_key = std::format("x/{:016x}/{}", fnv1a_64_hash(norm_file),
+        std::error_code ec;
+        const auto rel_src = std::filesystem::relative(file_path, norm_src, ec).lexically_normal();
+        if (!ec && !rel_src.empty() && !starts_with_parent_ref(rel_src)) {
+            prefixed_key = "s/" + rel_src.generic_string();
+        } else if (!parent_dir.empty() && parent_dir != norm_src) {
+            std::error_code ec2;
+            const auto rel_parent =
+                std::filesystem::relative(file_path, parent_dir, ec2).lexically_normal();
+            if (!ec2 && !rel_parent.empty() && !starts_with_parent_ref(rel_parent)) {
+                prefixed_key = "p/" + rel_parent.generic_string();
+            }
+        }
+    }
+
+    if (prefixed_key.empty()) {
+        const std::string norm_file_str = norm_file.generic_string();
+        prefixed_key = std::format("x/{:016x}/{}", fnv1a_64_hash(norm_file_str),
                                    file_path.filename().string());
     }
 
@@ -909,36 +1002,147 @@ resolve_package_graph(const std::filesystem::path& root_dir) {
     return pi == psegs.size();
 }
 
-[[nodiscard]] std::expected<std::pair<std::vector<std::filesystem::path>,
-                                      std::vector<std::filesystem::path>>,
-                            std::string>
-resolve_explicit_sources(const std::filesystem::path& project_dir,
-                         std::span<const std::string> patterns) {
-    std::vector<std::filesystem::path> cpp_files;
-    std::vector<std::filesystem::path> c_files;
-    std::set<std::filesystem::path> seen;
+[[nodiscard]] std::expected<std::vector<std::filesystem::path>, std::string>
+list_source_files_symlink_safe(const std::filesystem::path& root,
+                               std::span<const std::string_view> extensions,
+                               bool skip_vcs_and_target) {
+    const auto is_dir = argo::fs::is_directory(root);
+    if (!is_dir) {
+        return std::unexpected(is_dir.error());
+    }
+    if (!*is_dir) {
+        return std::vector<std::filesystem::path>{};
+    }
+
+    const auto norm_root = normalize_dir_path(root);
+    std::vector<std::filesystem::path> files;
+    std::set<std::filesystem::path> visited_dirs;
+    std::deque<std::filesystem::path> queue;
+
+    visited_dirs.insert(canonical_identity(norm_root));
+    queue.push_back(norm_root);
+
+    while (!queue.empty()) {
+        const auto cur = std::move(queue.front());
+        queue.pop_front();
+
+        std::error_code it_ec;
+        for (std::filesystem::directory_iterator it(
+                 cur, std::filesystem::directory_options::skip_permission_denied, it_ec),
+             end;
+             it != end && !it_ec; it.increment(it_ec)) {
+            const auto fname = it->path().filename();
+            const auto lex_path = cur / fname;
+
+            std::error_code st_ec;
+            const auto st = std::filesystem::status(lex_path, st_ec);
+            if (st_ec) {
+                continue;
+            }
+            if (std::filesystem::is_directory(st)) {
+                if (skip_vcs_and_target && cur == norm_root &&
+                    (fname == ".git" || fname == "target")) {
+                    continue;
+                }
+                if (visited_dirs.insert(canonical_identity(lex_path)).second) {
+                    queue.push_back(lex_path);
+                }
+                continue;
+            }
+            if (!std::filesystem::is_regular_file(st)) {
+                continue;
+            }
+            const auto ext = lex_path.extension().string();
+            if (std::ranges::find(extensions, ext) != extensions.end()) {
+                files.push_back(lex_path);
+            }
+        }
+    }
+
+    std::ranges::sort(files);
+    return files;
+}
+
+[[nodiscard]] bool matches_normalized_excludes(const std::filesystem::path& norm_proj,
+                                               const std::filesystem::path& file,
+                                               std::span<const std::string> norm_excludes) {
+    if (norm_excludes.empty()) {
+        return false;
+    }
+    const auto rel = file.lexically_normal().lexically_relative(norm_proj);
+    if (rel.empty() || starts_with_parent_ref(rel)) {
+        return false;
+    }
+    std::string rel_str = rel.generic_string();
+    while (rel_str.starts_with("./")) {
+        rel_str.erase(0, 2);
+    }
+    for (const auto& pat : norm_excludes) {
+        if (match_source_glob(pat, rel_str)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool matches_source_exclude(const std::filesystem::path& project_dir,
+                            const std::filesystem::path& file,
+                            std::span<const std::string> exclude_globs) {
+    if (exclude_globs.empty()) {
+        return false;
+    }
+    std::vector<std::string> norm_excludes;
+    norm_excludes.reserve(exclude_globs.size());
+    for (const auto& pat : exclude_globs) {
+        norm_excludes.push_back(normalize_glob_pattern(pat));
+    }
+    return matches_normalized_excludes(normalize_dir_path(project_dir), file, norm_excludes);
+}
+
+bool has_bin_private_compile_config(const argo::manifest::TargetSpec& spec) noexcept {
+    return !spec.sources.empty() || !spec.exclude.empty() || !spec.include_dirs.empty() ||
+           !spec.system_include_dirs.empty() || !spec.defines.empty() || !spec.flags.empty();
+}
+
+std::expected<ResolvedTargetSources, std::string>
+resolve_target_sources(const std::filesystem::path& project_dir,
+                       std::span<const std::string> sources_globs,
+                       std::span<const std::string> exclude_globs) {
+    const auto norm_proj = normalize_dir_path(project_dir);
+    std::vector<std::string> norm_excludes;
+    norm_excludes.reserve(exclude_globs.size());
+    for (const auto& pat : exclude_globs) {
+        norm_excludes.push_back(normalize_glob_pattern(pat));
+    }
+
+    ResolvedTargetSources out;
+    std::set<std::filesystem::path> seen_canon;
 
     auto classify = [&](const std::filesystem::path& p) {
         const auto norm = p.lexically_normal();
-        if (!seen.insert(norm).second) {
+        if (matches_normalized_excludes(norm_proj, norm, norm_excludes)) {
+            return;
+        }
+        if (!seen_canon.insert(canonical_identity(norm)).second) {
             return;
         }
         const auto ext = norm.extension().string();
         if (ext == ".c") {
-            c_files.push_back(norm);
+            out.c_files.push_back(norm);
         } else {
-            cpp_files.push_back(norm);
+            out.cpp_files.push_back(norm);
         }
     };
 
     std::optional<std::vector<std::filesystem::path>> all_repo_files;
+    std::optional<std::vector<std::filesystem::path>> all_repo_files_with_target;
 
-    for (const auto& raw_pat : patterns) {
+    for (const auto& raw_pat : sources_globs) {
         const bool is_glob = raw_pat.find('*') != std::string::npos ||
                              raw_pat.find('?') != std::string::npos;
         if (!is_glob) {
             const auto p = std::filesystem::path(raw_pat).is_relative()
-                               ? (project_dir / raw_pat).lexically_normal()
+                               ? (norm_proj / raw_pat).lexically_normal()
                                : std::filesystem::path(raw_pat).lexically_normal();
             std::error_code ec;
             if (!std::filesystem::is_regular_file(p, ec) || ec) {
@@ -949,32 +1153,48 @@ resolve_explicit_sources(const std::filesystem::path& project_dir,
             continue;
         }
 
-        if (!all_repo_files) {
-            constexpr std::array<std::string_view, 6> kAllExts{".cppm", ".ixx", ".cpp", ".cc",
-                                                               ".cxx", ".c"};
-            auto listed = argo::fs::list_files_recursive(project_dir, kAllExts);
-            if (!listed) {
-                return std::unexpected(listed.error());
-            }
-            all_repo_files = std::move(*listed);
-        }
+        const std::string norm_pat = normalize_glob_pattern(raw_pat);
+        const bool needs_build_dirs =
+            norm_pat.starts_with("target/") || norm_pat.starts_with(".git/");
 
-        std::string norm_pat = raw_pat;
-        std::ranges::replace(norm_pat, '\\', '/');
-        while (norm_pat.starts_with("./")) {
-            norm_pat.erase(0, 2);
+        const std::vector<std::filesystem::path>* pool = nullptr;
+        constexpr std::array<std::string_view, 6> kAllExts{".cppm", ".ixx", ".cpp", ".cc",
+                                                           ".cxx", ".c"};
+        if (needs_build_dirs) {
+            if (!all_repo_files_with_target) {
+                auto listed = list_source_files_symlink_safe(norm_proj, kAllExts,
+                                                             /*skip_vcs_and_target=*/false);
+                if (!listed) {
+                    return std::unexpected(listed.error());
+                }
+                all_repo_files_with_target = std::move(*listed);
+            }
+            pool = &*all_repo_files_with_target;
+        } else {
+            if (!all_repo_files) {
+                auto listed = list_source_files_symlink_safe(norm_proj, kAllExts,
+                                                             /*skip_vcs_and_target=*/true);
+                if (!listed) {
+                    return std::unexpected(listed.error());
+                }
+                all_repo_files = std::move(*listed);
+            }
+            pool = &*all_repo_files;
         }
 
         bool matched_any = false;
-        for (const auto& f : *all_repo_files) {
-            std::error_code rel_ec;
-            const auto rel = std::filesystem::relative(f, project_dir, rel_ec);
-            if (rel_ec) {
+        for (const auto& f : *pool) {
+            const auto rel = f.lexically_normal().lexically_relative(norm_proj);
+            if (rel.empty() || starts_with_parent_ref(rel)) {
                 continue;
             }
-            if (match_source_glob(norm_pat, rel.generic_string())) {
-                classify(f);
+            std::string rel_str = rel.generic_string();
+            while (rel_str.starts_with("./")) {
+                rel_str.erase(0, 2);
+            }
+            if (match_source_glob(norm_pat, rel_str)) {
                 matched_any = true;
+                classify(f);
             }
         }
         if (!matched_any) {
@@ -983,9 +1203,9 @@ resolve_explicit_sources(const std::filesystem::path& project_dir,
         }
     }
 
-    std::ranges::sort(cpp_files);
-    std::ranges::sort(c_files);
-    return std::pair{std::move(cpp_files), std::move(c_files)};
+    std::ranges::sort(out.cpp_files);
+    std::ranges::sort(out.c_files);
+    return out;
 }
 
 std::expected<PackagePlan, std::string>
@@ -994,16 +1214,17 @@ plan_package_build(const std::filesystem::path& project_dir,
                    const DualScanContext* dual_ctx,
                    const argo::manifest::Manifest* manifest_override,
                    std::string_view edition_override) {
-    const auto src_dir = project_dir / "src";
+    const auto norm_proj = normalize_dir_path(project_dir);
+    const auto src_dir = norm_proj / "src";
     std::optional<argo::manifest::Manifest> loaded_manifest;
     const argo::manifest::Manifest* active_manifest = manifest_override;
     if (active_manifest == nullptr) {
-        const auto has_manifest = argo::fs::exists(project_dir / "Argo.toml");
+        const auto has_manifest = argo::fs::exists(norm_proj / "Argo.toml");
         if (!has_manifest) {
             return std::unexpected(has_manifest.error());
         }
         if (*has_manifest) {
-            auto m = argo::manifest::load_manifest(project_dir);
+            auto m = argo::manifest::load_manifest(norm_proj);
             if (!m) {
                 return std::unexpected(m.error());
             }
@@ -1028,35 +1249,117 @@ plan_package_build(const std::filesystem::path& project_dir,
     const std::string pkg_name =
         (active_manifest != nullptr && !active_manifest->package.name.empty())
             ? active_manifest->package.name
-            : project_dir.filename().string();
+            : norm_proj.filename().string();
 
     std::vector<std::filesystem::path> files;
     std::vector<std::filesystem::path> c_files;
 
     if (active_manifest != nullptr && !active_manifest->build.sources.empty()) {
-        auto resolved = resolve_explicit_sources(project_dir, active_manifest->build.sources);
+        auto resolved = resolve_target_sources(norm_proj, active_manifest->build.sources,
+                                               active_manifest->build.exclude);
         if (!resolved) {
             return std::unexpected(resolved.error());
         }
-        files = std::move(resolved->first);
-        c_files = std::move(resolved->second);
+        files = std::move(resolved->cpp_files);
+        c_files = std::move(resolved->c_files);
     } else {
         constexpr std::array<std::string_view, 5> kExts{".cppm", ".ixx", ".cpp", ".cc", ".cxx"};
-        auto listed = argo::fs::list_files_recursive(src_dir, kExts);
+        auto listed =
+            list_source_files_symlink_safe(src_dir, kExts, /*skip_vcs_and_target=*/false);
         if (!listed) {
             return std::unexpected(listed.error());
         }
         constexpr std::array<std::string_view, 1> kCExts{".c"};
-        auto listed_c = argo::fs::list_files_recursive(src_dir, kCExts);
+        auto listed_c =
+            list_source_files_symlink_safe(src_dir, kCExts, /*skip_vcs_and_target=*/false);
         if (!listed_c) {
             return std::unexpected(listed_c.error());
         }
-        std::ranges::sort(*listed_c);
-        files = std::move(*listed);
-        c_files = std::move(*listed_c);
+
+        std::vector<std::string> norm_excludes;
+        if (active_manifest != nullptr) {
+            norm_excludes.reserve(active_manifest->build.exclude.size());
+            for (const auto& pat : active_manifest->build.exclude) {
+                norm_excludes.push_back(normalize_glob_pattern(pat));
+            }
+        }
+        std::set<std::filesystem::path> seen_canon;
+        for (auto& f : *listed) {
+            const auto norm = f.lexically_normal();
+            if (matches_normalized_excludes(norm_proj, norm, norm_excludes)) {
+                continue;
+            }
+            if (seen_canon.insert(canonical_identity(norm)).second) {
+                files.push_back(norm);
+            }
+        }
+        for (auto& cf : *listed_c) {
+            const auto norm = cf.lexically_normal();
+            if (matches_normalized_excludes(norm_proj, norm, norm_excludes)) {
+                continue;
+            }
+            if (seen_canon.insert(canonical_identity(norm)).second) {
+                c_files.push_back(norm);
+            }
+        }
+        std::ranges::sort(files);
+        std::ranges::sort(c_files);
     }
 
-    if (files.empty() && c_files.empty()) {
+    // Include explicit `[[bin]]` entrypoints omitted from `[build].sources` (Bug #2),
+    // and strip custom-configured `[[bin]]` entrypoints from package-wide `files` so
+    // they compile strictly in their bin-private object dir with bin-specific options.
+    if (active_manifest != nullptr && !active_manifest->is_synthesized &&
+        !active_manifest->bins.empty()) {
+        std::set<std::filesystem::path> private_bin_canon;
+        for (const auto& spec : active_manifest->bins) {
+            if (has_bin_private_compile_config(spec) && !spec.path.empty()) {
+                const auto p = spec.path.is_relative() ? (norm_proj / spec.path).lexically_normal()
+                                                       : spec.path.lexically_normal();
+                private_bin_canon.insert(canonical_identity(p));
+            }
+        }
+        if (!private_bin_canon.empty()) {
+            std::erase_if(files, [&](const std::filesystem::path& f) {
+                return private_bin_canon.contains(canonical_identity(f));
+            });
+            std::erase_if(c_files, [&](const std::filesystem::path& f) {
+                return private_bin_canon.contains(canonical_identity(f));
+            });
+        }
+
+        std::set<std::filesystem::path> seen_canon;
+        for (const auto& f : files) {
+            seen_canon.insert(canonical_identity(f));
+        }
+        for (const auto& cf : c_files) {
+            seen_canon.insert(canonical_identity(cf));
+        }
+        bool added_bin = false;
+        for (const auto& spec : active_manifest->bins) {
+            if (has_bin_private_compile_config(spec) || spec.path.empty()) {
+                continue;
+            }
+            const auto bin_p = spec.path.is_relative() ? (norm_proj / spec.path).lexically_normal()
+                                                       : spec.path.lexically_normal();
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(bin_p, ec) && !ec) {
+                if (seen_canon.insert(canonical_identity(bin_p)).second) {
+                    files.push_back(bin_p);
+                    added_bin = true;
+                }
+            }
+        }
+        if (added_bin) {
+            std::ranges::sort(files);
+        }
+    }
+
+    const bool has_explicit_target_sources =
+        (active_manifest != nullptr && !active_manifest->is_synthesized) &&
+        (!active_manifest->bins.empty() || !active_manifest->lib.sources.empty() ||
+         !active_manifest->tests.empty());
+    if (files.empty() && c_files.empty() && !has_explicit_target_sources) {
         return std::unexpected(
             std::format("no C/C++ source files found in '{}'", src_dir.string()));
     }
@@ -1076,19 +1379,19 @@ plan_package_build(const std::filesystem::path& project_dir,
         return std::unexpected(valid.error());
     }
 
-    auto examples = discover_cpp_targets(project_dir / "examples");
+    auto examples = discover_cpp_targets(norm_proj / "examples");
     if (!examples) {
         return std::unexpected(examples.error());
     }
-    auto benches = discover_cpp_targets(project_dir / "benches");
+    auto benches = discover_cpp_targets(norm_proj / "benches");
     if (!benches) {
         return std::unexpected(benches.error());
     }
 
     if (active_manifest != nullptr && !active_manifest->is_synthesized) {
-        if (auto applied =
-                apply_explicit_targets(project_dir, src_dir, *active_manifest, scanned->has_main,
-                                       scanned->extra_bins, *examples, *benches);
+        if (auto applied = apply_explicit_targets(norm_proj, src_dir, *active_manifest,
+                                                  scanned->sources, scanned->has_main,
+                                                  scanned->extra_bins, *examples, *benches);
             !applied) {
             return std::unexpected(applied.error());
         }

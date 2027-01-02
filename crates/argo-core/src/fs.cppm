@@ -1,3 +1,11 @@
+module;
+
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 export module argo.fs;
 
 import std;
@@ -81,6 +89,53 @@ commit_file_if_changed(const std::filesystem::path& tmp_path,
 // to avoid ETXTBSY when upgrading a running binary in-place).
 [[nodiscard]] std::expected<void, std::string> install_executable(const std::filesystem::path& src,
                                                                   const std::filesystem::path& dst);
+
+// Move-only RAII guard holding an exclusive advisory POSIX `flock` on
+// `<target_dir>/.argo-lock`. Same-thread nested acquisitions within the same
+// process are reentrant (reference-counted) so nested build/test entrypoints
+// never self-deadlock, while concurrent processes serialize safely.
+class TargetDirLock {
+  public:
+    TargetDirLock() noexcept = default;
+    TargetDirLock(const TargetDirLock&) = delete;
+    TargetDirLock& operator=(const TargetDirLock&) = delete;
+
+    TargetDirLock(TargetDirLock&& other) noexcept : key_(std::move(other.key_)) {
+        other.key_.clear();
+    }
+
+    TargetDirLock& operator=(TargetDirLock&& other) noexcept {
+        if (this != &other) {
+            unlock();
+            key_ = std::move(other.key_);
+            other.key_.clear();
+        }
+        return *this;
+    }
+
+    ~TargetDirLock() {
+        unlock();
+    }
+
+    [[nodiscard]] bool is_locked() const noexcept {
+        return !key_.empty();
+    }
+
+    void unlock() noexcept;
+
+  private:
+    explicit TargetDirLock(std::string key) noexcept : key_(std::move(key)) {}
+
+    friend std::expected<TargetDirLock, std::string>
+    acquire_target_lock(const std::filesystem::path& target_dir);
+
+    std::string key_ = {};
+};
+
+// Creates `target_dir` if needed, opens `<target_dir>/.argo-lock`, and acquires
+// an exclusive advisory `flock` (reentrant on the same thread in-process).
+[[nodiscard]] std::expected<TargetDirLock, std::string>
+acquire_target_lock(const std::filesystem::path& target_dir);
 
 } // namespace argo::fs
 
@@ -357,6 +412,121 @@ std::expected<void, std::string> install_executable(const std::filesystem::path&
             std::format("failed to install '{}': {}", dst.string(), ec.message()));
     }
     return {};
+}
+
+namespace {
+
+struct TargetLockEntry {
+    int fd = -1;
+    std::thread::id owner = {};
+    std::size_t refcount = 0;
+};
+
+struct TargetLockRegistry {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::map<std::string, TargetLockEntry, std::less<>> entries;
+};
+
+[[nodiscard]] TargetLockRegistry& target_lock_registry() {
+    static TargetLockRegistry reg;
+    return reg;
+}
+
+} // namespace
+
+void TargetDirLock::unlock() noexcept {
+    if (key_.empty()) {
+        return;
+    }
+    int fd_to_close = -1;
+    auto& reg = target_lock_registry();
+    {
+        std::scoped_lock lock(reg.mtx);
+        if (const auto it = reg.entries.find(key_); it != reg.entries.end()) {
+            if (it->second.refcount > 1) {
+                --it->second.refcount;
+            } else {
+                fd_to_close = it->second.fd;
+                reg.entries.erase(it);
+                reg.cv.notify_all();
+            }
+        }
+    }
+    if (fd_to_close >= 0) {
+        (void)::flock(fd_to_close, LOCK_UN);
+        (void)::close(fd_to_close);
+    }
+    key_.clear();
+}
+
+std::expected<TargetDirLock, std::string>
+acquire_target_lock(const std::filesystem::path& target_dir) {
+    if (auto mk = argo::fs::create_directories(target_dir); !mk) {
+        return std::unexpected(mk.error());
+    }
+
+    std::error_code ec;
+    auto canon_dir = std::filesystem::weakly_canonical(target_dir, ec);
+    if (ec) {
+        canon_dir = target_dir.lexically_normal();
+    }
+    const auto lock_path = canon_dir / ".argo-lock";
+    const std::string key = lock_path.string();
+    const auto self_tid = std::this_thread::get_id();
+
+    auto& reg = target_lock_registry();
+    {
+        std::unique_lock lock(reg.mtx);
+        reg.cv.wait(lock, [&]() {
+            const auto it = reg.entries.find(key);
+            return it == reg.entries.end() || it->second.owner == self_tid;
+        });
+        if (const auto it = reg.entries.find(key); it != reg.entries.end()) {
+            ++it->second.refcount;
+            return TargetDirLock(key);
+        }
+        reg.entries.emplace(key, TargetLockEntry{.fd = -1, .owner = self_tid, .refcount = 1});
+    }
+
+    auto rollback_entry = [&]() {
+        std::scoped_lock lock(reg.mtx);
+        reg.entries.erase(key);
+        reg.cv.notify_all();
+    };
+
+    const int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    if (fd < 0) {
+        const int err = errno;
+        rollback_entry();
+        return std::unexpected(std::format("failed to open target lockfile '{}': {}",
+                                           lock_path.string(), ::strerror(err)));
+    }
+
+    int rc = 0;
+    do {
+        rc = ::flock(fd, LOCK_EX | LOCK_NB);
+    } while (rc != 0 && errno == EINTR);
+
+    if (rc != 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
+        do {
+            rc = ::flock(fd, LOCK_EX);
+        } while (rc != 0 && errno == EINTR);
+    }
+
+    if (rc != 0) {
+        const int err = errno;
+        (void)::close(fd);
+        rollback_entry();
+        return std::unexpected(std::format("failed to lock target lockfile '{}': {}",
+                                           lock_path.string(), ::strerror(err)));
+    }
+
+    {
+        std::scoped_lock lock(reg.mtx);
+        reg.entries.at(key).fd = fd;
+    }
+    return TargetDirLock(key);
 }
 
 } // namespace argo::fs

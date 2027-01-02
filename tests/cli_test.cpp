@@ -28,6 +28,7 @@ int main() {
     using argo::cli::HelpCommand;
     using argo::cli::IdeCommand;
     using argo::cli::MetadataCommand;
+    using argo::cli::MigrateCommand;
     using argo::cli::find_external_subcommand;
     using argo::cli::resolve_external_subcommand;
     using argo::cli::InitCommand;
@@ -1068,20 +1069,21 @@ int main() {
                        help.find("watch") != std::string_view::npos &&
                        help.find("completions") != std::string_view::npos &&
                        help.find("doc") != std::string_view::npos &&
-                       help.find("bloat") != std::string_view::npos,
+                       help.find("bloat") != std::string_view::npos &&
+                       help.find("migrate") != std::string_view::npos,
                    "usage_text documents all new flags and subcommands");
     }
 
     // 13. Issue #1: Subcommand -h/--help, `argo help <subcommand>`, and `usage_text_for`
     {
-        constexpr std::array<std::string_view, 34> kAll34 = {
-            "new",     "init",   "build",   "run",      "check",  "clean",   "test",
-            "bench",   "bloat",  "fuzz",    "compdb",   "install", "uninstall", "fmt",
-            "clippy",  "tree",   "add",     "remove",   "update", "fetch",   "metadata",
-            "publish", "search", "yank",    "deny",     "irim",   "doctor",  "ide",
-            "fix",     "watch",  "completions", "doc",  "version", "help",
+        constexpr std::array<std::string_view, 35> kAll35 = {
+            "new",      "init",    "migrate", "build",   "run",      "check",  "clean",
+            "test",     "bench",   "bloat",   "fuzz",    "compdb",   "install", "uninstall",
+            "fmt",      "clippy",  "tree",    "add",     "remove",   "update", "fetch",
+            "metadata", "publish", "search",  "yank",    "deny",     "irim",   "doctor",
+            "ide",      "fix",     "watch",   "completions", "doc",  "version", "help",
         };
-        for (const std::string_view sub : kAll34) {
+        for (const std::string_view sub : kAll35) {
             for (const std::string_view hf : {"--help", "-h"}) {
                 const std::array<std::string_view, 2> args{sub, hf};
                 const auto res = parse_args(args);
@@ -1583,6 +1585,122 @@ int main() {
     {
         const std::array<std::string_view, 2> args{"bloat", "extra"};
         ctx.expect(!parse_args(args).has_value(), "bloat rejects unexpected positional argument");
+    }
+
+    // 17. `argo migrate` subcommand parsing & validation
+    {
+        const std::array<std::string_view, 1> args{"migrate"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "migrate defaults succeed");
+        if (res) {
+            const auto* cmd = std::get_if<MigrateCommand>(&*res);
+            ctx.expect(cmd != nullptr && !cmd->from.has_value() && !cmd->output.has_value() &&
+                           !cmd->dry_run && !cmd->force && !cmd->deps_only && !cmd->no_configure &&
+                           cmd->edition.empty(),
+                       "migrate default fields match");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"migrate", "--from", "cmake"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "migrate --from cmake succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<MigrateCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->from == std::filesystem::path("cmake") &&
+                           !cmd->deps_only && !cmd->dry_run,
+                       "migrate --from cmake parsed");
+        }
+    }
+    {
+        const std::array<std::string_view, 5> args{"migrate", "--from", "vcpkg.json", "--deps-only",
+                                                   "--dry-run"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "migrate --from vcpkg.json --deps-only --dry-run succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<MigrateCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->from == std::filesystem::path("vcpkg.json") &&
+                           cmd->deps_only && cmd->dry_run && !cmd->force && !cmd->no_configure,
+                       "migrate parses --from vcpkg.json --deps-only --dry-run");
+        }
+    }
+    {
+        const std::array<std::string_view, 9> args{"migrate",        "--output",    "out/Argo.toml",
+                                                   "--force",        "--no-configure", "--edition",
+                                                   "17",             "--from",      "meson"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "migrate with --output --force --no-configure --edition 17 ok");
+        if (res) {
+            const auto* cmd = std::get_if<MigrateCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->from == std::filesystem::path("meson") &&
+                           cmd->output == std::filesystem::path("out/Argo.toml") && cmd->force &&
+                           cmd->no_configure && cmd->edition == "17",
+                       "migrate parses --output, --force, --no-configure, --edition 17");
+        }
+    }
+    {
+        const std::array<std::string_view, 4> args{"migrate", "-o", "custom.toml", "--edition=20"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "migrate -o custom.toml --edition=20 succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<MigrateCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->output == std::filesystem::path("custom.toml") &&
+                           cmd->edition == "20",
+                       "migrate parses -o and --edition=");
+        }
+    }
+    for (const std::string_view ed : {"11", "14", "17", "20", "23", "26"}) {
+        const std::array<std::string_view, 3> args{"migrate", "--edition", ed};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<MigrateCommand>(*res).edition == ed,
+                   std::format("migrate accepts --edition {}", ed));
+    }
+    for (const std::string_view bad_ed : {"98", "25", "03", "c++17", ""}) {
+        const std::array<std::string_view, 3> args{"migrate", "--edition", bad_ed};
+        ctx.expect(!parse_args(args).has_value(),
+                   std::format("migrate rejects invalid --edition '{}'", bad_ed));
+    }
+    {
+        const std::array<std::string_view, 2> args{"migrate", "--edition"};
+        ctx.expect(!parse_args(args).has_value(), "migrate rejects missing --edition value");
+    }
+    {
+        const std::array<std::string_view, 2> args{"migrate", "--from"};
+        ctx.expect(!parse_args(args).has_value(), "migrate rejects missing --from value");
+    }
+    {
+        const std::array<std::string_view, 2> args{"migrate", "-o"};
+        ctx.expect(!parse_args(args).has_value(), "migrate rejects missing -o value");
+    }
+    {
+        const std::array<std::string_view, 2> args{"migrate", "--output="};
+        ctx.expect(!parse_args(args).has_value(), "migrate rejects empty --output=");
+    }
+    {
+        const std::array<std::string_view, 2> args{"migrate", "--bogus"};
+        ctx.expect(!parse_args(args).has_value(), "migrate rejects unknown option");
+    }
+    {
+        const std::array<std::string_view, 2> args{"migrate", "extra"};
+        ctx.expect(!parse_args(args).has_value(), "migrate rejects unexpected positional argument");
+    }
+    {
+        const std::array<std::string_view, 2> args{"migrate", "--help"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res) &&
+                       std::get<HelpCommand>(*res).subcommand ==
+                           std::optional<std::string>{"migrate"},
+                   "migrate --help -> HelpCommand{\"migrate\"}");
+    }
+    {
+        const auto mh = usage_text_for("migrate");
+        ctx.expect(mh.has_value() && mh->find("--from") != std::string_view::npos &&
+                       mh->find("--output") != std::string_view::npos &&
+                       mh->find("--dry-run") != std::string_view::npos &&
+                       mh->find("--force") != std::string_view::npos &&
+                       mh->find("--deps-only") != std::string_view::npos &&
+                       mh->find("--no-configure") != std::string_view::npos &&
+                       mh->find("--edition") != std::string_view::npos,
+                   "usage_text_for(\"migrate\") documents all migrate flags");
     }
 
     return ctx.summary();

@@ -105,6 +105,7 @@ target_sources(argo_core
         src/build/metadata.cppm
         src/build/bench_baseline.cppm
         src/build/bloat.cppm
+        src/build/migrate.cppm
         src/build/build.cppm
         src/cli/scaffold.cppm
         src/cli/completions.cppm
@@ -198,6 +199,7 @@ set(ARGO_CORE_TESTS
     metadata_test
     bench_baseline_test
     bloat_test
+    migrate_test
     e2e_v05_test
 )
 

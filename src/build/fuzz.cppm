@@ -138,7 +138,8 @@ discover_fuzz_targets(const std::filesystem::path& project_dir) {
             continue;
         }
         const auto& path = it->path();
-        if (path.extension() == ".cpp") {
+        const auto ext = path.extension();
+        if (ext == ".cpp" || ext == ".cc" || ext == ".cxx") {
             targets.push_back(FuzzTarget{
                 .name = path.stem().string(),
                 .source_path = path,
@@ -203,6 +204,13 @@ fuzz_project(const std::filesystem::path& project_dir, std::string_view target_n
     const auto selected = select_fuzz_target(*targets, target_name);
     if (!selected) {
         return std::unexpected(selected.error());
+    }
+
+    const std::filesystem::path target_root =
+        exec.target_root_override.empty() ? (project_dir / "target") : exec.target_root_override;
+    auto target_lock = argo::fs::acquire_target_lock(target_root);
+    if (!target_lock) {
+        return std::unexpected(target_lock.error());
     }
 
     const auto base_opts =
@@ -377,6 +385,8 @@ fuzz_project(const std::filesystem::path& project_dir, std::string_view target_n
             .exit_code = 0,
         };
     }
+
+    target_lock->unlock();
 
     std::vector<std::filesystem::path> extra_dirs;
     if (built->cdylib_path) {

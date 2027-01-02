@@ -29,6 +29,13 @@ struct LibConfig {
     std::string name = {};
     std::vector<std::string> crate_types = {"lib"};
     std::filesystem::path path = {};
+    std::vector<std::string> sources = {};
+    std::vector<std::string> exclude = {};
+    std::vector<std::string> include_dirs = {};
+    std::vector<std::string> system_include_dirs = {};
+    std::vector<std::string> defines = {};
+    std::vector<std::string> flags = {};
+    std::vector<std::string> link_flags = {};
 
     [[nodiscard]] bool has_crate_type(std::string_view kind) const noexcept {
         return std::ranges::find(crate_types, kind) != crate_types.end();
@@ -46,12 +53,16 @@ struct ProfileConfig {
 struct BuildConfig {
     std::vector<std::string> flags = {};
     std::vector<std::string> include_dirs = {};
+    std::vector<std::string> system_include_dirs = {};
     std::vector<std::string> defines = {};
+    std::vector<std::string> private_defines = {};
+    std::vector<std::string> public_defines = {};
     std::vector<std::string> links = {};
     std::vector<std::string> pkg_config = {};
     std::vector<std::string> pkg_config_paths = {};
     std::vector<std::string> xrepo = {};
     std::vector<std::string> sources = {};
+    std::vector<std::string> exclude = {};
     std::string scanner = "auto"; // "auto" | "fast" | "clang-scan-deps"
     bool cas = false;
     std::size_t cas_max_mb = 2048;
@@ -62,7 +73,15 @@ struct BuildConfig {
 
 struct TargetSpec {
     std::string name;
-    std::filesystem::path path;
+    std::filesystem::path path = {};
+    std::vector<std::string> sources = {};
+    std::vector<std::string> exclude = {};
+    std::vector<std::string> include_dirs = {};
+    std::vector<std::string> system_include_dirs = {};
+    std::vector<std::string> defines = {};
+    std::vector<std::string> flags = {};
+    std::vector<std::string> link_flags = {};
+    bool harness = true;
 };
 
 enum class DependencyKind {
@@ -88,7 +107,9 @@ struct Dependency {
     bool optional = false;
     // Optional bare-dependency build metadata (applied when a Git/Path dep has no `Argo.toml`).
     std::vector<std::string> include_dirs = {};
+    std::vector<std::string> system_include_dirs = {};
     std::vector<std::string> sources = {};
+    std::vector<std::string> exclude = {};
     std::vector<std::string> defines = {};
     std::vector<std::string> flags = {};
     std::vector<std::string> links = {};
@@ -135,6 +156,7 @@ struct Manifest {
     std::vector<Dependency> dev_dependencies = {};
     std::vector<Dependency> build_dependencies = {};
     std::vector<TargetSpec> bins = {};
+    std::vector<TargetSpec> tests = {};
     std::vector<TargetSpec> examples = {};
     std::vector<TargetSpec> benches = {};
     std::optional<WorkspaceConfig> workspace = std::nullopt;
@@ -521,6 +543,44 @@ parse_lib_config(const argo::toml::Document& doc) {
         cfg.crate_types = std::move(types);
     }
 
+    auto sources = parse_optional_string_array(doc, *tbl, "lib", "sources");
+    if (!sources) {
+        return std::unexpected(sources.error());
+    }
+    auto exclude = parse_optional_string_array(doc, *tbl, "lib", "exclude");
+    if (!exclude) {
+        return std::unexpected(exclude.error());
+    }
+    auto include_dirs = parse_optional_string_array(doc, *tbl, "lib", "include_dirs");
+    if (!include_dirs) {
+        return std::unexpected(include_dirs.error());
+    }
+    auto system_include_dirs =
+        parse_optional_string_array(doc, *tbl, "lib", "system_include_dirs");
+    if (!system_include_dirs) {
+        return std::unexpected(system_include_dirs.error());
+    }
+    auto defines = parse_optional_string_array(doc, *tbl, "lib", "defines");
+    if (!defines) {
+        return std::unexpected(defines.error());
+    }
+    auto flags = parse_optional_string_array(doc, *tbl, "lib", "flags");
+    if (!flags) {
+        return std::unexpected(flags.error());
+    }
+    auto link_flags = parse_optional_string_array(doc, *tbl, "lib", "link_flags");
+    if (!link_flags) {
+        return std::unexpected(link_flags.error());
+    }
+
+    cfg.sources = std::move(*sources);
+    cfg.exclude = std::move(*exclude);
+    cfg.include_dirs = std::move(*include_dirs);
+    cfg.system_include_dirs = std::move(*system_include_dirs);
+    cfg.defines = std::move(*defines);
+    cfg.flags = std::move(*flags);
+    cfg.link_flags = std::move(*link_flags);
+
     return cfg;
 }
 
@@ -572,9 +632,22 @@ parse_build_config(const argo::toml::Document& doc) {
     if (!include_dirs) {
         return std::unexpected(include_dirs.error());
     }
+    auto system_include_dirs =
+        parse_optional_string_array(doc, *tbl, "build", "system_include_dirs");
+    if (!system_include_dirs) {
+        return std::unexpected(system_include_dirs.error());
+    }
     auto defines = parse_optional_string_array(doc, *tbl, "build", "defines");
     if (!defines) {
         return std::unexpected(defines.error());
+    }
+    auto private_defines = parse_optional_string_array(doc, *tbl, "build", "private_defines");
+    if (!private_defines) {
+        return std::unexpected(private_defines.error());
+    }
+    auto public_defines = parse_optional_string_array(doc, *tbl, "build", "public_defines");
+    if (!public_defines) {
+        return std::unexpected(public_defines.error());
     }
     auto links = parse_optional_string_array(doc, *tbl, "build", "links");
     if (!links) {
@@ -616,6 +689,10 @@ parse_build_config(const argo::toml::Document& doc) {
     if (!sources) {
         return std::unexpected(sources.error());
     }
+    auto exclude = parse_optional_string_array(doc, *tbl, "build", "exclude");
+    if (!exclude) {
+        return std::unexpected(exclude.error());
+    }
 
     if (tbl->contains("scanner")) {
         const auto scanner = doc.get_string("build", "scanner");
@@ -653,7 +730,10 @@ parse_build_config(const argo::toml::Document& doc) {
 
     cfg.flags = std::move(*flags);
     cfg.include_dirs = std::move(*include_dirs);
+    cfg.system_include_dirs = std::move(*system_include_dirs);
     cfg.defines = std::move(*defines);
+    cfg.private_defines = std::move(*private_defines);
+    cfg.public_defines = std::move(*public_defines);
     cfg.links = std::move(*links);
     cfg.links.insert(cfg.links.end(), std::make_move_iterator(link_libs->begin()),
                      std::make_move_iterator(link_libs->end()));
@@ -668,6 +748,7 @@ parse_build_config(const argo::toml::Document& doc) {
                                 std::make_move_iterator(pkg_config_dirs->end()));
     cfg.xrepo = std::move(*xrepo);
     cfg.sources = std::move(*sources);
+    cfg.exclude = std::move(*exclude);
     return cfg;
 }
 
@@ -681,6 +762,7 @@ parse_target_specs(const argo::toml::Document& doc, std::string_view kind_name) 
     std::vector<TargetSpec> targets;
     targets.reserve(arr->size());
     std::set<std::string, std::less<>> seen_names;
+    const bool allow_sources_only = (kind_name == "bin" || kind_name == "test");
 
     for (std::size_t i = 0; i < arr->size(); ++i) {
         const auto& tbl = (*arr)[i];
@@ -691,18 +773,81 @@ parse_target_specs(const argo::toml::Document& doc, std::string_view kind_name) 
                 std::format("[[{}]][{}] is missing required non-empty 'name'", kind_name, i));
         }
 
-        const auto path_it = tbl.find("path");
-        const auto path = (path_it != tbl.end()) ? path_it->second.as_string() : std::nullopt;
-        if (!path || path->empty()) {
-            return std::unexpected(
-                std::format("[[{}]] '{}' is missing required non-empty 'path'", kind_name, *name));
+        TargetSpec spec;
+        spec.name = std::string(*name);
+
+        if (const auto path_it = tbl.find("path"); path_it != tbl.end()) {
+            const auto path = path_it->second.as_string();
+            if (!path || path->empty()) {
+                return std::unexpected(std::format(
+                    "[[{}]] '{}' has invalid 'path' (expected non-empty string)", kind_name, *name));
+            }
+            spec.path = std::filesystem::path(*path);
+        }
+
+        auto parse_target_str_array =
+            [&](std::string_view key,
+                std::vector<std::string>& dest) -> std::expected<void, std::string> {
+            const auto it = tbl.find(key);
+            if (it == tbl.end()) {
+                return {};
+            }
+            const auto* str_arr = it->second.as_string_array();
+            if (str_arr == nullptr) {
+                return std::unexpected(std::format(
+                    "[[{}]] '{}'.{} must be an array of strings", kind_name, *name, key));
+            }
+            dest = *str_arr;
+            return {};
+        };
+
+        if (auto r = parse_target_str_array("sources", spec.sources); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = parse_target_str_array("exclude", spec.exclude); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = parse_target_str_array("include_dirs", spec.include_dirs); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = parse_target_str_array("system_include_dirs", spec.system_include_dirs); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = parse_target_str_array("defines", spec.defines); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = parse_target_str_array("flags", spec.flags); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = parse_target_str_array("link_flags", spec.link_flags); !r) {
+            return std::unexpected(r.error());
+        }
+        if (const auto harness_it = tbl.find("harness"); harness_it != tbl.end()) {
+            const auto b = harness_it->second.as_bool();
+            if (!b) {
+                return std::unexpected(std::format("[[{}]] '{}'.harness must be a boolean",
+                                                   kind_name, *name));
+            }
+            spec.harness = *b;
+        }
+
+        if (allow_sources_only) {
+            if (spec.path.empty() && spec.sources.empty()) {
+                return std::unexpected(std::format(
+                    "[[{}]] '{}' must specify non-empty 'path' or 'sources'", kind_name, *name));
+            }
+        } else {
+            if (spec.path.empty()) {
+                return std::unexpected(std::format(
+                    "[[{}]] '{}' is missing required non-empty 'path'", kind_name, *name));
+            }
         }
 
         if (!seen_names.emplace(*name).second) {
             return std::unexpected(
                 std::format("duplicate [[{}]] target name '{}'", kind_name, *name));
         }
-        targets.push_back(TargetSpec{std::string(*name), std::filesystem::path(*path)});
+        targets.push_back(std::move(spec));
     }
     return targets;
 }
@@ -814,7 +959,13 @@ parse_dependency_entry(std::string_view name, const argo::toml::Value& val, bool
     if (auto r = parse_dep_str_array("include_dirs", dep.include_dirs); !r) {
         return std::unexpected(r.error());
     }
+    if (auto r = parse_dep_str_array("system_include_dirs", dep.system_include_dirs); !r) {
+        return std::unexpected(r.error());
+    }
     if (auto r = parse_dep_str_array("sources", dep.sources); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = parse_dep_str_array("exclude", dep.exclude); !r) {
         return std::unexpected(r.error());
     }
     if (auto r = parse_dep_str_array("defines", dep.defines); !r) {
@@ -1220,7 +1371,9 @@ resolve_dep_list(std::vector<Dependency>& deps, const WorkspaceConfig& ws,
         const bool member_default_features = dep.default_features;
         const bool member_optional = dep.optional;
         const auto member_include_dirs = dep.include_dirs;
+        const auto member_system_include_dirs = dep.system_include_dirs;
         const auto member_sources = dep.sources;
+        const auto member_exclude = dep.exclude;
         const auto member_defines = dep.defines;
         const auto member_flags = dep.flags;
         const auto member_links = dep.links;
@@ -1246,8 +1399,16 @@ resolve_dep_list(std::vector<Dependency>& deps, const WorkspaceConfig& ws,
             if (!member_include_dirs.empty()) {
                 dep.include_dirs = member_include_dirs;
             }
+            if (!member_system_include_dirs.empty()) {
+                dep.system_include_dirs.insert(dep.system_include_dirs.end(),
+                                               member_system_include_dirs.begin(),
+                                               member_system_include_dirs.end());
+            }
             if (!member_sources.empty()) {
                 dep.sources = member_sources;
+            }
+            if (!member_exclude.empty()) {
+                dep.exclude.insert(dep.exclude.end(), member_exclude.begin(), member_exclude.end());
             }
             dep.defines.insert(dep.defines.end(), member_defines.begin(), member_defines.end());
             dep.flags.insert(dep.flags.end(), member_flags.begin(), member_flags.end());
@@ -1284,10 +1445,11 @@ void warn_unknown_keys(const argo::toml::Table& tbl, std::string_view section,
 collect_unknown_key_warnings(const argo::toml::Document& doc) {
     std::vector<std::string> warnings;
 
-    static constexpr std::array<std::string_view, 14> kTopLevelKeys = {
+    static constexpr std::array<std::string_view, 15> kTopLevelKeys = {
         "package",          "workspace", "profile",          "build",   "lints",
         "lib",              "features",  "dependencies",     "dev-dependencies",
-        "build-dependencies", "bin",     "example",          "bench",   "registries",
+        "build-dependencies", "bin",     "test",             "example", "bench",
+        "registries",
     };
     warn_unknown_keys(doc.root, "", kTopLevelKeys, warnings);
 
@@ -1299,11 +1461,27 @@ collect_unknown_key_warnings(const argo::toml::Document& doc) {
     }
 
     if (const auto* tbl = doc.get_table("build")) {
-        static constexpr std::array<std::string_view, 17> kBuildKeys = {
-            "flags",      "include_dirs",     "defines",         "links",
-            "link_libs",  "link_dirs",        "link_search",     "link_flags",
-            "rpath",      "pkg_config",       "pkg_config_paths", "pkg_config_dirs",
-            "xrepo",      "sources",          "scanner",         "cas",
+        static constexpr std::array<std::string_view, 21> kBuildKeys = {
+            "flags",
+            "include_dirs",
+            "system_include_dirs",
+            "defines",
+            "private_defines",
+            "public_defines",
+            "links",
+            "link_libs",
+            "link_dirs",
+            "link_search",
+            "link_flags",
+            "rpath",
+            "pkg_config",
+            "pkg_config_paths",
+            "pkg_config_dirs",
+            "xrepo",
+            "sources",
+            "exclude",
+            "scanner",
+            "cas",
             "cas_max_mb",
         };
         warn_unknown_keys(*tbl, "build", kBuildKeys, warnings);
@@ -1325,8 +1503,9 @@ collect_unknown_key_warnings(const argo::toml::Document& doc) {
     }
 
     if (const auto* tbl = doc.get_table("lib")) {
-        static constexpr std::array<std::string_view, 4> kLibKeys = {
-            "name", "path", "crate-type", "crate_types",
+        static constexpr std::array<std::string_view, 11> kLibKeys = {
+            "name",       "path",    "crate-type", "crate_types",         "sources", "exclude",
+            "include_dirs", "system_include_dirs", "defines",             "flags",   "link_flags",
         };
         warn_unknown_keys(*tbl, "lib", kLibKeys, warnings);
     }
@@ -1370,8 +1549,11 @@ collect_unknown_key_warnings(const argo::toml::Document& doc) {
         warn_unknown_keys(*tbl, "workspace.package", kWorkspacePackageKeys, warnings);
     }
 
-    static constexpr std::array<std::string_view, 2> kTargetKeys = {"name", "path"};
-    for (const std::string_view kind : {"bin", "example", "bench"}) {
+    static constexpr std::array<std::string_view, 10> kTargetKeys = {
+        "name",    "path",    "sources",    "exclude", "include_dirs", "system_include_dirs",
+        "defines", "flags",   "link_flags", "harness",
+    };
+    for (const std::string_view kind : {"bin", "test", "example", "bench"}) {
         if (const auto* arr = doc.get_table_array(kind)) {
             for (const auto& entry : *arr) {
                 warn_unknown_keys(entry, kind, kTargetKeys, warnings);
@@ -1379,12 +1561,13 @@ collect_unknown_key_warnings(const argo::toml::Document& doc) {
         }
     }
 
-    static constexpr std::array<std::string_view, 23> kDepKeys = {
+    static constexpr std::array<std::string_view, 25> kDepKeys = {
         "version",          "path",     "git",      "tag",
         "branch",           "rev",      "registry", "package",
         "features",         "default-features",     "default_features",
         "optional",         "workspace",
-        "include_dirs",     "sources",  "defines",  "flags",
+        "include_dirs",     "system_include_dirs",  "sources", "exclude",
+        "defines",          "flags",
         "links",            "link_libs", "link_search", "link_dirs",
         "link_flags",       "rpath",
     };
@@ -1487,6 +1670,10 @@ std::expected<Manifest, std::string> parse_manifest(std::string_view toml_text) 
     if (!bins) {
         return std::unexpected(bins.error());
     }
+    auto tests = parse_target_specs(*doc, "test");
+    if (!tests) {
+        return std::unexpected(tests.error());
+    }
     auto examples = parse_target_specs(*doc, "example");
     if (!examples) {
         return std::unexpected(examples.error());
@@ -1522,6 +1709,7 @@ std::expected<Manifest, std::string> parse_manifest(std::string_view toml_text) 
     manifest.dev_dependencies = std::move(*dev_deps);
     manifest.build_dependencies = std::move(*build_deps);
     manifest.bins = std::move(*bins);
+    manifest.tests = std::move(*tests);
     manifest.examples = std::move(*examples);
     manifest.benches = std::move(*benches);
     manifest.registries = std::move(*registries);
@@ -1691,7 +1879,9 @@ Manifest synthesize_bare_manifest(const Dependency& dep, const std::filesystem::
         }
     }
 
+    m.build.system_include_dirs = dep.system_include_dirs;
     m.build.sources = dep.sources;
+    m.build.exclude = dep.exclude;
     m.build.defines = dep.defines;
     m.build.flags = dep.flags;
     m.build.links = dep.links;

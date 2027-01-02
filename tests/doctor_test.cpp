@@ -5,6 +5,7 @@ import argo.json;
 import argo.process;
 import argo.process.posix;
 import argo.build.doctor;
+import argo.toolchain.gcc;
 
 namespace {
 
@@ -332,6 +333,24 @@ int main() {
             ctx.expect(ok_std != nullptr && ok_std->status == argo::build::DoctorStatus::Ok,
                        "run_doctor emits Ok when mocked g++ version matches host std.cc version");
         }
+
+        // Bug #3: When both g++-16 and g++-15 exist, run_doctor prefers g++-16 (aligned with
+        // discover_gcc_config).
+        {
+            MockDoctorRunner dual_gcc_runner;
+            dual_gcc_runner.tools = {
+                {"clang++-21", "Ubuntu clang version 21.1.0\n"},
+                {"g++-16", "g++-16 (Ubuntu 16.0.1) 16.0.1\n"},
+                {"g++-15", "g++-15 (Ubuntu 15.2.0) 15.2.0\n"},
+                {"ar", "GNU ar 2.43\n"},
+            };
+            const auto dual_rep = argo::build::run_doctor(
+                dual_gcc_runner, std::filesystem::path("/nonexistent_cache"));
+            const auto* gcc_chk = find_check(dual_rep, "g++");
+            ctx.expect(gcc_chk != nullptr && gcc_chk->status == argo::build::DoctorStatus::Ok &&
+                           gcc_chk->detail.starts_with("g++-16"),
+                       "run_doctor prefers g++-16 over g++-15 when both are available");
+        }
     }
 
     // 7. Live host probe smoke test via PosixProcessRunner
@@ -349,6 +368,18 @@ int main() {
             const std::string text = argo::build::format_doctor_report(report, false);
             ctx.expect(text.find("Argo Doctor Report") != std::string::npos,
                        "live doctor formatted cleanly");
+
+            // Bug #3 live parity check: when host has a paired GCC + matching std.cc,
+            // `argo doctor` and `discover_gcc_config()` agree on the exact compiler binary!
+            const auto* gcc_chk = find_check(report, "g++");
+            const auto* std_cc_chk = find_check(report, "std.cc");
+            const auto gcc_cfg = argo::toolchain::discover_gcc_config();
+            if (gcc_cfg && gcc_chk != nullptr && gcc_chk->status == argo::build::DoctorStatus::Ok &&
+                std_cc_chk != nullptr && std_cc_chk->status == argo::build::DoctorStatus::Ok) {
+                ctx.expect(gcc_chk->detail.starts_with(gcc_cfg->compiler + " ") ||
+                               gcc_chk->detail == gcc_cfg->compiler,
+                           "live argo doctor and discover_gcc_config agree on g++ compiler version");
+            }
         }
     }
 

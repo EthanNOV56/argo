@@ -333,6 +333,18 @@ struct MetadataCommand {
     bool no_deps = false;
 };
 
+// Parsed representation of `argo migrate [--from <source>] [-o|--output <path>] [--dry-run]
+// [--force] [--deps-only] [--no-configure] [--edition <11|14|17|20|23|26>]`.
+struct MigrateCommand {
+    std::optional<std::filesystem::path> from = std::nullopt;
+    std::optional<std::filesystem::path> output = std::nullopt;
+    bool dry_run = false;
+    bool force = false;
+    bool deps_only = false;
+    bool no_configure = false;
+    std::string edition = {};
+};
+
 // Parsed representation of `argo --version` / `argo -V` / `argo version`.
 struct VersionCommand {};
 
@@ -349,8 +361,8 @@ using Command =
                  ClippyCommand, TreeCommand, AddCommand, RemoveCommand, UpdateCommand, BenchCommand,
                  BloatCommand, PublishCommand, SearchCommand, YankCommand, DenyCommand, IrimCommand,
                  DoctorCommand, FixCommand, WatchCommand, CompletionsCommand, DocCommand,
-                 IdeCommand, FuzzCommand, FetchCommand, MetadataCommand, VersionCommand,
-                 HelpCommand>;
+                 IdeCommand, FuzzCommand, FetchCommand, MetadataCommand, MigrateCommand,
+                 VersionCommand, HelpCommand>;
 
 struct ExternalSubcommandMatch {
     std::string name;
@@ -2214,12 +2226,67 @@ parse_metadata_args(std::span<const std::string_view> rest, GlobalParseState& gs
     return cmd;
 }
 
+[[nodiscard]] std::expected<Command, std::string>
+parse_migrate_args(std::span<const std::string_view> rest, GlobalParseState& gstate) {
+    MigrateCommand cmd;
+    for (std::size_t i = 0; i < rest.size(); ++i) {
+        if (auto g = try_parse_global_flag(rest, i, gstate)) {
+            if (!*g) {
+                return std::unexpected(g->error());
+            }
+            continue;
+        }
+        if (auto from_val = try_parse_value_flag(rest, i, "--from")) {
+            if (!*from_val) {
+                return std::unexpected(from_val->error());
+            }
+            cmd.from = std::filesystem::path(**from_val);
+            continue;
+        }
+        if (auto out_val = try_parse_value_flag(rest, i, "--output", "-o")) {
+            if (!*out_val) {
+                return std::unexpected(out_val->error());
+            }
+            cmd.output = std::filesystem::path(**out_val);
+            continue;
+        }
+        if (auto ed_val = try_parse_value_flag(rest, i, "--edition")) {
+            if (!*ed_val) {
+                return std::unexpected(ed_val->error());
+            }
+            if (!argo::manifest::is_supported_edition(**ed_val)) {
+                return std::unexpected(std::format(
+                    "invalid --edition value '{}' (expected \"11\", \"14\", \"17\", \"20\", "
+                    "\"23\", or \"26\")",
+                    **ed_val));
+            }
+            cmd.edition = std::string(**ed_val);
+            continue;
+        }
+        const std::string_view arg = rest[i];
+        if (arg == "--dry-run") {
+            cmd.dry_run = true;
+        } else if (arg == "--force") {
+            cmd.force = true;
+        } else if (arg == "--deps-only") {
+            cmd.deps_only = true;
+        } else if (arg == "--no-configure") {
+            cmd.no_configure = true;
+        } else if (arg.starts_with('-')) {
+            return std::unexpected(std::format("unknown option '{}' for 'migrate'", arg));
+        } else {
+            return std::unexpected(std::format("unexpected argument '{}' for 'migrate'", arg));
+        }
+    }
+    return cmd;
+}
+
 struct SubcommandHelpEntry {
     std::string_view name;
     std::string_view text;
 };
 
-constexpr std::array<SubcommandHelpEntry, 34> kSubcommandHelp = {{
+constexpr std::array<SubcommandHelpEntry, 35> kSubcommandHelp = {{
     {"new",
      "Create a new C++ Argo project directory\n\n"
      "Usage:\n"
@@ -2797,6 +2864,33 @@ constexpr std::array<SubcommandHelpEntry, 34> kSubcommandHelp = {{
      "Examples:\n"
      "  argo doc\n"
      "  argo doc --output target/docs --open\n"},
+    {"migrate",
+     "Migrate an existing CMake, Meson, compdb, or dependency manifest to Argo.toml\n\n"
+     "Usage:\n"
+     "  argo migrate [options]\n\n"
+     "Description:\n"
+     "  Introspects an existing C++ project (CMakeLists.txt via CMake File API,\n"
+     "  meson.build via Meson introspect, compile_commands.json, vcpkg.json,\n"
+     "  conanfile.txt, conanfile.py, MODULE.bazel, or .gitmodules) and generates\n"
+     "  a clean Argo.toml manifest (and minimal build.cpp scaffold if generated\n"
+     "  headers are detected).\n\n"
+     "Options:\n"
+     "  --from <source>                 Migration source (auto, cmake, meson, compdb, vcpkg,\n"
+     "                                  conan, conan-py, bazel, gitmodules, or explicit file path)\n"
+     "  -o, --output <path>             Write generated manifest to <path> (default: Argo.toml)\n"
+     "  --dry-run                       Print generated Argo.toml to stdout without writing files\n"
+     "  --force                         Overwrite an existing Argo.toml (or build.cpp)\n"
+     "  --deps-only                     Import dependencies only (vcpkg.json, conanfile.txt,\n"
+     "                                  conanfile.py, MODULE.bazel, .gitmodules)\n"
+     "  --no-configure                  Skip cmake/meson configure; use static/compdb fallback\n"
+     "  --edition <11|14|17|20|23|26>   Override detected C++ standard edition\n"
+     "  -h, --help                      Show help for 'migrate'\n\n"
+     "Examples:\n"
+     "  argo migrate\n"
+     "  argo migrate --from cmake --dry-run\n"
+     "  argo migrate --from vcpkg.json --deps-only --dry-run\n"
+     "  argo migrate --from MODULE.bazel --deps-only --dry-run\n"
+     "  argo migrate --edition 17 --force -o Argo.toml\n"},
     {"version",
      "Print Argo version information\n\n"
      "Usage:\n"
@@ -2825,7 +2919,7 @@ constexpr std::array<SubcommandHelpEntry, 34> kSubcommandHelp = {{
      "  argo build --help\n"},
 }};
 
-static_assert(kSubcommandHelp.size() == 34, "kSubcommandHelp must cover all 34 subcommands");
+static_assert(kSubcommandHelp.size() == 35, "kSubcommandHelp must cover all 35 subcommands");
 
 [[nodiscard]] const SubcommandHelpEntry* find_subcommand_help(std::string_view name) noexcept {
     for (const auto& entry : kSubcommandHelp) {
@@ -2998,6 +3092,8 @@ std::string_view usage_text() noexcept {
            "                                  Create a new project directory\n"
            "  init [path] [--bin|--lib] [--edition <11|14|17|20|23|26>] [--vcs <git|none>] [--ide <...>]\n"
            "                                  Initialize a project in an existing directory\n"
+           "  migrate [--from <src>] [--dry-run] [--deps-only] [--edition <...>]\n"
+           "                                  Migrate CMake/Meson/compdb/vcpkg/Conan to Argo.toml\n"
            "  build [--release] [--timings]   Compile targets "
            "(--bin/--bins/--example/--tests/...)\n"
            "  run [--release] [-- <args...>]  Build and run a binary or example\n"
@@ -3186,6 +3282,8 @@ std::expected<CliInvocation, std::string> parse_invocation(std::span<const std::
         cmd = parse_fetch_args(rest, gstate);
     } else if (subcmd == "metadata") {
         cmd = parse_metadata_args(rest, gstate);
+    } else if (subcmd == "migrate") {
+        cmd = parse_migrate_args(rest, gstate);
     } else {
         return std::unexpected(std::format("unknown command '{}'", subcmd));
     }
