@@ -946,7 +946,7 @@ setup_ide_lsp(const std::filesystem::path& project_dir, const IdeSetupOptions& o
             "    }}\n"
             "  }},\n"
             "  \"file_types\": {{\n"
-            "    \"TOML\": [\"Argo.lock\"]\n"
+            "    \"TOML\": [\"Argo.lock\", \"**/Argo.lock\"]\n"
             "  }}\n"
             "}}\n",
             json_escape_string(clangd_path));

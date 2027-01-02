@@ -518,10 +518,12 @@ int main() {
                         const auto* file_types = parsed->find("file_types");
                         const auto* toml_types = file_types ? file_types->find("TOML") : nullptr;
                         ctx.expect(toml_types != nullptr && toml_types->is_array() &&
-                                       toml_types->as_array()->size() == 1 &&
+                                       toml_types->as_array()->size() == 2 &&
                                        toml_types->as_array()->at(0).as_string() != nullptr &&
-                                       *toml_types->as_array()->at(0).as_string() == "Argo.lock",
-                                   "Zed file_types.TOML maps Argo.lock");
+                                       *toml_types->as_array()->at(0).as_string() == "Argo.lock" &&
+                                       toml_types->as_array()->at(1).as_string() != nullptr &&
+                                       *toml_types->as_array()->at(1).as_string() == "**/Argo.lock",
+                                   "Zed file_types.TOML maps Argo.lock and **/Argo.lock");
                     }
                 }
             }
