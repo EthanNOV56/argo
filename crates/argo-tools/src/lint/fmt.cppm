@@ -3,6 +3,7 @@ export module argo.build.fmt;
 import std;
 import argo.fs;
 import argo.process;
+import argo.toolchain.vs_env;
 
 // ---------------------------------------------------------------------------
 // Public API (exported from `argo.build.fmt`)
@@ -23,9 +24,11 @@ struct FmtResult {
     std::string output = {};
 };
 
-// Probes `clang-format-21` then `clang-format` through `runner`.
+// Probes `clang-format-21`, `clang-format`, and on Windows falls back to
+// Visual Studio bundled / standalone LLVM installations (`clang-format.exe`).
 [[nodiscard]] std::expected<std::string, std::string>
-discover_clang_format(argo::process::ProcessRunner& runner);
+discover_clang_format(argo::process::ProcessRunner& runner,
+                      const std::filesystem::path& vs_install_dir_override = {});
 
 // Collects all C++ source/header/module files under `src/`, `tests/`,
 // `examples/`, `benches/`, `include/`, plus root `build.cpp`, sorted
@@ -47,7 +50,8 @@ format_project(const std::filesystem::path& project_dir, const FmtOptions& opts,
 namespace argo::build {
 
 std::expected<std::string, std::string>
-discover_clang_format(argo::process::ProcessRunner& runner) {
+discover_clang_format(argo::process::ProcessRunner& runner,
+                      const std::filesystem::path& vs_install_dir_override) {
     constexpr std::array<std::string_view, 2> kCandidates = {"clang-format-21", "clang-format"};
     for (const std::string_view candidate : kCandidates) {
         argo::process::CommandSpec probe;
@@ -58,8 +62,69 @@ discover_clang_format(argo::process::ProcessRunner& runner) {
             return std::string(candidate);
         }
     }
+
+#ifdef _WIN32
+    auto try_win_candidate = [&](const std::filesystem::path& cand) -> std::optional<std::string> {
+        if (cand.empty()) {
+            return std::nullopt;
+        }
+        const std::string cand_str = cand.string();
+        argo::process::CommandSpec probe;
+        probe.args = {cand_str, "--version"};
+        probe.capture_output = true;
+        const auto res = runner.run(probe);
+        if (res && res->exit_code == 0) {
+            return cand_str;
+        }
+        return std::nullopt;
+    };
+
+    if (!vs_install_dir_override.empty()) {
+        const std::array<std::filesystem::path, 3> override_dirs = {
+            vs_install_dir_override / "VC" / "Tools" / "Llvm" / "x64" / "bin",
+            vs_install_dir_override / "VC" / "Tools" / "Llvm" / "ARM64" / "bin",
+            vs_install_dir_override / "VC" / "Tools" / "Llvm" / "bin",
+        };
+        for (const auto& dir : override_dirs) {
+            const auto cand = (dir / "clang-format.exe").lexically_normal();
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(cand, ec) && !ec) {
+                if (auto ok = try_win_candidate(cand)) {
+                    return *ok;
+                }
+            }
+        }
+    } else {
+        std::filesystem::path env_vs_dir;
+        if (const char* vs_env_var = std::getenv("VSINSTALLDIR");
+            vs_env_var != nullptr && vs_env_var[0] != '\0') {
+            env_vs_dir = std::filesystem::path(vs_env_var);
+        }
+        if (const auto fast_found =
+                argo::toolchain::discover_windows_llvm_tool("clang-format", env_vs_dir)) {
+            if (auto ok = try_win_candidate(*fast_found)) {
+                return *ok;
+            }
+        } else if (const auto vs_env = argo::toolchain::discover_vs_env(runner);
+                   vs_env && !vs_env->install_dir.empty()) {
+            if (const auto vs_found = argo::toolchain::discover_windows_llvm_tool(
+                    "clang-format", vs_env->install_dir)) {
+                if (auto ok = try_win_candidate(*vs_found)) {
+                    return *ok;
+                }
+            }
+        }
+    }
+
+    return std::unexpected(
+        "clang-format not found (tried 'clang-format-21', 'clang-format', Visual Studio bundled "
+        "LLVM, and 'C:\\Program Files\\LLVM\\bin'); install LLVM or Visual Studio C++ Clang tools "
+        "to use 'argo fmt'");
+#else
+    (void)vs_install_dir_override;
     return std::unexpected("clang-format not found (tried 'clang-format-21' and 'clang-format'); "
                            "install clang-format to use 'argo fmt'");
+#endif
 }
 
 std::expected<std::vector<std::filesystem::path>, std::string>

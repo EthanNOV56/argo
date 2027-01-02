@@ -120,6 +120,19 @@ int main() {
             const auto updated = argo::fs::read_text_file(out_path);
             ctx.expect(updated.has_value() && updated->contains("\"-O2\""),
                        "updated compile_commands.json contains new flag");
+
+            // Writing into a non-existent nested parent directory (e.g. fresh `target/debug/`)
+            // creates parent directories automatically.
+            const auto nested_out = tmp->path() / "target" / "debug" / "compile_commands.json";
+            const auto nested_w = argo::compdb::write_compile_commands(nested_out, entries);
+            ctx.expect(nested_w.has_value(),
+                       "write_compile_commands creates missing parent directories");
+            const auto nested_out2 =
+                tmp->path() / "target" / "release" / "compile_commands.json";
+            const auto nested_w2 =
+                argo::compdb::write_compile_commands_if_changed(nested_out2, entries);
+            ctx.expect(nested_w2.has_value() && *nested_w2,
+                       "write_compile_commands_if_changed creates missing parent directories");
         }
     }
 

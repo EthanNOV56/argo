@@ -52,6 +52,28 @@ int main() {
         MockFmtRunner none;
         const auto missing = argo::build::discover_clang_format(none);
         ctx.expect(!missing.has_value(), "fails when no clang-format is installed");
+
+#ifdef _WIN32
+        // 1b. Windows VS-bundled LLVM fallback when clang-format is absent from PATH
+        const auto fake_vs = argo::test::TempDir::create("fmt-vs-llvm");
+        ctx.expect(fake_vs.has_value(), "created fake VS dir for fmt fallback test");
+        if (fake_vs) {
+            const auto llvm_bin = fake_vs->path() / "VC" / "Tools" / "Llvm" / "x64" / "bin";
+            ctx.expect(argo::fs::create_directories(llvm_bin).has_value(), "mkdir VS Llvm/x64/bin");
+            const auto vs_fmt = (llvm_bin / "clang-format.exe").lexically_normal();
+            ctx.expect(argo::fs::write_text_file(vs_fmt, "").has_value(),
+                       "create fake clang-format.exe");
+
+            MockFmtRunner vs_runner;
+            vs_runner.available_tools = {vs_fmt.string()};
+            const auto vs_found = argo::build::discover_clang_format(vs_runner, fake_vs->path());
+            ctx.expect(vs_found.has_value(), "discovers VS-bundled clang-format.exe");
+            if (vs_found) {
+                ctx.expect_eq(*vs_found, vs_fmt.string(),
+                              "returns exact VS-bundled clang-format.exe path");
+            }
+        }
+#endif
     }
 
     // 2. collect_format_files discovers all supported C++ extensions + root build.cpp

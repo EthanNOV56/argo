@@ -210,6 +210,11 @@ std::string format_compile_commands(std::span<const CompileCommand> entries) {
 
 std::expected<void, std::string> write_compile_commands(const std::filesystem::path& output_path,
                                                         std::span<const CompileCommand> entries) {
+    if (const auto parent = output_path.parent_path(); !parent.empty()) {
+        if (auto mk = argo::fs::create_directories(parent); !mk) {
+            return std::unexpected(mk.error());
+        }
+    }
     return argo::fs::write_text_file(output_path, format_compile_commands(entries));
 }
 
@@ -222,6 +227,11 @@ write_compile_commands_if_changed(const std::filesystem::path& output_path,
         const auto existing = argo::fs::read_text_file(output_path);
         if (existing && *existing == formatted) {
             return false;
+        }
+    }
+    if (const auto parent = output_path.parent_path(); !parent.empty()) {
+        if (auto mk = argo::fs::create_directories(parent); !mk) {
+            return std::unexpected(mk.error());
         }
     }
     if (auto res = argo::fs::write_text_file(output_path, formatted); !res) {

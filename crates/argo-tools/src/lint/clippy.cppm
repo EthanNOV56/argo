@@ -4,6 +4,7 @@ import std;
 import argo.fs;
 import argo.pool;
 import argo.process;
+import argo.toolchain.vs_env;
 
 // ---------------------------------------------------------------------------
 // Public API (exported from `argo.build.clippy`)
@@ -45,9 +46,11 @@ struct ClippySummary {
 collect_clippy_files(const std::filesystem::path& project_dir, bool all_targets = false);
 
 // Probes `clang-tidy-22`, `clang-tidy-21`, `clang-tidy-20`, `clang-tidy-19`,
-// then `clang-tidy` through `runner`.
+// `clang-tidy`, and on Windows falls back to Visual Studio bundled / standalone
+// LLVM installations (`clang-tidy.exe`).
 [[nodiscard]] std::expected<std::string, std::string>
-discover_clang_tidy(argo::process::ProcessRunner& runner);
+discover_clang_tidy(argo::process::ProcessRunner& runner,
+                    const std::filesystem::path& vs_install_dir_override = {});
 
 // Runs `clang-tidy -p <compdb_dir>` in parallel across `files` using
 // `argo::pool::run_dag_parallel` and returns results in deterministic sorted
@@ -102,6 +105,16 @@ namespace {
         pos = nl + 1;
     }
     return out;
+}
+
+[[nodiscard]] bool
+has_unused_cmdline_arg_override(std::span<const std::string> extra_args) noexcept {
+    for (const auto& arg : extra_args) {
+        if (arg.find("unused-command-line-argument") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -163,7 +176,9 @@ collect_clippy_files(const std::filesystem::path& project_dir, bool all_targets)
     return files;
 }
 
-std::expected<std::string, std::string> discover_clang_tidy(argo::process::ProcessRunner& runner) {
+std::expected<std::string, std::string>
+discover_clang_tidy(argo::process::ProcessRunner& runner,
+                    const std::filesystem::path& vs_install_dir_override) {
     constexpr std::array<std::string_view, 5> kCandidates = {
         "clang-tidy-22", "clang-tidy-21", "clang-tidy-20", "clang-tidy-19", "clang-tidy",
     };
@@ -176,9 +191,71 @@ std::expected<std::string, std::string> discover_clang_tidy(argo::process::Proce
             return std::string(candidate);
         }
     }
+
+#ifdef _WIN32
+    auto try_win_candidate = [&](const std::filesystem::path& cand) -> std::optional<std::string> {
+        if (cand.empty()) {
+            return std::nullopt;
+        }
+        const std::string cand_str = cand.string();
+        argo::process::CommandSpec probe;
+        probe.args = {cand_str, "--version"};
+        probe.capture_output = true;
+        const auto res = runner.run(probe);
+        if (res && res->exit_code == 0) {
+            return cand_str;
+        }
+        return std::nullopt;
+    };
+
+    if (!vs_install_dir_override.empty()) {
+        const std::array<std::filesystem::path, 3> override_dirs = {
+            vs_install_dir_override / "VC" / "Tools" / "Llvm" / "x64" / "bin",
+            vs_install_dir_override / "VC" / "Tools" / "Llvm" / "ARM64" / "bin",
+            vs_install_dir_override / "VC" / "Tools" / "Llvm" / "bin",
+        };
+        for (const auto& dir : override_dirs) {
+            const auto cand = (dir / "clang-tidy.exe").lexically_normal();
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(cand, ec) && !ec) {
+                if (auto ok = try_win_candidate(cand)) {
+                    return *ok;
+                }
+            }
+        }
+    } else {
+        std::filesystem::path env_vs_dir;
+        if (const char* vs_env_var = std::getenv("VSINSTALLDIR");
+            vs_env_var != nullptr && vs_env_var[0] != '\0') {
+            env_vs_dir = std::filesystem::path(vs_env_var);
+        }
+        if (const auto fast_found =
+                argo::toolchain::discover_windows_llvm_tool("clang-tidy", env_vs_dir)) {
+            if (auto ok = try_win_candidate(*fast_found)) {
+                return *ok;
+            }
+        } else if (const auto vs_env = argo::toolchain::discover_vs_env(runner);
+                   vs_env && !vs_env->install_dir.empty()) {
+            if (const auto vs_found = argo::toolchain::discover_windows_llvm_tool(
+                    "clang-tidy", vs_env->install_dir)) {
+                if (auto ok = try_win_candidate(*vs_found)) {
+                    return *ok;
+                }
+            }
+        }
+    }
+
+    return std::unexpected(
+        "clang-tidy not found (tried 'clang-tidy-22', 'clang-tidy-21', 'clang-tidy-20', "
+        "'clang-tidy-19', 'clang-tidy', Visual Studio bundled LLVM, and "
+        "'C:\\Program Files\\LLVM\\bin'); install LLVM or Visual Studio C++ Clang tools to use "
+        "'argo clippy'");
+#else
+    (void)vs_install_dir_override;
     return std::unexpected(
         "clang-tidy not found (tried 'clang-tidy-22', 'clang-tidy-21', 'clang-tidy-20', "
         "'clang-tidy-19', and 'clang-tidy'); install clang-tidy to use 'argo clippy'");
+#endif
 }
 
 std::expected<ClippySummary, std::string>
@@ -226,7 +303,7 @@ run_clippy_on_files(const std::filesystem::path& compdb_dir,
                      extra_args, file_path, runner_ptr,
                      slot]() -> std::expected<void, std::string> {
             argo::process::CommandSpec spec;
-            spec.args.reserve(8 + extra_args.size());
+            spec.args.reserve(9 + extra_args.size());
             spec.args.push_back(tidy_bin);
             spec.args.emplace_back("-p");
             spec.args.push_back(compdb_str);
@@ -241,6 +318,12 @@ run_clippy_on_files(const std::filesystem::path& compdb_dir,
             }
             if (apply_fix) {
                 spec.args.emplace_back("--fix");
+            }
+            if (!has_unused_cmdline_arg_override(extra_args)) {
+                // MSVC (`cl.exe`) and `clang-cl.exe` compilation databases contain `/c`
+                // (and other compile-only flags) that `clang-tidy`'s syntax-only analysis
+                // reports as unused command-line arguments, failing `--deny-warnings`.
+                spec.args.emplace_back("--extra-arg=-Wno-unused-command-line-argument");
             }
             for (const auto& extra : extra_args) {
                 spec.args.push_back(extra);

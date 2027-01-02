@@ -74,6 +74,28 @@ int main() {
         ThreadSafeMockTidyRunner none;
         ctx.expect(!argo::build::discover_clang_tidy(none).has_value(),
                    "fails cleanly when clang-tidy is absent");
+
+#ifdef _WIN32
+        // 1b. Windows VS-bundled LLVM fallback when clang-tidy is absent from PATH
+        const auto fake_vs = argo::test::TempDir::create("clippy-vs-llvm");
+        ctx.expect(fake_vs.has_value(), "created fake VS dir for clippy fallback test");
+        if (fake_vs) {
+            const auto llvm_bin = fake_vs->path() / "VC" / "Tools" / "Llvm" / "x64" / "bin";
+            ctx.expect(argo::fs::create_directories(llvm_bin).has_value(), "mkdir VS Llvm/x64/bin");
+            const auto vs_tidy = (llvm_bin / "clang-tidy.exe").lexically_normal();
+            ctx.expect(argo::fs::write_text_file(vs_tidy, "").has_value(),
+                       "create fake clang-tidy.exe");
+
+            ThreadSafeMockTidyRunner vs_runner;
+            vs_runner.available_tools = {vs_tidy.string()};
+            const auto vs_found = argo::build::discover_clang_tidy(vs_runner, fake_vs->path());
+            ctx.expect(vs_found.has_value(), "discovers VS-bundled clang-tidy.exe");
+            if (vs_found) {
+                ctx.expect_eq(*vs_found, vs_tidy.string(),
+                              "returns exact VS-bundled clang-tidy.exe path");
+            }
+        }
+#endif
     }
 
     // 2. Empty file list is a no-op
@@ -150,7 +172,9 @@ int main() {
             ctx.expect_eq(args[2], std::string("/proj/target/debug"), "passes compdb dir");
             ctx.expect_eq(args[3], std::string("--quiet"), "passes --quiet by default");
             ctx.expect_eq(args[4], std::string("--fix"), "passes --fix");
-            ctx.expect_eq(args[5], std::string("-warnings-as-errors=*"), "forwards extra args");
+            ctx.expect_eq(args[5], std::string("--extra-arg=-Wno-unused-command-line-argument"),
+                          "suppresses unused compile-only args such as MSVC /c");
+            ctx.expect_eq(args[6], std::string("-warnings-as-errors=*"), "forwards extra args");
         }
     }
 
@@ -178,11 +202,46 @@ int main() {
             const bool has_quiet = std::ranges::find(args, "--quiet") != args.end();
             const bool has_werror =
                 std::ranges::find(args, "--warnings-as-errors=*") != args.end();
+            const bool has_no_unused_arg =
+                std::ranges::find(args, "--extra-arg=-Wno-unused-command-line-argument") !=
+                args.end();
             ctx.expect(!has_quiet, "quiet=false omits --quiet");
             ctx.expect(has_werror, "deny_warnings passes --warnings-as-errors=*");
+            ctx.expect(has_no_unused_arg,
+                       "deny_warnings suppresses unused command-line argument (MSVC /c)");
             const bool has_checks = std::ranges::any_of(
                 args, [](const std::string& a) { return a.starts_with("--checks="); });
             ctx.expect(!has_checks, "empty checks_override omits --checks=");
+        }
+    }
+
+    // 3b2. Explicit user override of unused-command-line-argument is respected without duplication
+    {
+        ThreadSafeMockTidyRunner runner;
+        runner.available_tools = {"clang-tidy-21"};
+        argo::build::ClippyOptions opts;
+        opts.deny_warnings = true;
+        opts.extra_args = {"--extra-arg=-Wunused-command-line-argument"};
+        opts.jobs = 1;
+        const std::vector<std::filesystem::path> files = {"/proj/src/a.cpp"};
+        const auto res = argo::build::run_clippy_on_files("/proj", files, opts, runner);
+        ctx.expect(res.has_value(), "explicit unused-command-line-argument override succeeds");
+        const argo::process::CommandSpec* lint_cmd = nullptr;
+        for (const auto& cmd : runner.recorded) {
+            if (cmd.args.size() >= 2 && cmd.args[1] != "--version") {
+                lint_cmd = &cmd;
+                break;
+            }
+        }
+        ctx.expect(lint_cmd != nullptr, "invoked clang-tidy with explicit override");
+        if (lint_cmd != nullptr) {
+            const auto& args = lint_cmd->args;
+            ctx.expect(std::ranges::find(args, "--extra-arg=-Wno-unused-command-line-argument") ==
+                           args.end(),
+                       "does not inject -Wno-unused-command-line-argument when user overrides it");
+            ctx.expect(std::ranges::find(args, "--extra-arg=-Wunused-command-line-argument") !=
+                           args.end(),
+                       "forwards user -Wunused-command-line-argument override");
         }
     }
 
