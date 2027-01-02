@@ -3,13 +3,34 @@
 version = 1
 
 [[package]]
-name = "argo"
+name = "argo-build"
 version = "0.1.0"
 dependencies = [
+    "argo-compiler 0.1.0",
     "argo-core 0.1.0",
     "argo-resolver 0.1.0",
     "argo-semver 0.1.0",
     "argo-toml 0.1.0",
+]
+
+[[package]]
+name = "argo-cli"
+version = "0.1.0"
+dependencies = [
+    "argo-build 0.1.0",
+    "argo-compiler 0.1.0",
+    "argo-core 0.1.0",
+    "argo-resolver 0.1.0",
+    "argo-semver 0.1.0",
+    "argo-toml 0.1.0",
+    "argo-tools 0.1.0",
+]
+
+[[package]]
+name = "argo-compiler"
+version = "0.1.0"
+dependencies = [
+    "argo-core 0.1.0",
 ]
 
 [[package]]
@@ -34,4 +55,16 @@ name = "argo-toml"
 version = "0.1.0"
 dependencies = [
     "argo-core 0.1.0",
+]
+
+[[package]]
+name = "argo-tools"
+version = "0.1.0"
+dependencies = [
+    "argo-build 0.1.0",
+    "argo-compiler 0.1.0",
+    "argo-core 0.1.0",
+    "argo-resolver 0.1.0",
+    "argo-semver 0.1.0",
+    "argo-toml 0.1.0",
 ]

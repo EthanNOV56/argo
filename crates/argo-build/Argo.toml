@@ -1,0 +1,16 @@
+[package]
+name = "argo-build"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+description = "Unified C++23 module DAG planner, incremental build engine, workspace loader, build scripts, test/fuzz runners, and system dependency bridges for Argo"
+
+[build]
+flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type", "-Wdeprecated-copy-dtor"]
+
+[dependencies]
+argo-core = { workspace = true }
+argo-semver = { workspace = true }
+argo-toml = { workspace = true }
+argo-compiler = { workspace = true }
+argo-resolver = { workspace = true }

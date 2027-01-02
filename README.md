@@ -116,32 +116,40 @@ argo doctor
 
 ## Workspace Architecture
 
-Argo dogfoods its own multi-package workspace layout, partitioned into five single-owner crates arranged in a strict acyclic dependency graph:
+Argo dogfoods its own pure virtual multi-package workspace layout (with zero root `src/` or `fuzz/` directories), partitioned into **eight single-owner crates** under `crates/` arranged in a strict acyclic dependency graph:
 
 ```mermaid
 flowchart TD
-    CLI["argo (root binary crate)<br/>src/cli/, src/build/, src/compiler/"]
+    CLI["crates/argo-cli<br/>CLI frontend, scaffolding, completions, argo binary & fuzzers"]
+    TOOLS["crates/argo-tools<br/>fmt, clippy, fix, doc, doctor, ide, irim, deny, tree, bloat, migrate, metadata, catalog, pkg_ops"]
+    BUILD["crates/argo-build<br/>DAG planner, build engine, workspace, build scripts, test/fuzz runners, pkg-config, xrepo"]
+    COMP["crates/argo-compiler<br/>module scanner, P1689R5 scan-deps, Clang/GCC toolchains, compdb"]
     RES["crates/argo-resolver<br/>PubGrub CDCL solver, features, Git & Sparse/Git registries"]
     SEM["crates/argo-semver<br/>SemVer 2.0 parser & disjoint-interval VersionSet algebra"]
     TOML["crates/argo-toml<br/>TOML 1.0 parser, comment-preserving editor, manifests & lockfiles"]
     CORE["crates/argo-core<br/>fs, DAG, thread pool, posix_process, inotify watch, CAS, SHA-256, JSON, UI"]
 
-    CLI --> RES
-    CLI --> TOML
-    CLI --> CORE
+    CLI --> TOOLS
+    TOOLS --> BUILD
+    BUILD --> COMP
+    BUILD --> RES
+    COMP --> CORE
     RES --> SEM
     RES --> TOML
     RES --> CORE
     TOML --> CORE
 ```
 
-| Crate / Layer | Path | Responsibility |
+| Crate | Path | Responsibility |
 | :--- | :--- | :--- |
 | **`argo-core`** | [`crates/argo-core`](crates/argo-core) | Filesystem primitives, DAG & parallel thread pool, POSIX subprocess runner, `inotify` watcher, generic SHA-256 CAS store, SHA-256, JSON, TTY UI, and zero-dep test harness. |
-| **`argo-toml`** | [`crates/argo-toml`](crates/argo-toml) | Practical TOML 1.0 parser, comment-preserving line-span editor, `Argo.toml`, `Argo.lock`, and global config models. |
 | **`argo-semver`** | [`crates/argo-semver`](crates/argo-semver) | SemVer 2.0 version parsing/ordering and canonical disjoint-interval `VersionSet` algebra. |
+| **`argo-toml`** | [`crates/argo-toml`](crates/argo-toml) | Practical TOML 1.0 parser, comment-preserving line-span editor, `Argo.toml`, `Argo.lock`, and global config models. |
+| **`argo-compiler`** | [`crates/argo-compiler`](crates/argo-compiler) | Dual-engine C++23 module scanner, P1689R5 `clang-scan-deps` driver, Clang/GCC toolchains, and `compile_commands.json` generator. |
 | **`argo-resolver`** | [`crates/argo-resolver`](crates/argo-resolver) | PubGrub CDCL dependency solver, additive feature unification, Git source cache, sharded Git Index & Sparse HTTP/File registries. |
-| **`argo` (CLI & Build)** | [`src/`](src) | CLI parser (33 subcommands + plugin dispatch), Clang/GCC toolchains, dual-engine module scanner, unified DAG engine, `build.cpp` / `argo.cc`, fuzz/sanitizer runners, IDE/doc/timings tooling. |
+| **`argo-build`** | [`crates/argo-build`](crates/argo-build) | Unified cross-package DAG planner, incremental Early-Cutoff build engine, `--timings`, workspace loader, `build.cpp` / `argo.cc`, `pkg-config`/`xrepo` bridges, and test/fuzz runners. |
+| **`argo-tools`** | [`crates/argo-tools`](crates/argo-tools) | Developer tooling subcommands: `fmt`, `clippy`, `fix`, `doc`, `doctor`, `ide`, `irim`, `deny`, `tree`, `bloat`, `bench` baselines, `metadata`, `migrate`, built-in library catalog, and `add`/`remove`/`update` package ops. |
+| **`argo-cli`** | [`crates/argo-cli`](crates/argo-cli) | CLI parser (33 subcommands + plugin dispatch), `new`/`init` scaffolding, shell completions, `argo` executable entrypoint, and libFuzzer harnesses (`crates/argo-cli/fuzz/`). |
 
 ### Design Documentation
 

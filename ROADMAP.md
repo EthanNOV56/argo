@@ -25,15 +25,15 @@ Argo's primary production target today is Linux (`x86_64` / `aarch64`) and macOS
 
 ## Toolchain & Platform Expansion Roadmap
 
-Argo's architecture isolates compiler-specific behavior behind the `Toolchain` interface (`src/compiler/toolchain.cppm`) and OS-specific primitives inside `crates/argo-core`. Expansion is structured into three incremental phases designed to be broken directly into engineering workstreams.
+Argo's architecture isolates compiler-specific behavior behind the `Toolchain` interface (`crates/argo-compiler/src/toolchain.cppm`) and OS-specific primitives inside `crates/argo-core`. Expansion is structured into three incremental phases designed to be broken directly into engineering workstreams.
 
 ### Phase 1 — First-Class GCC 15+ Support (Linux)
 
 **Existing Foundation**
-- `src/compiler/gcc_toolchain.cppm` already implements `GccToolchain` for `g++-15` + `libstdc++` (`bits/std.cc`), P1184 `-fmodule-mapper=` module mapping, Early-Cutoff `.gcm` commits, and canonical `-march=native` flag normalization.
+- `crates/argo-compiler/src/gcc_toolchain.cppm` already implements `GccToolchain` for `g++-15` + `libstdc++` (`bits/std.cc`), P1184 `-fmodule-mapper=` module mapping, Early-Cutoff `.gcm` commits, and canonical `-march=native` flag normalization.
 
 **Remaining Work**
-- **Preprocessor-Aware Module Scanning**: Wire GCC's native `-fdeps-format=p1689r5` dependency scanning into the dual-engine scanner (`src/compiler/scan_deps.cppm`) so macro-guarded `import` directives work without requiring `clang-scan-deps`.
+- **Preprocessor-Aware Module Scanning**: Wire GCC's native `-fdeps-format=p1689r5` dependency scanning into the dual-engine scanner (`crates/argo-compiler/src/scan_deps.cppm`) so macro-guarded `import` directives work without requiring `clang-scan-deps`.
 - **Capability Reporting for LLVM-Only vs. GCC-Native Tooling**: Provide clear diagnostics and `argo doctor` capability reporting distinguishing GCC-native sanitizers (`asan`, `ubsan`, `tsan` via `argo irim`) from LLVM-specific tooling (`msan`, libFuzzer `argo fuzz`, `clang-tidy` `argo clippy`, LLVM symbol/size analyzers in `argo bloat`).
 - **LSP / `clangd` Interop**: Establish a clean Clang-compatible `compile_commands.json` fallback story so GCC-primary Linux projects still get accurate `clangd` navigation.
 - **CI Coverage**: Add a full Ubuntu `g++-15` build and test matrix job in GitHub Actions alongside Clang 21.
@@ -69,7 +69,7 @@ Only four POSIX-dependent modules currently sit between Argo and native Windows 
 Once the Phase 2 Windows portability layer is in place, native MSVC support adds a third compiler backend cleanly alongside `ClangToolchain` and `GccToolchain`:
 
 - **Toolchain Implementation & Discovery**
-  - Implement `MsvcToolchain : public Toolchain` (`src/compiler/msvc_toolchain.cppm`).
+  - Implement `MsvcToolchain : public Toolchain` (`crates/argo-compiler/src/msvc_toolchain.cppm`).
   - Discover Visual Studio / Build Tools installations via `vswhere.exe` (locating `cl.exe`, `link.exe`, `lib.exe`, and `VC/Tools/MSVC/<ver>/modules/std.ixx`), importing or caching the target `INCLUDE`, `LIB`, and `PATH` environment without requiring a pre-activated Developer Command Prompt.
 - **Native C++23 Module & Header Dependency Pipeline**
   - **Module Scanning**: Invoke `cl.exe /scanDependencies <file.json>` and feed the resulting P1689R5 JSON directly into Argo's existing P1689R5 module graph builder.

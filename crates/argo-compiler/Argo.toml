@@ -1,0 +1,12 @@
+[package]
+name = "argo-compiler"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+description = "C++23 module scanner, P1689R5 scan-deps driver, Clang/GCC toolchains, and compile_commands.json generator for Argo"
+
+[build]
+flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type", "-Wdeprecated-copy-dtor"]
+
+[dependencies]
+argo-core = { workspace = true }

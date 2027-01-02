@@ -50,9 +50,14 @@ target_link_options(argo_options INTERFACE
     $<$<BOOL:${ARGO_BUILD_FUZZERS}>:-fsanitize=address,undefined>
 )
 
-# Core argo library modules (shared by the `argo` binary and unit tests)
-add_library(argo_core)
-target_sources(argo_core
+# ---------------------------------------------------------------------------
+# Layered 8-crate C++23 module libraries (mirrors the strict acyclic Argo
+# workspace DAG defined across crates/*/Argo.toml)
+# ---------------------------------------------------------------------------
+
+# Layer 0: argo-core (domain-agnostic OS, DAG, pool, CAS, SHA-256, JSON, UI)
+add_library(argo_mod_core STATIC)
+target_sources(argo_mod_core
     PUBLIC FILE_SET CXX_MODULES FILES
         crates/argo-core/src/fs.cppm
         crates/argo-core/src/graph.cppm
@@ -64,54 +69,134 @@ target_sources(argo_core
         crates/argo-core/src/sha256.cppm
         crates/argo-core/src/json.cppm
         crates/argo-core/src/ui.cppm
+)
+target_link_libraries(argo_mod_core PRIVATE argo_options)
+
+# Layer 0: argo-semver (pure SemVer 2.0 & VersionSet algebra)
+add_library(argo_mod_semver STATIC)
+target_sources(argo_mod_semver
+    PUBLIC FILE_SET CXX_MODULES FILES
+        crates/argo-semver/src/semver.cppm
+)
+target_link_libraries(argo_mod_semver PRIVATE argo_options)
+
+# Layer 1: argo-toml (TOML 1.0 parser, manifest, lockfile, global config)
+add_library(argo_mod_toml STATIC)
+target_sources(argo_mod_toml
+    PUBLIC FILE_SET CXX_MODULES FILES
         crates/argo-toml/src/toml.cppm
         crates/argo-toml/src/manifest.cppm
         crates/argo-toml/src/lockfile.cppm
         crates/argo-toml/src/global_config.cppm
-        crates/argo-semver/src/semver.cppm
+)
+target_link_libraries(argo_mod_toml
+    PUBLIC argo_mod_core argo_mod_semver
+    PRIVATE argo_options
+)
+
+# Layer 1: argo-compiler (module scanner, P1689R5 scan-deps, Clang/GCC toolchains, compdb)
+add_library(argo_mod_compiler STATIC)
+target_sources(argo_mod_compiler
+    PUBLIC FILE_SET CXX_MODULES FILES
+        crates/argo-compiler/src/scanner.cppm
+        crates/argo-compiler/src/scan_deps.cppm
+        crates/argo-compiler/src/toolchain.cppm
+        crates/argo-compiler/src/gcc_toolchain.cppm
+        crates/argo-compiler/src/compdb.cppm
+)
+target_link_libraries(argo_mod_compiler
+    PUBLIC argo_mod_core
+    PRIVATE argo_options
+)
+
+# Layer 2: argo-resolver (PubGrub CDCL solver, features, Git & Sparse/Git registries)
+add_library(argo_mod_resolver STATIC)
+target_sources(argo_mod_resolver
+    PUBLIC FILE_SET CXX_MODULES FILES
         crates/argo-resolver/src/pubgrub.cppm
         crates/argo-resolver/src/git_source.cppm
         crates/argo-resolver/src/registry.cppm
         crates/argo-resolver/src/sparse_registry.cppm
         crates/argo-resolver/src/features.cppm
         crates/argo-resolver/src/resolver.cppm
-        src/compiler/scanner.cppm
-        src/compiler/scan_deps.cppm
-        src/compiler/toolchain.cppm
-        src/compiler/gcc_toolchain.cppm
-        src/compiler/compdb.cppm
-        src/build/plan.cppm
-        src/build/engine.cppm
-        src/build/fmt.cppm
-        src/build/pkg_config.cppm
-        src/build/xrepo.cppm
-        src/build/catalog.cppm
-        src/build/clippy.cppm
-        src/build/tree.cppm
-        src/build/workspace.cppm
-        src/build/pkg_ops.cppm
-        src/build/build_script.cppm
-        src/build/deny.cppm
-        src/build/irim.cppm
-        src/build/doctor.cppm
-        src/build/ide.cppm
-        src/build/fix.cppm
-        src/build/timings.cppm
-        src/build/cc_helper.cppm
-        src/build/doc.cppm
-        src/build/ops.cppm
-        src/build/test_runner.cppm
-        src/build/fuzz.cppm
-        src/build/metadata.cppm
-        src/build/bench_baseline.cppm
-        src/build/bloat.cppm
-        src/build/migrate.cppm
-        src/build/build.cppm
-        src/cli/scaffold.cppm
-        src/cli/completions.cppm
-        src/cli/cli.cppm
 )
-target_link_libraries(argo_core PRIVATE argo_options)
+target_link_libraries(argo_mod_resolver
+    PUBLIC argo_mod_core argo_mod_toml argo_mod_semver
+    PRIVATE argo_options
+)
+
+# Layer 3: argo-build (DAG planner, incremental engine, workspace, build scripts, test/fuzz runners)
+add_library(argo_mod_build STATIC)
+target_sources(argo_mod_build
+    PUBLIC FILE_SET CXX_MODULES FILES
+        crates/argo-build/src/plan.cppm
+        crates/argo-build/src/timings.cppm
+        crates/argo-build/src/engine.cppm
+        crates/argo-build/src/workspace.cppm
+        crates/argo-build/src/build_script.cppm
+        crates/argo-build/src/pkg_config.cppm
+        crates/argo-build/src/xrepo.cppm
+        crates/argo-build/src/ops.cppm
+        crates/argo-build/src/test_runner.cppm
+        crates/argo-build/src/fuzz.cppm
+        crates/argo-build/src/cc_helper.cppm
+)
+target_link_libraries(argo_mod_build
+    PUBLIC argo_mod_core argo_mod_semver argo_mod_toml argo_mod_compiler argo_mod_resolver
+    PRIVATE argo_options
+)
+
+# Layer 4: argo-tools (subcommand tooling: lint, audit, ide, pkg, and top-level build facade)
+add_library(argo_mod_tools STATIC)
+target_sources(argo_mod_tools
+    PUBLIC FILE_SET CXX_MODULES FILES
+        crates/argo-tools/src/lint/fmt.cppm
+        crates/argo-tools/src/lint/clippy.cppm
+        crates/argo-tools/src/lint/fix.cppm
+        crates/argo-tools/src/audit/deny.cppm
+        crates/argo-tools/src/audit/irim.cppm
+        crates/argo-tools/src/audit/bloat.cppm
+        crates/argo-tools/src/audit/bench_baseline.cppm
+        crates/argo-tools/src/audit/doctor.cppm
+        crates/argo-tools/src/ide/ide.cppm
+        crates/argo-tools/src/ide/doc.cppm
+        crates/argo-tools/src/pkg/catalog.cppm
+        crates/argo-tools/src/pkg/pkg_ops.cppm
+        crates/argo-tools/src/pkg/metadata.cppm
+        crates/argo-tools/src/pkg/tree.cppm
+        crates/argo-tools/src/pkg/migrate.cppm
+        crates/argo-tools/src/build.cppm
+)
+target_link_libraries(argo_mod_tools
+    PUBLIC argo_mod_core argo_mod_semver argo_mod_toml argo_mod_compiler argo_mod_resolver argo_mod_build
+    PRIVATE argo_options
+)
+
+# Layer 5: argo-cli (CLI frontend, scaffolding, shell completions)
+add_library(argo_mod_cli STATIC)
+target_sources(argo_mod_cli
+    PUBLIC FILE_SET CXX_MODULES FILES
+        crates/argo-cli/src/scaffold.cppm
+        crates/argo-cli/src/completions.cppm
+        crates/argo-cli/src/cli.cppm
+)
+target_link_libraries(argo_mod_cli
+    PUBLIC argo_mod_core argo_mod_toml argo_mod_compiler argo_mod_tools
+    PRIVATE argo_options
+)
+
+# Umbrella INTERFACE target (links all 8 layered crates for the `argo` binary, tests, and fuzzers)
+add_library(argo_core INTERFACE)
+target_link_libraries(argo_core INTERFACE
+    argo_mod_core
+    argo_mod_semver
+    argo_mod_toml
+    argo_mod_compiler
+    argo_mod_resolver
+    argo_mod_build
+    argo_mod_tools
+    argo_mod_cli
+)
 
 # Minimal stdlib-only test harness module
 add_library(argo_test)
@@ -122,7 +207,7 @@ target_sources(argo_test
 target_link_libraries(argo_test PRIVATE argo_options)
 
 # Main executable
-add_executable(argo src/main.cpp)
+add_executable(argo crates/argo-cli/src/main.cpp)
 target_link_libraries(argo PRIVATE argo_core argo_options)
 if(ARGO_STATIC_LIBCXX)
     find_file(_argo_libcxx_a NAMES libc++.a
@@ -219,7 +304,7 @@ if(ARGO_BUILD_FUZZERS)
         fuzz_parsers
     )
     foreach(fuzz_name IN LISTS ARGO_FUZZ_TARGETS)
-        add_executable(${fuzz_name} fuzz/${fuzz_name}.cpp)
+        add_executable(${fuzz_name} crates/argo-cli/fuzz/${fuzz_name}.cpp)
         target_link_libraries(${fuzz_name} PRIVATE argo_core argo_options)
         target_link_options(${fuzz_name} PRIVATE -fuse-ld=lld -fsanitize=fuzzer,address,undefined -Wl,-lstdc++)
     endforeach()

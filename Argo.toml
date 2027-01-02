@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*"]
+default-members = ["crates/argo-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,16 +13,9 @@ argo-core = { path = "crates/argo-core" }
 argo-toml = { path = "crates/argo-toml" }
 argo-semver = { path = "crates/argo-semver" }
 argo-resolver = { path = "crates/argo-resolver" }
-
-[package]
-name = "argo"
-version = { workspace = true }
-edition = { workspace = true }
-license = { workspace = true }
-description = { workspace = true }
-
-[build]
-flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type", "-Wdeprecated-copy-dtor"]
+argo-compiler = { path = "crates/argo-compiler" }
+argo-build = { path = "crates/argo-build" }
+argo-tools = { path = "crates/argo-tools" }
 
 [profile.dev]
 opt_level = 0
@@ -31,9 +25,3 @@ flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
 [profile.release]
 opt_level = 3
 debug = false
-
-[dependencies]
-argo-core = { workspace = true }
-argo-toml = { workspace = true }
-argo-semver = { workspace = true }
-argo-resolver = { workspace = true }
