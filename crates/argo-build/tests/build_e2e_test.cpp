@@ -351,9 +351,9 @@ int main() {
                     ctx.expect_eq(sdk_test->failed, 0, "sdk_test had 0 failures");
                 }
 
-                // Enable `rpath = true` in [build]: on POSIX verify direct binary execution
-                // with empty LD_LIBRARY_PATH; on Windows verify rpath is cleanly ignored without
-                // emitting broken -Wl,-rpath flags.
+                // Enable `rpath = true` in [build]: verify direct standalone binary execution
+                // with a clean loader search path (empty `PATH` on Windows via staged DLLs,
+                // empty `LD_LIBRARY_PATH` on POSIX via `-Wl,-rpath`).
                 ctx.expect(
                     argo::fs::write_text_file(
                         sdk_app / "Argo.toml",
@@ -378,10 +378,18 @@ int main() {
                                           rpath_built.error()));
                 if (rpath_built && rpath_built->executable) {
                     if (is_win_runtime) {
-                        const auto rpath_run = argo::build::run_project(
-                            sdk_app, BuildProfile::Debug, empty_run_args, real_tc, real_runner);
-                        ctx.expect(rpath_run.has_value() && *rpath_run == 0,
-                                   "Windows rpath=true build & run succeeds via PATH injection");
+                        const auto staged_sdk =
+                            rpath_built->executable->parent_path() / "custom_sdk.dll";
+                        ctx.expect(argo::fs::exists(staged_sdk).value_or(false),
+                                   "Windows rpath=true staged custom_sdk.dll next to sdk_app.exe");
+                        argo::process::CommandSpec direct_spec;
+                        direct_spec.args = {rpath_built->executable->string()};
+                        direct_spec.env_overrides = {{"PATH", ""}};
+                        direct_spec.capture_output = true;
+                        const auto direct_res = real_runner.run(direct_spec);
+                        ctx.expect(direct_res.has_value() && direct_res->exit_code == 0,
+                                   "Windows direct binary execution succeeds with rpath = true "
+                                   "and empty PATH");
                     } else {
                         argo::process::CommandSpec direct_spec;
                         direct_spec.args = {rpath_built->executable->string()};
@@ -642,16 +650,21 @@ int main() {
                 ctx.expect(argo::fs::last_write_time(core_obj) == core_obj_mtime,
                            "building ws-cli reused ws-core cached object without recompiling");
 
-                // 8c. Run ws-cli to verify transitive runtime library propagation (PATH on Windows,
-                //     rpath with empty LD_LIBRARY_PATH on POSIX)
+                // 8c. Run ws-cli directly to verify transitive rpath propagation (staged DLL +
+                //     empty PATH on Windows; embedded rpath + empty LD_LIBRARY_PATH on POSIX)
                 if (cli_built && cli_built->executable) {
                     if (is_win_runtime) {
-                        const std::vector<std::string> no_ws_args;
-                        const auto ws_run_rc = argo::build::run_project(
-                            cli_dir, BuildProfile::Debug, no_ws_args, real_tc, ws_runner, 2, "",
-                            ws_exec);
-                        ctx.expect(ws_run_rc.has_value() && *ws_run_rc == 0,
-                                   "ws-cli executes with transitive DLL PATH from ws-mid");
+                        const auto staged_ext =
+                            cli_built->executable->parent_path() / "ext_native.dll";
+                        ctx.expect(argo::fs::exists(staged_ext).value_or(false),
+                                   "ws-cli staged transitive ext_native.dll from ws-mid rpath=true");
+                        argo::process::CommandSpec direct_cli;
+                        direct_cli.args = {cli_built->executable->string()};
+                        direct_cli.env_overrides = {{"PATH", ""}};
+                        direct_cli.capture_output = true;
+                        const auto direct_res = ws_runner.run(direct_cli);
+                        ctx.expect(direct_res.has_value() && direct_res->exit_code == 0,
+                                   "ws-cli executes directly with empty PATH via staged DLL");
                     } else {
                         argo::process::CommandSpec direct_cli;
                         direct_cli.args = {cli_built->executable->string()};
@@ -695,6 +708,301 @@ int main() {
                         ctx.expect(first != std::string::npos && second == std::string::npos,
                                    "merged compdb deduplicates shared dependency sources");
                     }
+                }
+            }
+
+            // 9. Issue #16 Windows E2E: 2-crate workspace (`my-lib` staticlib with
+            //    `[target.'cfg(windows)'.build] rpath = true` + `my-app` depending on `my-lib`),
+            //    staging third-party DLLs alongside main binaries, examples, tests, and installed
+            //    binaries for standalone execution with a clean `PATH`, plus incremental skip &
+            //    `rpath = false` negative control.
+            if (is_win_runtime) {
+                const auto i16_ws = tmp->path() / "issue16_win_rpath_ws";
+                const auto vendor_inc = i16_ws / "vendor" / "include";
+                const auto vendor_bin = i16_ws / "vendor" / "bin";
+                const auto lib_dir = i16_ws / "crates" / "my-lib";
+                const auto app_dir = i16_ws / "crates" / "my-app";
+                const auto no_rpath_dir = i16_ws / "crates" / "no-rpath-app";
+
+                ctx.expect(argo::fs::create_directories(vendor_inc).has_value(),
+                           "i16 mkdir vendor/include");
+                ctx.expect(argo::fs::create_directories(vendor_bin).has_value(),
+                           "i16 mkdir vendor/bin");
+                ctx.expect(argo::fs::create_directories(lib_dir / "include").has_value(),
+                           "i16 mkdir my-lib/include");
+                ctx.expect(argo::fs::create_directories(lib_dir / "src").has_value(),
+                           "i16 mkdir my-lib/src");
+                ctx.expect(argo::fs::create_directories(app_dir / "src").has_value(),
+                           "i16 mkdir my-app/src");
+                ctx.expect(argo::fs::create_directories(app_dir / "examples").has_value(),
+                           "i16 mkdir my-app/examples");
+                ctx.expect(argo::fs::create_directories(app_dir / "tests").has_value(),
+                           "i16 mkdir my-app/tests");
+                ctx.expect(argo::fs::create_directories(no_rpath_dir / "src").has_value(),
+                           "i16 mkdir no-rpath-app/src");
+
+                // Compile a real third-party `my_vendor_lib.dll` + `my_vendor_lib.lib` into
+                // `vendor/bin/` (and drop an unrelated `.dll` beside it to verify selective copy).
+                ctx.expect(argo::fs::write_text_file(
+                               vendor_inc / "my_vendor_lib.h",
+                               "#pragma once\n"
+                               "#ifdef BUILD_MY_VENDOR_LIB\n"
+                               "#define MY_VENDOR_API __declspec(dllexport)\n"
+                               "#else\n"
+                               "#define MY_VENDOR_API __declspec(dllimport)\n"
+                               "#endif\n"
+                               "extern \"C\" MY_VENDOR_API int my_vendor_answer(int base);\n")
+                               .has_value(),
+                           "i16 write my_vendor_lib.h");
+                const auto vendor_src = i16_ws / "vendor" / "my_vendor_lib.cpp";
+                ctx.expect(argo::fs::write_text_file(
+                               vendor_src,
+                               "#define BUILD_MY_VENDOR_LIB\n"
+                               "#include \"include/my_vendor_lib.h\"\n"
+                               "extern \"C\" MY_VENDOR_API int my_vendor_answer(int base) { "
+                               "return base + 16; }\n")
+                               .has_value(),
+                           "i16 write my_vendor_lib.cpp");
+
+                const auto vendor_obj = vendor_bin / ("my_vendor_lib" + obj_ext);
+                const auto vendor_dll = vendor_bin / "my_vendor_lib.dll";
+                auto v_opts = argo::toolchain::CompileOptions::for_profile(BuildProfile::Release);
+                v_opts.cxx_standard = "c++17";
+                v_opts.pic = true;
+                const auto v_comp =
+                    real_tc.compile_source(vendor_src, vendor_obj, {}, v_opts, real_runner);
+                ctx.expect(v_comp.has_value(),
+                           v_comp ? "i16 compile my_vendor_lib"
+                                  : ("i16 compile my_vendor_lib failed: " + v_comp.error()));
+                const std::array<std::filesystem::path, 1> v_objs{vendor_obj};
+                const auto v_link =
+                    real_tc.link_shared_lib(v_objs, vendor_dll, v_opts, real_runner);
+                ctx.expect(v_link.has_value(),
+                           v_link ? "i16 link my_vendor_lib.dll"
+                                  : ("i16 link my_vendor_lib.dll failed: " + v_link.error()));
+                ctx.expect(argo::fs::exists(vendor_bin / "my_vendor_lib.lib").value_or(false),
+                           "i16 my_vendor_lib.lib import library generated");
+                ctx.expect(argo::fs::write_text_file(vendor_bin / "unrelated_extra.dll", "NOPE")
+                               .has_value(),
+                           "i16 write unrelated_extra.dll");
+
+                // Workspace root manifest
+                ctx.expect(argo::fs::write_text_file(
+                               i16_ws / "Argo.toml",
+                               "[workspace]\n"
+                               "members = [\"crates/my-lib\", \"crates/my-app\", "
+                               "\"crates/no-rpath-app\"]\n"
+                               "default-members = [\"crates/my-app\"]\n")
+                               .has_value(),
+                           "i16 write workspace Argo.toml");
+
+                // my-lib: staticlib with `[target.'cfg(windows)'.build] rpath = true`
+                ctx.expect(argo::fs::write_text_file(
+                               lib_dir / "Argo.toml",
+                               "[package]\n"
+                               "name = \"my-lib\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[lib]\n"
+                               "crate-type = [\"staticlib\"]\n\n"
+                               "[target.'cfg(windows)'.build]\n"
+                               "include_dirs = [\"include\", \"../../vendor/include\"]\n"
+                               "link_search = [\"../../vendor/bin\"]\n"
+                               "link_libs = [\"my_vendor_lib\"]\n"
+                               "rpath = true\n")
+                               .has_value(),
+                           "i16 write my-lib/Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               lib_dir / "include" / "my_lib.hpp",
+                               "#pragma once\nint my_lib_compute(int x);\n")
+                               .has_value(),
+                           "i16 write my-lib/include/my_lib.hpp");
+                ctx.expect(argo::fs::write_text_file(
+                               lib_dir / "src" / "lib.cpp",
+                               "#include \"my_lib.hpp\"\n"
+                               "#include \"my_vendor_lib.h\"\n"
+                               "int my_lib_compute(int x) { return my_vendor_answer(x); }\n")
+                               .has_value(),
+                           "i16 write my-lib/src/lib.cpp");
+
+                // my-app: depends on my-lib, has main bin + example + integration test
+                ctx.expect(argo::fs::write_text_file(
+                               app_dir / "Argo.toml",
+                               "[package]\n"
+                               "name = \"my-app\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[dependencies]\n"
+                               "my-lib = { path = \"../my-lib\" }\n")
+                               .has_value(),
+                           "i16 write my-app/Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               app_dir / "src" / "main.cpp",
+                               "#include \"my_lib.hpp\"\n"
+                               "int main() { return my_lib_compute(26) == 42 ? 0 : 1; }\n")
+                               .has_value(),
+                           "i16 write my-app/src/main.cpp");
+                ctx.expect(argo::fs::write_text_file(
+                               app_dir / "examples" / "vendor_example.cpp",
+                               "#include \"my_lib.hpp\"\n"
+                               "int main() { return my_lib_compute(10) == 26 ? 0 : 2; }\n")
+                               .has_value(),
+                           "i16 write my-app/examples/vendor_example.cpp");
+                ctx.expect(argo::fs::write_text_file(
+                               app_dir / "tests" / "vendor_test.cpp",
+                               "#include \"my_lib.hpp\"\n"
+                               "int main() { return my_lib_compute(1) == 17 ? 0 : 3; }\n")
+                               .has_value(),
+                           "i16 write my-app/tests/vendor_test.cpp");
+
+                argo::build::BuildExecOptions i16_exec;
+                i16_exec.target_root_override = i16_ws / "target";
+                i16_exec.lockfile_dir = i16_ws;
+                i16_exec.write_lockfile = false;
+                i16_exec.build_examples = true;
+
+                // 9a. Build Release binary + example and verify DLL staging + direct execution
+                //     with a clean PATH (NOT via argo run!)
+                const auto i16_built = argo::build::build_project(
+                    app_dir, BuildProfile::Release, real_tc, real_runner, 2, i16_exec);
+                ctx.expect(i16_built.has_value() && i16_built->executable.has_value(),
+                           i16_built ? "i16 build my-app (Release) succeeds"
+                                     : ("i16 build my-app failed: " + i16_built.error()));
+                if (i16_built && i16_built->executable) {
+                    const auto release_dir = i16_built->executable->parent_path();
+                    const auto staged_dll = release_dir / "my_vendor_lib.dll";
+                    ctx.expect(argo::fs::exists(staged_dll).value_or(false),
+                               "i16 my_vendor_lib.dll staged next to my-app.exe in target/release");
+                    ctx.expect(!argo::fs::exists(release_dir / "unrelated_extra.dll")
+                                    .value_or(false),
+                               "i16 unrelated_extra.dll NOT staged into target/release");
+
+                    argo::process::CommandSpec direct_app;
+                    direct_app.args = {i16_built->executable->string()};
+                    direct_app.env_overrides = {{"PATH", ""}};
+                    direct_app.capture_output = true;
+                    const auto app_res = real_runner.run(direct_app);
+                    ctx.expect(app_res.has_value() && app_res->exit_code == 0,
+                               "i16 standalone my-app.exe exits 0 with clean PATH (not "
+                               "0xC0000135)");
+
+                    // Example binary staged & runnable standalone with clean PATH
+                    const auto ex_it = i16_built->examples.find("vendor_example");
+                    ctx.expect(ex_it != i16_built->examples.end(), "i16 vendor_example built");
+                    if (ex_it != i16_built->examples.end()) {
+                        ctx.expect(
+                            argo::fs::exists(ex_it->second.parent_path() / "my_vendor_lib.dll")
+                                .value_or(false),
+                            "i16 my_vendor_lib.dll staged next to vendor_example.exe");
+                        argo::process::CommandSpec direct_ex;
+                        direct_ex.args = {ex_it->second.string()};
+                        direct_ex.env_overrides = {{"PATH", ""}};
+                        direct_ex.capture_output = true;
+                        const auto ex_res = real_runner.run(direct_ex);
+                        ctx.expect(ex_res.has_value() && ex_res->exit_code == 0,
+                                   "i16 standalone vendor_example.exe exits 0 with clean PATH");
+                    }
+
+                    // 9b. Incremental rebuild does NOT re-copy unchanged DLL or invoke compiler
+                    using namespace std::chrono_literals;
+                    const auto staged_mtime_before = argo::fs::last_write_time(staged_dll);
+                    FakeProcessRunner i16_noop;
+                    const auto i16_second = argo::build::build_project(
+                        app_dir, BuildProfile::Release, real_tc, i16_noop, 2, i16_exec);
+                    ctx.expect(i16_second.has_value() && !i16_second->rebuilt,
+                               "i16 incremental no-op build reports rebuilt == false");
+                    ctx.expect_eq(i16_noop.recorded.size(), std::size_t{0},
+                                  "i16 incremental no-op build invokes 0 commands");
+                    ctx.expect(argo::fs::last_write_time(staged_dll) == staged_mtime_before,
+                               "i16 incremental rebuild preserves staged DLL mtime");
+                }
+
+                // 9c. Test binary staged & runnable standalone with clean PATH
+                argo::build::BuildExecOptions i16_test_exec = i16_exec;
+                i16_test_exec.build_examples = false;
+                const auto test_exes = argo::build::build_test_targets(
+                    app_dir, BuildProfile::Release, "", real_tc, real_runner, 2, i16_test_exec);
+                ctx.expect(test_exes.has_value() && test_exes->size() == 1,
+                           test_exes ? "i16 build_test_targets succeeds"
+                                     : ("i16 build_test_targets failed: " + test_exes.error()));
+                if (test_exes && !test_exes->empty()) {
+                    const auto& test_exe = test_exes->front();
+                    ctx.expect(argo::fs::exists(test_exe.parent_path() / "my_vendor_lib.dll")
+                                   .value_or(false),
+                               "i16 my_vendor_lib.dll staged next to standalone test exe");
+                    argo::process::CommandSpec direct_test;
+                    direct_test.args = {test_exe.string()};
+                    direct_test.env_overrides = {{"PATH", ""}};
+                    direct_test.capture_output = true;
+                    const auto test_res = real_runner.run(direct_test);
+                    ctx.expect(test_res.has_value() && test_res->exit_code == 0,
+                               "i16 standalone vendor_test.exe exits 0 with clean PATH");
+                }
+
+                // 9d. install_project stages DLL alongside installed binary in <prefix>/bin
+                const auto i16_prefix = i16_ws / "install_prefix";
+                const auto i16_installed = argo::build::install_project(
+                    app_dir, i16_prefix, "", real_tc, real_runner, 2);
+                ctx.expect(i16_installed.has_value() && i16_installed->size() == 1,
+                           i16_installed
+                               ? "i16 install_project succeeds"
+                               : ("i16 install_project failed: " + i16_installed.error()));
+                if (i16_installed && !i16_installed->empty()) {
+                    ctx.expect(argo::fs::exists(i16_prefix / "bin" / "my_vendor_lib.dll")
+                                   .value_or(false),
+                               "i16 install_project staged my_vendor_lib.dll in <prefix>/bin");
+                    argo::process::CommandSpec direct_inst;
+                    direct_inst.args = {i16_installed->front().string()};
+                    direct_inst.env_overrides = {{"PATH", ""}};
+                    direct_inst.capture_output = true;
+                    const auto inst_res = real_runner.run(direct_inst);
+                    ctx.expect(inst_res.has_value() && inst_res->exit_code == 0,
+                               "i16 installed my-app.exe exits 0 with clean PATH");
+                }
+
+                // 9e. Negative control: when `rpath = false`, DLL is NOT staged and direct
+                //     execution with clean PATH fails with STATUS_DLL_NOT_FOUND (-1073741515).
+                ctx.expect(argo::fs::write_text_file(
+                               no_rpath_dir / "Argo.toml",
+                               "[package]\n"
+                               "name = \"no-rpath-app\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[target.'cfg(windows)'.build]\n"
+                               "include_dirs = [\"../../vendor/include\"]\n"
+                               "link_search = [\"../../vendor/bin\"]\n"
+                               "link_libs = [\"my_vendor_lib\"]\n"
+                               "rpath = false\n")
+                               .has_value(),
+                           "i16 write no-rpath-app/Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               no_rpath_dir / "src" / "main.cpp",
+                               "#include \"my_vendor_lib.h\"\n"
+                               "int main() { return my_vendor_answer(26) == 42 ? 0 : 1; }\n")
+                               .has_value(),
+                           "i16 write no-rpath-app/src/main.cpp");
+
+                argo::build::BuildExecOptions no_rpath_exec;
+                no_rpath_exec.target_root_override = no_rpath_dir / "target";
+                no_rpath_exec.write_lockfile = false;
+                const auto no_rpath_built = argo::build::build_project(
+                    no_rpath_dir, BuildProfile::Release, real_tc, real_runner, 2, no_rpath_exec);
+                ctx.expect(no_rpath_built.has_value() && no_rpath_built->executable.has_value(),
+                           no_rpath_built
+                               ? "i16 build no-rpath-app succeeds"
+                               : ("i16 build no-rpath-app failed: " + no_rpath_built.error()));
+                if (no_rpath_built && no_rpath_built->executable) {
+                    const auto no_rpath_dll =
+                        no_rpath_built->executable->parent_path() / "my_vendor_lib.dll";
+                    ctx.expect(!argo::fs::exists(no_rpath_dll).value_or(false),
+                               "i16 rpath=false does NOT stage my_vendor_lib.dll");
+                    argo::process::CommandSpec direct_fail;
+                    direct_fail.args = {no_rpath_built->executable->string()};
+                    direct_fail.env_overrides = {{"PATH", ""}};
+                    direct_fail.capture_output = true;
+                    const auto fail_res = real_runner.run(direct_fail);
+                    ctx.expect(fail_res.has_value() && fail_res->exit_code != 0,
+                               "i16 rpath=false binary fails under clean PATH (DLL missing)");
                 }
             }
         }

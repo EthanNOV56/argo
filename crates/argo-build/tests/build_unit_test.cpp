@@ -569,6 +569,208 @@ int main() {
             ctx.expect_eq(msvc_ws_fake.recorded.size(), std::size_t{0},
                           "generate_workspace_compdb with MsvcToolchain invokes 0 BMI compilations");
         }
+
+        // Issue #16: stage_windows_rpath_dlls matching, precedence, incremental skip, and
+        // transitive Windows rpath = true propagation
+        {
+            const auto stage_root = tmp->path() / "rpath_stage_unit";
+            const auto dir_pri = stage_root / "vendor_pri";
+            const auto dir_sec = stage_root / "vendor_sec";
+            const auto out_dir = stage_root / "out";
+            ctx.expect(argo::fs::create_directories(dir_pri).has_value(), "mkdir vendor_pri");
+            ctx.expect(argo::fs::create_directories(dir_sec).has_value(), "mkdir vendor_sec");
+            ctx.expect(argo::fs::create_directories(out_dir).has_value(), "mkdir out");
+
+            ctx.expect(argo::fs::write_text_file(dir_pri / "my_vendor_lib.dll", "PRI-V1")
+                           .has_value(),
+                       "write pri my_vendor_lib.dll");
+            ctx.expect(argo::fs::write_text_file(dir_sec / "my_vendor_lib.dll", "SEC-OLD")
+                           .has_value(),
+                       "write sec my_vendor_lib.dll");
+            ctx.expect(argo::fs::write_text_file(dir_pri / "libgnu_named.dll", "GNU-DLL")
+                           .has_value(),
+                       "write libgnu_named.dll");
+            ctx.expect(argo::fs::write_text_file(dir_pri / "MixedCase.DLL", "MIXED-DLL")
+                           .has_value(),
+                       "write MixedCase.DLL");
+            ctx.expect(argo::fs::write_text_file(dir_pri / "from_lib.dll", "FROM-LIB")
+                           .has_value(),
+                       "write from_lib.dll");
+            ctx.expect(argo::fs::write_text_file(dir_pri / "direct_one.dll", "DIRECT-DLL")
+                           .has_value(),
+                       "write direct_one.dll");
+            ctx.expect(argo::fs::write_text_file(dir_pri / "static_only.dll", "STATIC-SKIP")
+                           .has_value(),
+                       "write static_only.dll");
+            ctx.expect(argo::fs::write_text_file(dir_pri / "unrelated.dll", "UNRELATED")
+                           .has_value(),
+                       "write unrelated.dll");
+
+            // Mark direct_one.dll read-only to ensure staging handles read-only sources cleanly.
+            {
+                std::error_code perm_ec;
+                std::filesystem::permissions(dir_pri / "direct_one.dll",
+                                             std::filesystem::perms::owner_write,
+                                             std::filesystem::perm_options::remove, perm_ec);
+            }
+
+            const std::vector<std::string> rpath_dirs = {
+                "/LIBPATH:" + dir_pri.string(),
+                dir_sec.string(),
+                "C:\\Windows\\System32",
+            };
+            const std::vector<std::string> links = {
+                "dylib=my_vendor_lib",
+                "gnu_named",
+                "mixedcase",
+                "from_lib.lib",
+                (dir_pri / "direct_one.dll").string(),
+                "static=static_only",
+                "/DEBUG",
+                "kernel32",
+            };
+
+            const auto staged1 = argo::build::stage_windows_rpath_dlls(rpath_dirs, links, out_dir);
+            ctx.expect(staged1.has_value(),
+                       staged1 ? "stage_windows_rpath_dlls succeeds"
+                               : ("stage_windows_rpath_dlls failed: " + staged1.error()));
+            if (staged1) {
+                ctx.expect_eq(staged1->size(), std::size_t{5},
+                              "staged exactly 5 matching DLLs (skips static= and unrelated)");
+            }
+            const auto pri_content = argo::fs::read_text_file(out_dir / "my_vendor_lib.dll");
+            ctx.expect(pri_content.has_value() && *pri_content == "PRI-V1",
+                       "first rpath link_dir wins on duplicate DLL filename");
+            ctx.expect(argo::fs::exists(out_dir / "libgnu_named.dll").value_or(false),
+                       "MinGW/GNU lib<name>.dll matched for bare <name>");
+            ctx.expect(argo::fs::exists(out_dir / "MixedCase.DLL").value_or(false),
+                       "case-insensitive match preserves on-disk DLL filename casing");
+            ctx.expect(argo::fs::exists(out_dir / "from_lib.dll").value_or(false),
+                       "<name>.lib link entry resolves <name>.dll");
+            ctx.expect(argo::fs::exists(out_dir / "direct_one.dll").value_or(false),
+                       "direct .dll path staged even when source is read-only");
+            ctx.expect(!argo::fs::exists(out_dir / "static_only.dll").value_or(false),
+                       "static=<name> does NOT stage <name>.dll");
+            ctx.expect(!argo::fs::exists(out_dir / "unrelated.dll").value_or(false),
+                       "unrelated DLLs in link_search dir are NOT staged");
+
+            // Restore writable permission on source so TempDir cleanup always succeeds.
+            {
+                std::error_code perm_ec;
+                std::filesystem::permissions(dir_pri / "direct_one.dll",
+                                             std::filesystem::perms::owner_write,
+                                             std::filesystem::perm_options::add, perm_ec);
+            }
+
+            // Incremental skip: unchanged DLL preserves destination mtime
+            using namespace std::chrono_literals;
+            const auto staged_vendor = out_dir / "my_vendor_lib.dll";
+            const auto src_vendor = dir_pri / "my_vendor_lib.dll";
+            const auto now_ft = std::filesystem::file_time_type::clock::now();
+            {
+                std::error_code ec;
+                std::filesystem::last_write_time(src_vendor, now_ft - 10s, ec);
+                std::filesystem::last_write_time(staged_vendor, now_ft - 5s, ec);
+            }
+            const auto mtime_before = argo::fs::last_write_time(staged_vendor);
+            const auto staged2 = argo::build::stage_windows_rpath_dlls(rpath_dirs, links, out_dir);
+            ctx.expect(staged2.has_value(), "second incremental stage_windows_rpath_dlls succeeds");
+            ctx.expect(argo::fs::last_write_time(staged_vendor) == mtime_before,
+                       "incremental staging skips re-copying unchanged DLL (mtime preserved)");
+
+            // Updating source DLL updates staged destination
+            ctx.expect(argo::fs::write_text_file(src_vendor, "PRI-V2-UPDATED").has_value(),
+                       "update source my_vendor_lib.dll");
+            const auto staged3 = argo::build::stage_windows_rpath_dlls(rpath_dirs, links, out_dir);
+            ctx.expect(staged3.has_value(), "stage_windows_rpath_dlls updates modified DLL");
+            const auto updated_content = argo::fs::read_text_file(staged_vendor);
+            ctx.expect(updated_content.has_value() && *updated_content == "PRI-V2-UPDATED",
+                       "modified source DLL content propagated to staged destination");
+
+            // Mock MsvcToolchain workspace build: transitive `rpath = true` stages DLL while
+            // `rpath = false` does NOT stage DLL.
+            argo::toolchain::MsvcConfig msvc_cfg;
+            msvc_cfg.compiler = R"(C:\VS\bin\cl.exe)";
+            msvc_cfg.linker = R"(C:\VS\bin\link.exe)";
+            msvc_cfg.archiver = R"(C:\VS\bin\lib.exe)";
+            msvc_cfg.std_ixx = R"(C:\VS\modules\std.ixx)";
+            msvc_cfg.msvc_version = "14.50.35717";
+            const argo::toolchain::MsvcToolchain msvc_tc(msvc_cfg);
+
+            const auto ws_mock = stage_root / "msvc_rpath_ws";
+            const auto lib_dir = ws_mock / "my-lib";
+            const auto app_dir = ws_mock / "my-app";
+            const auto vendor_bin = ws_mock / "vendor" / "bin";
+            ctx.expect(argo::fs::create_directories(lib_dir / "src").has_value(), "mkdir my-lib");
+            ctx.expect(argo::fs::create_directories(app_dir / "src").has_value(), "mkdir my-app");
+            ctx.expect(argo::fs::create_directories(vendor_bin).has_value(), "mkdir vendor/bin");
+            ctx.expect(argo::fs::write_text_file(vendor_bin / "vendor_dep.dll", "FAKE-DLL")
+                           .has_value(),
+                       "write fake vendor_dep.dll");
+            ctx.expect(argo::fs::write_text_file(vendor_bin / "ignore_me.dll", "IGNORE")
+                           .has_value(),
+                       "write fake ignore_me.dll");
+            ctx.expect(argo::fs::write_text_file(lib_dir / "src" / "lib.cpp",
+                                                 "int lib_fn() { return 1; }\n")
+                           .has_value(),
+                       "write my-lib/src/lib.cpp");
+            ctx.expect(argo::fs::write_text_file(app_dir / "src" / "main.cpp",
+                                                 "int lib_fn();\nint main() { return lib_fn(); }\n")
+                           .has_value(),
+                       "write my-app/src/main.cpp");
+            ctx.expect(argo::fs::write_text_file(
+                           app_dir / "Argo.toml",
+                           "[package]\nname = \"my-app\"\nversion = \"0.1.0\"\nedition = \"17\"\n\n"
+                           "[dependencies]\nmy-lib = { path = \"../my-lib\" }\n")
+                           .has_value(),
+                       "write my-app/Argo.toml");
+
+            // First with rpath = false: DLL must NOT be staged
+            ctx.expect(argo::fs::write_text_file(
+                           lib_dir / "Argo.toml",
+                           "[package]\nname = \"my-lib\"\nversion = \"0.1.0\"\nedition = \"17\"\n\n"
+                           "[build]\nlink_search = [\"../vendor/bin\"]\n"
+                           "link_libs = [\"vendor_dep\"]\nrpath = false\n")
+                           .has_value(),
+                       "write my-lib/Argo.toml (rpath = false)");
+            FakeProcessRunner msvc_fake_off;
+            const auto off_res =
+                argo::build::build_project(app_dir, BuildProfile::Debug, msvc_tc, msvc_fake_off);
+            ctx.expect(off_res.has_value(), "mock MSVC build with rpath = false succeeds");
+            if (off_res) {
+                ctx.expect(off_res->rpath_link_dirs.empty(),
+                           "rpath = false produces empty rpath_link_dirs");
+                ctx.expect(off_res->staged_dlls.empty(), "rpath = false stages 0 DLLs");
+            }
+            ctx.expect(!argo::fs::exists(app_dir / "target" / "debug" / "vendor_dep.dll")
+                            .value_or(false),
+                       "vendor_dep.dll is NOT staged when rpath = false");
+
+            // Now with rpath = true in transitive dep: DLL MUST be staged
+            ctx.expect(argo::fs::write_text_file(
+                           lib_dir / "Argo.toml",
+                           "[package]\nname = \"my-lib\"\nversion = \"0.1.0\"\nedition = \"17\"\n\n"
+                           "[build]\nlink_search = [\"../vendor/bin\"]\n"
+                           "link_libs = [\"vendor_dep\"]\nrpath = true\n")
+                           .has_value(),
+                       "write my-lib/Argo.toml (rpath = true)");
+            FakeProcessRunner msvc_fake_on;
+            const auto on_res =
+                argo::build::build_project(app_dir, BuildProfile::Debug, msvc_tc, msvc_fake_on);
+            ctx.expect(on_res.has_value(), "mock MSVC build with transitive rpath = true succeeds");
+            if (on_res) {
+                ctx.expect(!on_res->rpath_link_dirs.empty(),
+                           "transitive rpath = true populates rpath_link_dirs");
+                ctx.expect_eq(on_res->staged_dlls.size(), std::size_t{1},
+                              "transitive rpath = true stages 1 matching DLL");
+            }
+            ctx.expect(argo::fs::exists(app_dir / "target" / "debug" / "vendor_dep.dll")
+                           .value_or(false),
+                       "vendor_dep.dll IS staged next to my-app.exe on Windows");
+            ctx.expect(!argo::fs::exists(app_dir / "target" / "debug" / "ignore_me.dll")
+                            .value_or(false),
+                       "unrelated ignore_me.dll is NOT staged");
+        }
     }
 
     return ctx.summary();

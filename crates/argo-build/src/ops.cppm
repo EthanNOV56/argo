@@ -101,6 +101,12 @@ struct BuildOutput {
     // Built Windows DLL import library (`<name>.lib`) when `[lib] crate-type` includes `cdylib`
     // and the toolchain emits a separate import library (empty on POSIX).
     std::optional<std::filesystem::path> cdylib_import_lib_path = std::nullopt;
+    // Windows `rpath = true` runtime DLL search directories (non-empty when targeting Windows
+    // `PATH` and the root package or any transitive dependency enables `rpath = true`).
+    std::vector<std::string> rpath_link_dirs = {};
+    // Third-party `.dll` paths staged alongside built executables/examples for Windows
+    // `rpath = true` (empty on POSIX or when `rpath = false`).
+    std::vector<std::filesystem::path> staged_dlls = {};
 };
 
 struct InstallRequest {
@@ -140,6 +146,16 @@ collect_runtime_extra_dirs(const argo::toolchain::Toolchain& toolchain,
                            const argo::toolchain::CompileOptions& opts,
                            const std::filesystem::path& profile_dir,
                            const std::optional<std::filesystem::path>& cdylib_path = std::nullopt);
+
+// Stages matching `.dll` files from `rpath_link_dirs` (resolved against `links`)
+// into `dest_dir` incrementally (skipping copies when the destination already
+// matches size and `mtime >= source`, or has identical bytes). Skips system
+// directories (e.g. `%SystemRoot%`, `Windows Kits`). Returns the list of staged
+// destination `.dll` paths present in `dest_dir`.
+[[nodiscard]] std::expected<std::vector<std::filesystem::path>, std::string>
+stage_windows_rpath_dlls(std::span<const std::string> rpath_link_dirs,
+                         std::span<const std::string> links,
+                         const std::filesystem::path& dest_dir);
 
 // Resolves `CompileOptions` for `profile` using the manifest's `[build]` and `[profile.*]`
 // settings. Relative `include_dirs`, `link_dirs`, and direct library paths in `links` are
@@ -301,6 +317,7 @@ struct PreparedBuildContext {
     std::filesystem::path deps_dir;
     std::filesystem::path pcm_dir;
     std::filesystem::path obj_dir;
+    std::vector<std::string> rpath_link_dirs = {};
     argo::fs::TargetDirLock target_lock = {};
 };
 
@@ -353,6 +370,26 @@ void append_link_flag(std::vector<std::string>& vec, const std::string& lf) {
         out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
     }
     return out;
+}
+
+[[nodiscard]] bool starts_with_ci_ops(std::string_view sv, std::string_view prefix) noexcept {
+    if (sv.size() < prefix.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        char a = sv[i];
+        char b = prefix[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
 }
 
 [[nodiscard]] bool ends_with_ci_ops(std::string_view sv, std::string_view suffix) noexcept {
@@ -1685,6 +1722,49 @@ prepare_build_context(const std::filesystem::path& project_dir,
         pkg_opts[p] = std::move(opts);
     }
 
+    // Collect Windows `rpath = true` DLL staging search directories from the root
+    // package and any transitive dependency that enabled `rpath = true` (mirroring
+    // Unix `-Wl,-rpath,<dir>` propagation semantics).
+    std::vector<std::string> rpath_link_dirs;
+    if (!supports_rpath && pkg_count > 0) {
+        const std::size_t root_idx = pkg_count - 1;
+        std::vector<std::uint8_t> rpath_active(pkg_count, 0U);
+        std::vector<std::size_t> rpath_stack;
+        for (std::size_t p = 0; p < pkg_count; ++p) {
+            if (own_builds[p].rpath && rpath_active[p] == 0U) {
+                rpath_active[p] = 1U;
+                rpath_stack.push_back(p);
+            }
+        }
+        while (!rpath_stack.empty()) {
+            const std::size_t cur = rpath_stack.back();
+            rpath_stack.pop_back();
+            for (const auto& dep_name : pkg_graph[cur].dep_names) {
+                if (const auto it = pkg_name_to_idx.find(dep_name);
+                    it != pkg_name_to_idx.end() && rpath_active[it->second] == 0U) {
+                    rpath_active[it->second] = 1U;
+                    rpath_stack.push_back(it->second);
+                }
+            }
+        }
+
+        if (rpath_active[root_idx] != 0U) {
+            for (const auto& dir : base_opts.link_dirs) {
+                push_unique_str(rpath_link_dirs, dir);
+            }
+            for (const auto& dir : own_builds[root_idx].link_dirs) {
+                push_unique_str(rpath_link_dirs, dir);
+            }
+        }
+        for (std::size_t p = root_idx; p-- > 0;) {
+            if (rpath_active[p] != 0U) {
+                for (const auto& dir : own_builds[p].link_dirs) {
+                    push_unique_str(rpath_link_dirs, dir);
+                }
+            }
+        }
+    }
+
     const auto& root_opts = pkg_opts.back();
     const auto deps_dir = profile_dir / "deps";
     const auto root_pkg_dir = deps_dir / root_pkg.name;
@@ -1852,6 +1932,7 @@ prepare_build_context(const std::filesystem::path& project_dir,
         .deps_dir = deps_dir,
         .pcm_dir = root_pkg_dir / "pcm",
         .obj_dir = root_pkg_dir / "obj",
+        .rpath_link_dirs = std::move(rpath_link_dirs),
         .target_lock = std::move(*target_lock),
     };
 }
@@ -2484,6 +2565,298 @@ collect_runtime_extra_dirs(const argo::toolchain::Toolchain& toolchain,
         }
     }
     return extra_dirs;
+}
+
+namespace {
+
+[[nodiscard]] bool is_system_dll_dir(const std::filesystem::path& dir) {
+    if (dir.empty()) {
+        return false;
+    }
+    const auto canon = canonical_or_normal_dir(dir);
+    const std::string lower_gen = to_ascii_lower_ops(canon.generic_string());
+    if (lower_gen.contains("/windows kits/") || lower_gen.ends_with("/windows kits")) {
+        return true;
+    }
+    if (lower_gen == "c:/windows" || lower_gen.starts_with("c:/windows/")) {
+        return true;
+    }
+    for (const char* env_name : {"SystemRoot", "WINDIR"}) {
+        if (const char* raw = std::getenv(env_name); raw != nullptr && raw[0] != '\0') {
+            const auto sys_root = canonical_or_normal_dir(std::filesystem::path(raw));
+            if (is_path_within_dir(sys_root, canon)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct DllLinkQuery {
+    std::optional<std::filesystem::path> direct_dll_path = std::nullopt;
+    std::vector<std::string> candidate_filenames = {};
+};
+
+[[nodiscard]] DllLinkQuery extract_dll_query_for_link(std::string_view raw_lib) {
+    DllLinkQuery q;
+    if (raw_lib.empty() || raw_lib.starts_with("static=")) {
+        return q;
+    }
+    std::string_view spec = raw_lib;
+    if (spec.starts_with("dylib=")) {
+        spec.remove_prefix(6);
+    } else if (spec.starts_with("-l")) {
+        spec.remove_prefix(2);
+    } else if (spec.starts_with('-')) {
+        return q;
+    } else if (spec.starts_with('/') && !ends_with_ci_ops(spec, ".dll") &&
+               !ends_with_ci_ops(spec, ".lib") && !ends_with_ci_ops(spec, ".dll.a")) {
+        // MSVC linker flag like `/DEBUG` or `/OPT:REF` (not a POSIX path to a lib/dll).
+        return q;
+    }
+
+    if (spec.starts_with(':')) {
+        spec.remove_prefix(1);
+    }
+    if (spec.empty() || ends_with_ci_ops(spec, ".obj")) {
+        return q;
+    }
+
+    auto append_stem_candidates = [&](std::string_view stem_sv) {
+        if (stem_sv.empty()) {
+            return;
+        }
+        std::string stem(stem_sv);
+        push_unique_str(q.candidate_filenames, stem + ".dll");
+        if (starts_with_ci_ops(stem, "lib") && stem.size() > 3) {
+            push_unique_str(q.candidate_filenames, stem.substr(3) + ".dll");
+        } else {
+            push_unique_str(q.candidate_filenames, "lib" + stem + ".dll");
+        }
+    };
+
+    const bool has_sep = spec.contains('/') || spec.contains('\\');
+    if (has_sep) {
+        const std::filesystem::path p(spec);
+        if (ends_with_ci_ops(spec, ".dll")) {
+            q.direct_dll_path = p;
+            return q;
+        }
+        std::string fname = p.filename().string();
+        if (ends_with_ci_ops(fname, ".dll.a")) {
+            fname.resize(fname.size() - 6);
+        } else if (ends_with_ci_ops(fname, ".lib")) {
+            fname.resize(fname.size() - 4);
+        } else if (ends_with_ci_ops(fname, ".a")) {
+            fname.resize(fname.size() - 2);
+        } else {
+            return q;
+        }
+        append_stem_candidates(fname);
+        return q;
+    }
+
+    if (ends_with_ci_ops(spec, ".dll")) {
+        q.candidate_filenames.emplace_back(spec);
+        return q;
+    }
+
+    std::string stem(spec);
+    if (ends_with_ci_ops(stem, ".dll.a")) {
+        stem.resize(stem.size() - 6);
+    } else if (ends_with_ci_ops(stem, ".lib")) {
+        stem.resize(stem.size() - 4);
+    } else if (ends_with_ci_ops(stem, ".a")) {
+        stem.resize(stem.size() - 2);
+    }
+    append_stem_candidates(stem);
+    return q;
+}
+
+[[nodiscard]] std::expected<void, std::string>
+copy_dll_incremental(const std::filesystem::path& src_dll, const std::filesystem::path& dst_dll) {
+    if (canonical_or_normal_dir(src_dll) == canonical_or_normal_dir(dst_dll)) {
+        return {};
+    }
+    const auto src_meta = argo::fs::file_meta(src_dll);
+    if (!src_meta) {
+        return std::unexpected(std::format("failed to stat runtime DLL '{}'", src_dll.string()));
+    }
+    if (const auto dst_meta = argo::fs::file_meta(dst_dll);
+        dst_meta && dst_meta->size == src_meta->size && dst_meta->mtime_ns >= src_meta->mtime_ns) {
+        return {};
+    }
+
+    if (const auto parent = dst_dll.parent_path(); !parent.empty()) {
+        if (auto mk = argo::fs::create_directories(parent); !mk) {
+            return std::unexpected(mk.error());
+        }
+    }
+
+    static std::atomic<std::uint64_t> stage_seq{0};
+    auto tmp_dst = dst_dll;
+    tmp_dst +=
+        std::format(".argo-dll-{}.tmp", stage_seq.fetch_add(1, std::memory_order_relaxed));
+
+    std::error_code ec;
+    std::filesystem::copy_file(src_dll, tmp_dst, std::filesystem::copy_options::overwrite_existing,
+                               ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_dst, rm_ec);
+        return std::unexpected(std::format("failed to stage runtime DLL '{}' to '{}': {}",
+                                           src_dll.string(), dst_dll.string(), ec.message()));
+    }
+
+    // Clear read-only attribute if source/destination was read-only so atomic replace succeeds.
+    {
+        std::error_code perm_ec;
+        std::filesystem::permissions(tmp_dst, std::filesystem::perms::owner_write,
+                                     std::filesystem::perm_options::add, perm_ec);
+        if (argo::fs::exists(dst_dll).value_or(false)) {
+            std::filesystem::permissions(dst_dll, std::filesystem::perms::owner_write,
+                                         std::filesystem::perm_options::add, perm_ec);
+        }
+    }
+
+    const auto committed = argo::fs::commit_file_if_changed(tmp_dst, dst_dll);
+    if (!committed) {
+        return std::unexpected(std::format("failed to stage runtime DLL '{}' to '{}': {}",
+                                           src_dll.string(), dst_dll.string(), committed.error()));
+    }
+
+    if (*committed) {
+        if (const auto src_ft = argo::fs::last_write_time(src_dll); src_ft) {
+            if (const auto dst_ft = argo::fs::last_write_time(dst_dll);
+                dst_ft && *dst_ft < *src_ft) {
+                std::error_code ft_ec;
+                std::filesystem::last_write_time(dst_dll, *src_ft, ft_ec);
+            }
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+std::expected<std::vector<std::filesystem::path>, std::string>
+stage_windows_rpath_dlls(std::span<const std::string> rpath_link_dirs,
+                         std::span<const std::string> links,
+                         const std::filesystem::path& dest_dir) {
+    std::vector<std::filesystem::path> staged;
+    if (rpath_link_dirs.empty() || links.empty() || dest_dir.empty()) {
+        return staged;
+    }
+
+    struct IndexedDir {
+        std::string key;
+        std::map<std::string, std::filesystem::path, std::less<>> dlls_by_lower_name;
+    };
+
+    std::vector<IndexedDir> indexed_dirs;
+    std::set<std::string, std::less<>> seen_dir_keys;
+    for (const auto& raw_dir : rpath_link_dirs) {
+        const std::string_view sv = strip_link_dir_prefix(raw_dir);
+        if (sv.empty()) {
+            continue;
+        }
+        const std::filesystem::path dir_path(sv);
+        if (is_system_dll_dir(dir_path)) {
+            continue;
+        }
+        const auto canon_dir = canonical_or_normal_dir(dir_path);
+        const std::string dir_key = normalized_path_key_ops(canon_dir);
+        if (!seen_dir_keys.insert(dir_key).second) {
+            continue;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_directory(canon_dir, ec) || ec) {
+            continue;
+        }
+        IndexedDir idx{.key = dir_key, .dlls_by_lower_name = {}};
+        for (std::filesystem::directory_iterator it(canon_dir, ec), end; it != end && !ec;
+             it.increment(ec)) {
+            std::error_code ent_ec;
+            if (!it->is_regular_file(ent_ec) || ent_ec) {
+                continue;
+            }
+            const auto& p = it->path();
+            const std::string fname = p.filename().string();
+            if (ends_with_ci_ops(fname, ".dll")) {
+                idx.dlls_by_lower_name.emplace(to_ascii_lower_ops(fname), p);
+            }
+        }
+        if (!idx.dlls_by_lower_name.empty()) {
+            indexed_dirs.push_back(std::move(idx));
+        }
+    }
+
+    if (indexed_dirs.empty()) {
+        return staged;
+    }
+
+    std::set<std::string, std::less<>> staged_lower_names;
+    auto stage_found = [&](const std::filesystem::path& src_dll)
+        -> std::expected<void, std::string> {
+        const std::string lower_name = to_ascii_lower_ops(src_dll.filename().string());
+        if (!staged_lower_names.insert(lower_name).second) {
+            return {};
+        }
+        const auto dst_dll = dest_dir / src_dll.filename();
+        if (auto r = copy_dll_incremental(src_dll, dst_dll); !r) {
+            return std::unexpected(r.error());
+        }
+        staged.push_back(dst_dll);
+        return {};
+    };
+
+    for (const auto& raw_lib : links) {
+        const auto query = extract_dll_query_for_link(raw_lib);
+        if (query.direct_dll_path) {
+            const auto parent_canon =
+                canonical_or_normal_dir(query.direct_dll_path->parent_path());
+            const std::string parent_key = normalized_path_key_ops(parent_canon);
+            if (seen_dir_keys.contains(parent_key)) {
+                const std::string want_lower =
+                    to_ascii_lower_ops(query.direct_dll_path->filename().string());
+                for (const auto& idx : indexed_dirs) {
+                    if (idx.key == parent_key) {
+                        if (const auto it = idx.dlls_by_lower_name.find(want_lower);
+                            it != idx.dlls_by_lower_name.end()) {
+                            if (auto r = stage_found(it->second); !r) {
+                                return std::unexpected(r.error());
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (query.candidate_filenames.empty()) {
+            continue;
+        }
+
+        bool matched = false;
+        for (const auto& idx : indexed_dirs) {
+            for (const auto& cand : query.candidate_filenames) {
+                if (const auto it = idx.dlls_by_lower_name.find(to_ascii_lower_ops(cand));
+                    it != idx.dlls_by_lower_name.end()) {
+                    if (auto r = stage_found(it->second); !r) {
+                        return std::unexpected(r.error());
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) {
+                break;
+            }
+        }
+    }
+
+    return staged;
 }
 
 argo::toolchain::CompileOptions
@@ -3357,6 +3730,32 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
         examples = std::move(*ex_res);
     }
 
+    // Stage matching third-party runtime DLLs alongside Windows executables/examples when
+    // `rpath = true` is enabled on the root package or any transitive dependency.
+    std::vector<std::filesystem::path> staged_dlls;
+    if (toolchain.runtime_lib_env_var() == "PATH" && !ctx->rpath_link_dirs.empty()) {
+        if (!binaries.empty() || cdylib_path.has_value()) {
+            auto bin_staged =
+                stage_windows_rpath_dlls(ctx->rpath_link_dirs, ctx->opts.links, ctx->profile_dir);
+            if (!bin_staged) {
+                return std::unexpected(bin_staged.error());
+            }
+            for (auto& p : *bin_staged) {
+                staged_dlls.push_back(std::move(p));
+            }
+        }
+        if (!examples.empty()) {
+            auto ex_staged = stage_windows_rpath_dlls(ctx->rpath_link_dirs, ctx->opts.links,
+                                                      ctx->profile_dir / "examples");
+            if (!ex_staged) {
+                return std::unexpected(ex_staged.error());
+            }
+            for (auto& p : *ex_staged) {
+                staged_dlls.push_back(std::move(p));
+            }
+        }
+    }
+
     for (std::size_t p = 0; p < pkg_count; ++p) {
         if (pkg_flags_changed[p] != 0 || any_rebuilt) {
             if (auto r = argo::fs::write_text_file_atomic(pkg_fp_files[p], pkg_fps[p]); !r) {
@@ -3421,6 +3820,8 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
         staticlib_rebuilt,
         cdylib_rebuilt,
         std::move(cdylib_import_lib_path),
+        std::move(ctx->rpath_link_dirs),
+        std::move(staged_dlls),
     };
 }
 
@@ -4031,16 +4432,23 @@ install_project(const std::filesystem::path& project_dir, const std::filesystem:
             return std::unexpected(r.error());
         }
         installed.push_back(std::move(dst));
-        return installed;
+    } else {
+        installed.reserve(built->binaries.size());
+        for (const auto& [name, src_exe] : built->binaries) {
+            auto dst = bin_dir / (name + exe_ext);
+            if (auto r = argo::fs::install_executable(src_exe, dst); !r) {
+                return std::unexpected(r.error());
+            }
+            installed.push_back(std::move(dst));
+        }
     }
 
-    installed.reserve(built->binaries.size());
-    for (const auto& [name, src_exe] : built->binaries) {
-        auto dst = bin_dir / (name + exe_ext);
-        if (auto r = argo::fs::install_executable(src_exe, dst); !r) {
-            return std::unexpected(r.error());
+    if (toolchain.runtime_lib_env_var() == "PATH" && !built->rpath_link_dirs.empty()) {
+        if (auto staged = stage_windows_rpath_dlls(built->rpath_link_dirs,
+                                                   built->effective_opts.links, bin_dir);
+            !staged) {
+            return std::unexpected(staged.error());
         }
-        installed.push_back(std::move(dst));
     }
     return installed;
 }
@@ -4238,6 +4646,14 @@ install_project_ext(const std::filesystem::path& cwd, const InstallRequest& req,
             }
             installed_names.push_back(name);
             installed_paths.push_back(std::move(dst));
+        }
+    }
+
+    if (toolchain.runtime_lib_env_var() == "PATH" && !built->rpath_link_dirs.empty()) {
+        if (auto staged = stage_windows_rpath_dlls(built->rpath_link_dirs,
+                                                   built->effective_opts.links, bin_dir);
+            !staged) {
+            return std::unexpected(staged.error());
         }
     }
 

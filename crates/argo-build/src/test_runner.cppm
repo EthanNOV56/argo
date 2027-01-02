@@ -696,6 +696,14 @@ build_targets_internal(const std::filesystem::path& project_dir,
         return std::unexpected(r.error());
     }
 
+    if (toolchain.runtime_lib_env_var() == "PATH" && !built->rpath_link_dirs.empty()) {
+        if (auto staged = stage_windows_rpath_dlls(built->rpath_link_dirs,
+                                                   built->effective_opts.links, targets_dir);
+            !staged) {
+            return std::unexpected(staged.error());
+        }
+    }
+
     const auto extra_dirs = collect_runtime_extra_dirs(
         toolchain, built->effective_opts, built->profile_dir, built->cdylib_path);
     auto run_env = inject_runtime_library_paths(
