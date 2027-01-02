@@ -5,5 +5,23 @@ edition = { workspace = true }
 license = { workspace = true }
 description = "Core filesystem, DAG, thread pool, process, SHA-256, JSON, TTY UI, and test primitives for Argo"
 
-[build]
-flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type", "-Wdeprecated-copy-dtor"]
+[lints.cxx]
+all = "warn"
+extra = "warn"
+pedantic = "warn"
+conversion = "warn"
+shadow = "warn"
+return-type = "deny"
+
+[target.'cfg(not(msvc))'.build]
+flags = ["-Wdeprecated-copy-dtor"]
+
+[target.'cfg(windows)'.build]
+exclude = ["src/posix_process.cppm", "src/posix_watch.cppm"]
+defines = ["_CRT_SECURE_NO_WARNINGS", "NOMINMAX", "WIN32_LEAN_AND_MEAN"]
+
+[target.'cfg(unix)'.build]
+exclude = ["src/win32_process.cppm", "src/win32_watch.cppm"]
+
+[target.'cfg(msvc)'.build]
+flags = ["/bigobj"]

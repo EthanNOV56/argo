@@ -32,6 +32,25 @@ struct IrimPassConfig {
 [[nodiscard]] std::vector<IrimPassConfig>
 build_irim_passes(const argo::toolchain::CompileOptions& base, IrimMode mode);
 
+// Platform- and toolchain-aware overload:
+// - When `is_windows == false`: emits the full Unix ASan+UBSan+LSan and/or TSan passes
+//   (100% identical to the 2-argument overload).
+// - When `is_windows == true`:
+//   - `toolchain_id == "msvc"`: emits MSVC ASan (`/fsanitize=address`, stripping
+//     conflicting sanitizer and `/RTC*` flags, `name = "asan"`, `target_subdir = "irim-asan"`)
+//     for `StrictAsanUbsan`/`Both`, and empty passes for `Tsan`.
+//   - `toolchain_id == "clang"` or `"clang-cl"` (or other Windows toolchain): emits
+//     Windows ASan+UBSan pass (omitting unsupported `-fsanitize=leak` and libc++
+//     `_LIBCPP_HARDENING_MODE`) for `StrictAsanUbsan`/`Both`, and empty passes for `Tsan`.
+[[nodiscard]] std::vector<IrimPassConfig>
+build_irim_passes(const argo::toolchain::CompileOptions& base, IrimMode mode,
+                  std::string_view toolchain_id, bool is_windows);
+
+// Returns human-readable skip/unsupported notes for `(mode, toolchain_id, is_windows)`
+// (empty on Unix where all strict passes are supported).
+[[nodiscard]] std::vector<std::string>
+irim_skip_notes(IrimMode mode, std::string_view toolchain_id, bool is_windows);
+
 } // namespace argo::build
 
 // ---------------------------------------------------------------------------
@@ -42,12 +61,31 @@ namespace argo::build {
 
 namespace {
 
+[[nodiscard]] bool is_msvc_rtc_flag(std::string_view flag) noexcept {
+    if (flag.size() < 5 || (flag[0] != '/' && flag[0] != '-')) {
+        return false;
+    }
+    const std::string_view prefix = flag.substr(1, 3);
+    if (prefix != "RTC" && prefix != "rtc") {
+        return false;
+    }
+    for (const char c : flag.substr(4)) {
+        if (c != '1' && c != 'c' && c != 's' && c != 'u') {
+            return false;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] bool is_conflicting_irim_flag(std::string_view flag) noexcept {
     return flag.starts_with("-fsanitize=") || flag.starts_with("-fno-sanitize=") ||
            flag.starts_with("-fsanitize-recover=") || flag.starts_with("-fno-sanitize-recover") ||
            flag.starts_with("-fsanitize-address-") || flag.starts_with("-fsanitize-thread-") ||
+           flag.starts_with("/fsanitize=") || flag.starts_with("/fno-sanitize=") ||
+           flag.starts_with("/fsanitize-address-") ||
            flag.starts_with("-ftrivial-auto-var-init=") || flag == "-fno-omit-frame-pointer" ||
-           flag.starts_with("-D_LIBCPP_HARDENING_MODE");
+           flag == "/Oy-" || flag == "-Oy-" || flag.starts_with("-D_LIBCPP_HARDENING_MODE") ||
+           flag.starts_with("/D_LIBCPP_HARDENING_MODE") || is_msvc_rtc_flag(flag);
 }
 
 [[nodiscard]] argo::toolchain::CompileOptions
@@ -112,25 +150,123 @@ sanitize_base_options(const argo::toolchain::CompileOptions& base) {
     };
 }
 
+[[nodiscard]] IrimPassConfig
+make_windows_msvc_asan_pass(const argo::toolchain::CompileOptions& base) {
+    auto opts = sanitize_base_options(base);
+    opts.flags.emplace_back("/fsanitize=address");
+    if (std::ranges::find(opts.link_flags, "/INCREMENTAL:NO") == opts.link_flags.end()) {
+        opts.link_flags.emplace_back("/INCREMENTAL:NO");
+    }
+
+    std::map<std::string, std::string, std::less<>> env;
+    env.emplace("ASAN_OPTIONS", "detect_stack_use_after_return=1:strict_string_checks=1:"
+                                "check_initialization_order=1:strict_init_order=1");
+
+    return IrimPassConfig{
+        .name = "asan",
+        .target_subdir = "irim-asan",
+        .opts = std::move(opts),
+        .env = std::move(env),
+    };
+}
+
+[[nodiscard]] IrimPassConfig
+make_windows_clang_asan_ubsan_pass(const argo::toolchain::CompileOptions& base,
+                                   bool is_clang_cl) {
+    auto opts = sanitize_base_options(base);
+    opts.flags.emplace_back("-fsanitize=address,undefined,float-divide-by-zero,"
+                            "implicit-conversion");
+    opts.flags.emplace_back("-fno-sanitize-recover=all");
+    opts.flags.emplace_back("-fsanitize-address-use-after-scope");
+    opts.flags.emplace_back(is_clang_cl ? "/Oy-" : "-fno-omit-frame-pointer");
+    opts.flags.emplace_back("-ftrivial-auto-var-init=pattern");
+
+    std::map<std::string, std::string, std::less<>> env;
+    env.emplace("ASAN_OPTIONS", "detect_stack_use_after_return=1:strict_string_checks=1:"
+                                "check_initialization_order=1:strict_init_order=1");
+
+    return IrimPassConfig{
+        .name = "asan-ubsan",
+        .target_subdir = "irim-asan",
+        .opts = std::move(opts),
+        .env = std::move(env),
+    };
+}
+
 } // namespace
 
 std::vector<IrimPassConfig> build_irim_passes(const argo::toolchain::CompileOptions& base,
                                               IrimMode mode) {
+    return build_irim_passes(base, mode, "", /*is_windows=*/false);
+}
+
+std::vector<IrimPassConfig> build_irim_passes(const argo::toolchain::CompileOptions& base,
+                                              IrimMode mode, std::string_view toolchain_id,
+                                              bool is_windows) {
     std::vector<IrimPassConfig> passes;
-    switch (mode) {
-    case IrimMode::StrictAsanUbsan:
-        passes.push_back(make_asan_ubsan_pass(base));
-        break;
-    case IrimMode::Tsan:
-        passes.push_back(make_tsan_pass(base));
-        break;
-    case IrimMode::Both:
-        passes.reserve(2);
-        passes.push_back(make_asan_ubsan_pass(base));
-        passes.push_back(make_tsan_pass(base));
-        break;
+    if (!is_windows) {
+        switch (mode) {
+        case IrimMode::StrictAsanUbsan:
+            passes.push_back(make_asan_ubsan_pass(base));
+            break;
+        case IrimMode::Tsan:
+            passes.push_back(make_tsan_pass(base));
+            break;
+        case IrimMode::Both:
+            passes.reserve(2);
+            passes.push_back(make_asan_ubsan_pass(base));
+            passes.push_back(make_tsan_pass(base));
+            break;
+        }
+        return passes;
+    }
+
+    // Windows: TSan is unsupported across all Windows toolchains.
+    if (mode == IrimMode::Tsan) {
+        return passes;
+    }
+
+    if (toolchain_id == "msvc") {
+        passes.push_back(make_windows_msvc_asan_pass(base));
+    } else {
+        passes.push_back(
+            make_windows_clang_asan_ubsan_pass(base, /*is_clang_cl=*/toolchain_id == "clang-cl"));
     }
     return passes;
+}
+
+std::vector<std::string> irim_skip_notes(IrimMode mode, std::string_view toolchain_id,
+                                         bool is_windows) {
+    std::vector<std::string> notes;
+    if (!is_windows) {
+        return notes;
+    }
+
+    if (mode == IrimMode::Tsan) {
+        notes.emplace_back(
+            "ThreadSanitizer (TSan) is unsupported on Windows; skipping TSan pass");
+        return notes;
+    }
+
+    if (toolchain_id == "msvc") {
+        if (mode == IrimMode::Both) {
+            notes.emplace_back("UBSan, LeakSanitizer (LSan), and ThreadSanitizer (TSan) are "
+                               "unavailable on MSVC Windows and were skipped (running MSVC "
+                               "/fsanitize=address only)");
+        } else {
+            notes.emplace_back("UBSan and LeakSanitizer (LSan) are unavailable on MSVC Windows "
+                               "and were skipped (running MSVC /fsanitize=address only)");
+        }
+    } else {
+        if (mode == IrimMode::Both) {
+            notes.emplace_back("LeakSanitizer (LSan) and ThreadSanitizer (TSan) are unavailable "
+                               "on Windows and were skipped (running ASan+UBSan only)");
+        } else {
+            notes.emplace_back("LeakSanitizer (LSan) is unavailable on Windows and was skipped "
+                               "(running ASan+UBSan)");
+        }
+    }
+    return notes;
 }
 
 } // namespace argo::build

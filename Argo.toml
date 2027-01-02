@@ -20,6 +20,8 @@ argo-tools = { path = "crates/argo-tools" }
 [profile.dev]
 opt_level = 0
 debug = true
+
+[target.'cfg(unix)'.profile.dev]
 flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
 
 [profile.release]

@@ -135,5 +135,123 @@ int main() {
         }
     }
 
+    // 4. Platform-aware Unix path (`is_windows = false`) preserves full strict passes & empty notes
+    {
+        const auto unix_passes = build_irim_passes(base, IrimMode::Both, "clang", false);
+        ctx.expect_eq(unix_passes.size(), std::size_t{2}, "Unix Both produces 2 passes");
+        const auto unix_notes = argo::build::irim_skip_notes(IrimMode::Both, "clang", false);
+        ctx.expect(unix_notes.empty(), "Unix irim produces zero skip notes");
+    }
+
+    // 5. Windows MSVC: `/fsanitize=address`, strips `/RTC*` & conflicting flags, skips UBSan/LSan/TSan
+    {
+        CompileOptions msvc_base = CompileOptions::for_profile(BuildProfile::Release);
+        msvc_base.flags = {
+            "/W4",
+            "/RTC1",
+            "/RTCsu",
+            "-fsanitize=thread",
+            "/fsanitize=address",
+            "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST",
+        };
+        msvc_base.defines = {"WIN_APP=1", "_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_NONE"};
+
+        const auto passes = build_irim_passes(msvc_base, IrimMode::Both, "msvc", true);
+        ctx.expect_eq(passes.size(), std::size_t{1}, "Windows MSVC Both emits 1 ASan pass");
+        if (passes.size() == 1) {
+            const auto& p = passes[0];
+            ctx.expect_eq(p.name, std::string("asan"), "MSVC pass name == asan");
+            ctx.expect_eq(p.target_subdir, std::string("irim-asan"), "MSVC subdir == irim-asan");
+            ctx.expect(p.opts.debug, "MSVC irim forces debug info on");
+            ctx.expect(has_flag(p.opts.flags, "/W4"), "MSVC irim preserves /W4");
+            ctx.expect(has_flag(p.opts.flags, "/fsanitize=address"),
+                       "MSVC irim injects /fsanitize=address");
+            ctx.expect(!has_flag(p.opts.flags, "/RTC1"), "MSVC irim strips /RTC1");
+            ctx.expect(!has_flag(p.opts.flags, "/RTCsu"), "MSVC irim strips /RTCsu");
+            ctx.expect(!has_flag(p.opts.flags, "-fsanitize=thread"),
+                       "MSVC irim strips -fsanitize=thread");
+            ctx.expect(
+                !has_flag(p.opts.flags, "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE"),
+                "MSVC irim does not inject libc++ hardening define");
+            ctx.expect(has_flag(p.opts.link_flags, "/INCREMENTAL:NO"),
+                       "MSVC irim adds /INCREMENTAL:NO link flag");
+            ctx.expect_eq(p.opts.defines.size(), std::size_t{1},
+                          "MSVC irim strips _LIBCPP_HARDENING_MODE define, keeps WIN_APP=1");
+            ctx.expect(p.env.contains("ASAN_OPTIONS"), "MSVC irim sets ASAN_OPTIONS");
+        }
+
+        const auto msvc_notes_both = argo::build::irim_skip_notes(IrimMode::Both, "msvc", true);
+        ctx.expect(!msvc_notes_both.empty(), "MSVC Windows Both emits skip notes");
+        if (!msvc_notes_both.empty()) {
+            ctx.expect(msvc_notes_both[0].find("UBSan") != std::string::npos &&
+                           msvc_notes_both[0].find("LSan") != std::string::npos &&
+                           msvc_notes_both[0].find("TSan") != std::string::npos,
+                       "MSVC Both note mentions UBSan, LSan, and TSan");
+        }
+
+        const auto msvc_tsan = build_irim_passes(msvc_base, IrimMode::Tsan, "msvc", true);
+        ctx.expect(msvc_tsan.empty(), "Windows MSVC TSan returns empty pass list");
+        const auto msvc_tsan_notes = argo::build::irim_skip_notes(IrimMode::Tsan, "msvc", true);
+        ctx.expect(!msvc_tsan_notes.empty() &&
+                       msvc_tsan_notes[0].find("TSan") != std::string::npos,
+                   "Windows MSVC TSan note explains TSan is unsupported");
+    }
+
+    // 6. Windows Clang: ASan+UBSan without leak sanitizer or libc++ hardening
+    {
+        const auto passes = build_irim_passes(base, IrimMode::Both, "clang", true);
+        ctx.expect_eq(passes.size(), std::size_t{1}, "Windows Clang Both emits 1 pass");
+        if (passes.size() == 1) {
+            const auto& p = passes[0];
+            ctx.expect_eq(p.name, std::string("asan-ubsan"), "Win Clang pass name == asan-ubsan");
+            ctx.expect_eq(p.target_subdir, std::string("irim-asan"), "Win Clang subdir == irim-asan");
+            ctx.expect(has_flag(p.opts.flags, "-fsanitize=address,undefined,float-divide-by-zero,"
+                                              "implicit-conversion"),
+                       "Win Clang injects ASan+UBSan without leak");
+            ctx.expect(has_flag(p.opts.flags, "-fno-omit-frame-pointer"),
+                       "Win Clang injects -fno-omit-frame-pointer");
+            const bool any_leak_or_libcpp =
+                std::ranges::any_of(p.opts.flags, [](const std::string& f) {
+                    return f.find("leak") != std::string::npos ||
+                           f.find("_LIBCPP_HARDENING_MODE") != std::string::npos;
+                });
+            ctx.expect(!any_leak_or_libcpp,
+                       "Win Clang omits -fsanitize=leak and _LIBCPP_HARDENING_MODE");
+        }
+        const auto notes = argo::build::irim_skip_notes(IrimMode::Both, "clang", true);
+        ctx.expect(!notes.empty() && notes[0].find("LSan") != std::string::npos &&
+                       notes[0].find("TSan") != std::string::npos,
+                   "Win Clang Both note mentions LSan and TSan");
+
+        const auto clang_tsan = build_irim_passes(base, IrimMode::Tsan, "clang", true);
+        ctx.expect(clang_tsan.empty(), "Windows Clang TSan returns empty pass list");
+    }
+
+    // 7. Windows Clang-cl: ASan+UBSan using `/Oy-` instead of `-fno-omit-frame-pointer`
+    {
+        auto cl_base = base;
+        cl_base.flags.push_back("/RTC1");
+        const auto passes = build_irim_passes(cl_base, IrimMode::StrictAsanUbsan, "clang-cl", true);
+        ctx.expect_eq(passes.size(), std::size_t{1}, "Windows Clang-cl emits 1 pass");
+        if (passes.size() == 1) {
+            const auto& p = passes[0];
+            ctx.expect(has_flag(p.opts.flags, "/Oy-"), "Win Clang-cl uses /Oy-");
+            ctx.expect(!has_flag(p.opts.flags, "-fno-omit-frame-pointer"),
+                       "Win Clang-cl omits GNU -fno-omit-frame-pointer");
+            ctx.expect(!has_flag(p.opts.flags, "/RTC1"), "Win Clang-cl strips /RTC1");
+            const bool any_leak_or_libcpp =
+                std::ranges::any_of(p.opts.flags, [](const std::string& f) {
+                    return f.find("leak") != std::string::npos ||
+                           f.find("_LIBCPP_HARDENING_MODE") != std::string::npos;
+                });
+            ctx.expect(!any_leak_or_libcpp,
+                       "Win Clang-cl omits -fsanitize=leak and _LIBCPP_HARDENING_MODE");
+        }
+        const auto notes =
+            argo::build::irim_skip_notes(IrimMode::StrictAsanUbsan, "clang-cl", true);
+        ctx.expect(!notes.empty() && notes[0].find("LSan") != std::string::npos,
+                   "Win Clang-cl StrictAsanUbsan note mentions LSan");
+    }
+
     return ctx.summary();
 }

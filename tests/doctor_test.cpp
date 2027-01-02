@@ -3,7 +3,7 @@ import argo.test;
 import argo.fs;
 import argo.json;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.build.doctor;
 import argo.toolchain.gcc;
 
@@ -18,10 +18,18 @@ class MockDoctorRunner final : public argo::process::ProcessRunner {
         if (spec.args.empty()) {
             return std::unexpected("empty command");
         }
-        const auto it = tools.find(spec.args[0]);
-        if (it != tools.end()) {
+        if (const auto it = tools.find(spec.args[0]); it != tools.end()) {
             return argo::process::ProcessResult{0, it->second};
         }
+#ifdef _WIN32
+        const std::filesystem::path exe_path(spec.args[0]);
+        const std::string fname = exe_path.filename().string();
+        if (!fname.empty() && fname != spec.args[0]) {
+            if (const auto it = tools.find(fname); it != tools.end()) {
+                return argo::process::ProcessResult{0, it->second};
+            }
+        }
+#endif
         return std::unexpected(std::format("not found: {}", spec.args[0]));
     }
 };
@@ -50,7 +58,313 @@ int main() {
                       std::string("3.00 MiB"), "3 MiB");
     }
 
-    // 2. Mocked full healthy environment + real cache breakdown directory
+    // 2. Pure GCC / std.cc version parsing (both '/' and '\' separators) & evaluation
+    {
+        ctx.expect(argo::build::parse_gcc_major_version(
+                       "g++-16 (Ubuntu 16-20260101-0ubuntu1) 16.0.1 20260101 (experimental)") == 16,
+                   "parses GCC 16 from Ubuntu experimental version line");
+        ctx.expect(argo::build::parse_gcc_major_version("g++-15 (Ubuntu 15.2.0-4ubuntu1) 15.2.0") ==
+                       15,
+                   "parses GCC 15 from Ubuntu version line");
+        ctx.expect(argo::build::parse_gcc_major_version("g++ (GCC) 15.2.1 20250808") == 15,
+                   "parses GCC 15 from generic GCC version line");
+        ctx.expect(!argo::build::parse_gcc_major_version("not-a-compiler").has_value(),
+                   "returns nullopt for unparseable GCC version line");
+
+        ctx.expect(argo::build::parse_std_cc_major_version("/usr/include/c++/15/bits/std.cc") == 15,
+                   "parses std.cc major version 15 with forward slashes");
+        ctx.expect(argo::build::parse_std_cc_major_version(
+                       "/usr/local/include/c++/16/bits/std.cc") == 16,
+                   "parses std.cc major version 16 with forward slashes");
+        ctx.expect(argo::build::parse_std_cc_major_version(
+                       R"(C:\msys64\mingw64\include\c++\15\bits\std.cc)") == 15,
+                   "parses std.cc major version 15 with Windows backslashes");
+        ctx.expect(argo::build::parse_std_cc_major_version(
+                       R"(C:\msys64\include\c++\16.2\bits\std.cc)") == 16,
+                   "parses std.cc dotted major version 16 with Windows backslashes");
+        ctx.expect(argo::build::parse_std_cc_major_version(
+                       R"(C:/msys64/include/c++\14/bits/std.cc)") == 14,
+                   "parses std.cc major version 14 with mixed separators");
+        ctx.expect(!argo::build::parse_std_cc_major_version("/custom/path/std.cc").has_value(),
+                   "returns nullopt for non-versioned std.cc path");
+
+        // Pure std.cc check evaluation: mismatch -> Warn, match -> Ok
+        const auto mismatch = argo::build::evaluate_std_cc_check(
+            std::filesystem::path("/usr/include/c++/15/bits/std.cc"), 16, /*has_gcc=*/true,
+            /*has_std_cppm=*/true);
+        ctx.expect(mismatch.status == argo::build::DoctorStatus::Warn,
+                   "g++ v16 with std.cc v15 reports DoctorStatus::Warn");
+        ctx.expect_eq(mismatch.detail,
+                      std::string("/usr/include/c++/15/bits/std.cc (version mismatch: g++ is v16, "
+                                  "std.cc is v15)"),
+                      "mismatch detail states g++ and std.cc major versions");
+        ctx.expect_eq(mismatch.hint,
+                      std::string("install libstdc++-16-dev so --toolchain gcc matches g++-16"),
+                      "mismatch hint gives actionable install command");
+
+        const auto matched = argo::build::evaluate_std_cc_check(
+            std::filesystem::path("/usr/include/c++/15/bits/std.cc"), 15, /*has_gcc=*/true,
+            /*has_std_cppm=*/true);
+        ctx.expect(matched.status == argo::build::DoctorStatus::Ok,
+                   "g++ v15 with std.cc v15 reports DoctorStatus::Ok");
+        ctx.expect_eq(matched.detail, std::string("/usr/include/c++/15/bits/std.cc"),
+                      "matched std.cc detail is clean path");
+        ctx.expect(matched.hint.empty(), "matched std.cc emits empty hint");
+
+        const auto missing_16 = argo::build::evaluate_std_cc_check(
+            std::nullopt, 16, /*has_gcc=*/true, /*has_std_cppm=*/false);
+        ctx.expect(missing_16.status == argo::build::DoctorStatus::Missing,
+                   "missing std.cc with g++ only reports Missing");
+        ctx.expect(missing_16.hint.find("libstdc++-16-dev") != std::string::npos,
+                   "missing std.cc hint matches detected g++ major version");
+    }
+
+#ifdef _WIN32
+    // 3. Windows mocked healthy environment + real cache breakdown directory
+    {
+        auto tmp = argo::test::TempDir::create("doctor-cache-win");
+        ctx.expect(tmp.has_value(), "created temp cache dir");
+        if (tmp) {
+            ctx.expect(argo::fs::create_directories(tmp->path() / "std" / "fp1").has_value(),
+                       "created std cache dir");
+            ctx.expect(argo::fs::create_directories(tmp->path() / "git" / "repo1").has_value(),
+                       "created git cache dir");
+            ctx.expect(argo::fs::create_directories(tmp->path() / "cas" / "blobs").has_value(),
+                       "created cas cache dir");
+            ctx.expect(argo::fs::create_directories(tmp->path() / "vs_env").has_value(),
+                       "created vs_env cache dir");
+            ctx.expect(argo::fs::write_text_file(tmp->path() / "std" / "fp1" / "std.ifc",
+                                                 std::string(100, 'A'))
+                           .has_value(),
+                       "wrote std.ifc");
+            ctx.expect(argo::fs::write_text_file(tmp->path() / "git" / "repo1" / "pack",
+                                                 std::string(250, 'B'))
+                           .has_value(),
+                       "wrote git pack");
+            ctx.expect(argo::fs::write_text_file(tmp->path() / "cas" / "blobs" / "b1",
+                                                 std::string(400, 'C'))
+                           .has_value(),
+                       "wrote cas blob 1");
+            ctx.expect(argo::fs::write_text_file(tmp->path() / "cas" / "blobs" / "b2",
+                                                 std::string(150, 'D'))
+                           .has_value(),
+                       "wrote cas blob 2");
+            ctx.expect(argo::fs::write_text_file(tmp->path() / "vs_env" / "snap.json",
+                                                 std::string(80, 'E'))
+                           .has_value(),
+                       "wrote vs_env snap");
+
+            MockDoctorRunner runner;
+            runner.tools = {
+                {"cl.exe", "Microsoft (R) C/C++ Optimizing Compiler Version 19.50.35722 for x64\n"},
+                {"link.exe", "Microsoft (R) Incremental Linker Version 14.50.35722.0\n"},
+                {"lib.exe", "Microsoft (R) Library Manager Version 14.50.35722.0\n"},
+                {"clang++.exe", "clang version 20.1.8\nTarget: x86_64-pc-windows-msvc\n"},
+                {"clang-cl.exe", "clang version 20.1.8\nTarget: x86_64-pc-windows-msvc\n"},
+                {"lld-link.exe", "LLD 20.1.8\n"},
+                {"llvm-lib.exe", "OVERVIEW: LLVM Lib\n"},
+                {"clang-scan-deps.exe", "LLVM (http://llvm.org/):\n  LLVM version 20.1.8\n"},
+                {"clangd.exe", "clangd version 20.1.8\n"},
+                {"clang-format.exe", "clang-format version 20.1.8\n"},
+                {"clang-tidy.exe", "LLVM (http://llvm.org/):\n  LLVM version 20.1.8\n"},
+                {"llvm-profdata.exe", "LLVM (http://llvm.org/):\n  LLVM version 20.1.8\n"},
+                {"git.exe", "git version 2.52.0.windows.1\n"},
+                {"tar.exe", "bsdtar 3.8.9 - libarchive 3.8.9\n"},
+                {"curl.exe", "curl 8.23.0 (Windows)\n"},
+                {"pkg-config.exe", "2.1.0\n"},
+                {"xrepo.exe", "xrepo v2.9.6\n"},
+                {"sccache.exe", "sccache 0.9.1\n"},
+            };
+
+            const auto report = argo::build::run_doctor(runner, tmp->path());
+
+            // Must NOT mark missing POSIX `ar` or `gzip` as Missing on Windows!
+            ctx.expect(find_check(report, "ar") == nullptr,
+                       "Windows doctor does not require POSIX ar");
+            ctx.expect(find_check(report, "gzip") == nullptr,
+                       "Windows doctor does not require POSIX gzip");
+
+            const auto* cl_chk = find_check(report, "cl.exe");
+            ctx.expect(cl_chk != nullptr && cl_chk->status == argo::build::DoctorStatus::Ok,
+                       "cl.exe detected as Ok");
+            const auto* link_chk = find_check(report, "link.exe");
+            ctx.expect(link_chk != nullptr && link_chk->status == argo::build::DoctorStatus::Ok,
+                       "link.exe detected as Ok");
+            const auto* lib_chk = find_check(report, "lib.exe");
+            ctx.expect(lib_chk != nullptr && lib_chk->status == argo::build::DoctorStatus::Ok,
+                       "lib.exe detected as Ok");
+            const auto* clang_chk = find_check(report, "clang++");
+            ctx.expect(clang_chk != nullptr && clang_chk->status == argo::build::DoctorStatus::Ok,
+                       "clang++ detected as Ok");
+            const auto* clang_cl_chk = find_check(report, "clang-cl");
+            ctx.expect(clang_cl_chk != nullptr &&
+                           clang_cl_chk->status == argo::build::DoctorStatus::Ok,
+                       "clang-cl detected as Ok");
+            const auto* lld_chk = find_check(report, "lld-link");
+            ctx.expect(lld_chk != nullptr && lld_chk->status == argo::build::DoctorStatus::Ok,
+                       "lld-link detected as Ok");
+            const auto* llvm_lib_chk = find_check(report, "llvm-lib");
+            ctx.expect(llvm_lib_chk != nullptr &&
+                           llvm_lib_chk->status == argo::build::DoctorStatus::Ok,
+                       "llvm-lib detected as Ok");
+            const auto* clangd_chk = find_check(report, "clangd");
+            ctx.expect(clangd_chk != nullptr &&
+                           clangd_chk->status == argo::build::DoctorStatus::Ok,
+                       "clangd detected as Ok");
+            const auto* tar_chk = find_check(report, "tar");
+            ctx.expect(tar_chk != nullptr && tar_chk->status == argo::build::DoctorStatus::Ok &&
+                           tar_chk->detail.find("bsdtar") != std::string::npos,
+                       "tar detected as Ok (bsdtar)");
+            const auto* cap_chk = find_check(report, "capabilities");
+            ctx.expect(cap_chk != nullptr && cap_chk->status == argo::build::DoctorStatus::Ok,
+                       "Windows capability notes present as Ok");
+            if (cap_chk != nullptr) {
+                ctx.expect(cap_chk->detail.find("TSan/LSan") != std::string::npos,
+                           "capabilities detail notes TSan/LSan unavailability");
+                ctx.expect(cap_chk->hint.find("argo fuzz") != std::string::npos &&
+                               cap_chk->hint.find("argo bloat") != std::string::npos,
+                           "capabilities hint notes argo fuzz and argo bloat constraints");
+            }
+
+            // Verify cache breakdown counts & byte sizes (5 subdirs on Windows)
+            ctx.expect_eq(report.cache_breakdown.size(), std::size_t{5},
+                          "5 cache subdirs reported on Windows (std, git, registry, cas, vs_env)");
+            if (report.cache_breakdown.size() == 5) {
+                ctx.expect_eq(report.cache_breakdown[0].name, std::string("std"), "std entry");
+                ctx.expect_eq(report.cache_breakdown[0].file_count, std::size_t{1}, "std 1 file");
+                ctx.expect_eq(report.cache_breakdown[0].total_bytes, std::uintmax_t{100},
+                              "std 100 bytes");
+
+                ctx.expect_eq(report.cache_breakdown[1].name, std::string("git"), "git entry");
+                ctx.expect_eq(report.cache_breakdown[1].file_count, std::size_t{1}, "git 1 file");
+                ctx.expect_eq(report.cache_breakdown[1].total_bytes, std::uintmax_t{250},
+                              "git 250 bytes");
+
+                ctx.expect_eq(report.cache_breakdown[2].name, std::string("registry"),
+                              "registry entry");
+                ctx.expect(!report.cache_breakdown[2].exists, "registry dir absent");
+
+                ctx.expect_eq(report.cache_breakdown[3].name, std::string("cas"), "cas entry");
+                ctx.expect_eq(report.cache_breakdown[3].file_count, std::size_t{2}, "cas 2 files");
+                ctx.expect_eq(report.cache_breakdown[3].total_bytes, std::uintmax_t{550},
+                              "cas 550 bytes");
+
+                ctx.expect_eq(report.cache_breakdown[4].name, std::string("vs_env"),
+                              "vs_env entry");
+                ctx.expect_eq(report.cache_breakdown[4].file_count, std::size_t{1},
+                              "vs_env 1 file");
+                ctx.expect_eq(report.cache_breakdown[4].total_bytes, std::uintmax_t{80},
+                              "vs_env 80 bytes");
+            }
+
+            // Plain, ANSI, and JSON report formatting
+            const std::string plain = argo::build::format_doctor_report(report, false);
+            const std::string ansi = argo::build::format_doctor_report(report, true);
+            ctx.expect(plain.find("\x1b[") == std::string::npos,
+                       "plain report contains no ANSI escapes");
+            ctx.expect(ansi.find("\x1b[") != std::string::npos,
+                       "ANSI report contains ANSI escapes");
+            ctx.expect(plain.find("Cache Breakdown") != std::string::npos,
+                       "report includes Cache Breakdown section");
+
+            const std::string json_text = argo::build::format_doctor_json(report);
+            const auto parsed = argo::json::parse_json(json_text);
+            ctx.expect(parsed.has_value(), "doctor JSON parses cleanly");
+            if (parsed) {
+                const auto* checks = parsed->find("checks");
+                ctx.expect(checks != nullptr && checks->is_array() &&
+                               checks->as_array()->size() == report.checks.size(),
+                           "JSON checks array matches report");
+                const auto* cb = parsed->find("cache_breakdown");
+                ctx.expect(cb != nullptr && cb->is_array() && cb->as_array()->size() == 5,
+                           "JSON cache_breakdown has 5 entries on Windows");
+            }
+        }
+    }
+
+    // 4. Windows missing compilers triggers Missing status; optional tools trigger Warn
+    {
+        MockDoctorRunner empty_runner;
+        const auto report =
+            argo::build::run_doctor(empty_runner, std::filesystem::path(R"(C:\nonexistent_argo)"));
+        ctx.expect(!report.is_healthy(false), "unhealthy when all compilers are missing");
+        const auto* cl_chk = find_check(report, "cl.exe");
+        ctx.expect(cl_chk != nullptr && cl_chk->status == argo::build::DoctorStatus::Missing,
+                   "cl.exe is Missing when no compiler is found");
+        const auto* clang_chk = find_check(report, "clang++");
+        ctx.expect(clang_chk != nullptr && clang_chk->status == argo::build::DoctorStatus::Missing,
+                   "clang++ is Missing when no compiler is found");
+        ctx.expect(find_check(report, "ar") == nullptr, "POSIX ar is not checked on Windows");
+        ctx.expect(find_check(report, "gzip") == nullptr, "POSIX gzip is not checked on Windows");
+    }
+
+    // 5. Windows clangd major version mismatch triggers Warn with hint
+    {
+        MockDoctorRunner mismatch_runner;
+        mismatch_runner.tools = {
+            {"cl.exe", "Microsoft (R) C/C++ Optimizing Compiler Version 19.50.35722 for x64\n"},
+            {"link.exe", "Microsoft (R) Incremental Linker Version 14.50.35722.0\n"},
+            {"lib.exe", "Microsoft (R) Library Manager Version 14.50.35722.0\n"},
+            {"clang++.exe", "clang version 20.1.8\nTarget: x86_64-pc-windows-msvc\n"},
+            {"clangd.exe", "clangd version 18.1.3\n"},
+        };
+        const auto report = argo::build::run_doctor(
+            mismatch_runner, std::filesystem::path(R"(C:\nonexistent_argo)"));
+        const auto* clangd_chk = find_check(report, "clangd");
+        ctx.expect(clangd_chk != nullptr && clangd_chk->status == argo::build::DoctorStatus::Warn,
+                   "mismatched clangd major version is Warn on Windows");
+        if (clangd_chk != nullptr) {
+            ctx.expect(clangd_chk->hint.find("18") != std::string::npos &&
+                           clangd_chk->hint.find("20") != std::string::npos,
+                       "mismatched clangd hint mentions both 18 and 20");
+        }
+    }
+
+    // 6. Default Windows cache root resolution (no override -> LOCALAPPDATA/argo/cache or USERPROFILE)
+    {
+        MockDoctorRunner empty_runner;
+        const auto report = argo::build::run_doctor(empty_runner);
+        ctx.expect(!report.cache_root.empty(), "default Windows cache root is non-empty");
+        const std::string root_str = report.cache_root.string();
+        ctx.expect(root_str.find("argo") != std::string::npos ||
+                       std::getenv("ARGO_CACHE_DIR") != nullptr,
+                   "default Windows cache root includes argo cache path");
+    }
+
+    // 7. Live Windows host probe smoke test via NativeProcessRunner
+    {
+        argo::process::NativeProcessRunner live_runner;
+        auto tmp = argo::test::TempDir::create("doctor-live-win");
+        ctx.expect(tmp.has_value(), "created temp dir for live doctor");
+        if (tmp) {
+            const auto report = argo::build::run_doctor(live_runner, tmp->path());
+            ctx.expect(report.checks.size() >= 20, "live Windows doctor ran all expected checks");
+            ctx.expect(report.is_healthy(false), "live Windows dev host is healthy");
+            ctx.expect_eq(report.missing_count, std::size_t{0},
+                          "live Windows host has zero missing required checks");
+            const auto* cl_chk = find_check(report, "cl.exe");
+            ctx.expect(cl_chk != nullptr && cl_chk->status == argo::build::DoctorStatus::Ok,
+                       "live Windows host detected cl.exe");
+            const auto* std_ixx_chk = find_check(report, "std.ixx");
+            ctx.expect(std_ixx_chk != nullptr &&
+                           std_ixx_chk->status == argo::build::DoctorStatus::Ok,
+                       "live Windows host detected MSVC STL std.ixx");
+            const auto* vs_env_chk = find_check(report, "vs-env");
+            ctx.expect(vs_env_chk != nullptr && vs_env_chk->status == argo::build::DoctorStatus::Ok,
+                       "live Windows host detected vs-env");
+            const auto* tar_chk = find_check(report, "tar");
+            ctx.expect(tar_chk != nullptr && tar_chk->status == argo::build::DoctorStatus::Ok,
+                       "live Windows host detected tar.exe");
+            const auto* curl_chk = find_check(report, "curl");
+            ctx.expect(curl_chk != nullptr && curl_chk->status == argo::build::DoctorStatus::Ok,
+                       "live Windows host detected curl.exe");
+            const std::string text = argo::build::format_doctor_report(report, false);
+            ctx.expect(text.find("Argo Doctor Report") != std::string::npos,
+                       "live Windows doctor formatted cleanly");
+        }
+    }
+#else
+    // 3. Mocked full healthy Unix environment + real cache breakdown directory
     {
         auto tmp = argo::test::TempDir::create("doctor-cache");
         ctx.expect(tmp.has_value(), "created temp cache dir");
@@ -165,7 +479,7 @@ int main() {
         }
     }
 
-    // 3. Missing compilers & ar triggers Missing status; optional tools trigger Warn with hints
+    // 4. Missing compilers & ar triggers Missing status; optional tools trigger Warn with hints
     {
         MockDoctorRunner empty_runner;
         const auto report =
@@ -184,7 +498,7 @@ int main() {
                    "missing mold/lld is Warn");
     }
 
-    // 4. Fallback tool detection (`clang++`, `ld.lld`, `clang-format`)
+    // 5. Fallback tool detection (`clang++`, `ld.lld`, `clang-format`)
     {
         MockDoctorRunner fallback_runner;
         fallback_runner.tools = {
@@ -209,7 +523,7 @@ int main() {
         ctx.expect(!report.is_healthy(true), "strict mode fails when warnings are present");
     }
 
-    // 5. clangd major version mismatch against clang++ triggers Warn with upgrade hint
+    // 6. clangd major version mismatch against clang++ triggers Warn with upgrade hint
     {
         MockDoctorRunner mismatch_runner;
         mismatch_runner.tools = {
@@ -232,59 +546,8 @@ int main() {
         }
     }
 
-    // 6. g++ vs std.cc major-version parsing & mismatch warning checks
+    // 7. End-to-end run_doctor check against mocked g++ whenever host has any std.cc
     {
-        // Pure version parsers
-        ctx.expect(argo::build::parse_gcc_major_version(
-                       "g++-16 (Ubuntu 16-20260101-0ubuntu1) 16.0.1 20260101 (experimental)") == 16,
-                   "parses GCC 16 from Ubuntu experimental version line");
-        ctx.expect(argo::build::parse_gcc_major_version("g++-15 (Ubuntu 15.2.0-4ubuntu1) 15.2.0") ==
-                       15,
-                   "parses GCC 15 from Ubuntu version line");
-        ctx.expect(argo::build::parse_gcc_major_version("g++ (GCC) 15.2.1 20250808") == 15,
-                   "parses GCC 15 from generic GCC version line");
-        ctx.expect(!argo::build::parse_gcc_major_version("not-a-compiler").has_value(),
-                   "returns nullopt for unparseable GCC version line");
-
-        ctx.expect(argo::build::parse_std_cc_major_version("/usr/include/c++/15/bits/std.cc") == 15,
-                   "parses std.cc major version 15");
-        ctx.expect(argo::build::parse_std_cc_major_version(
-                       "/usr/local/include/c++/16/bits/std.cc") == 16,
-                   "parses std.cc major version 16");
-        ctx.expect(!argo::build::parse_std_cc_major_version("/custom/path/std.cc").has_value(),
-                   "returns nullopt for non-versioned std.cc path");
-
-        // Pure std.cc check evaluation: mismatch -> Warn, match -> Ok
-        const auto mismatch = argo::build::evaluate_std_cc_check(
-            std::filesystem::path("/usr/include/c++/15/bits/std.cc"), 16, /*has_gcc=*/true,
-            /*has_std_cppm=*/true);
-        ctx.expect(mismatch.status == argo::build::DoctorStatus::Warn,
-                   "g++ v16 with std.cc v15 reports DoctorStatus::Warn");
-        ctx.expect_eq(mismatch.detail,
-                      std::string("/usr/include/c++/15/bits/std.cc (version mismatch: g++ is v16, "
-                                  "std.cc is v15)"),
-                      "mismatch detail states g++ and std.cc major versions");
-        ctx.expect_eq(mismatch.hint,
-                      std::string("install libstdc++-16-dev so --toolchain gcc matches g++-16"),
-                      "mismatch hint gives actionable install command");
-
-        const auto matched = argo::build::evaluate_std_cc_check(
-            std::filesystem::path("/usr/include/c++/15/bits/std.cc"), 15, /*has_gcc=*/true,
-            /*has_std_cppm=*/true);
-        ctx.expect(matched.status == argo::build::DoctorStatus::Ok,
-                   "g++ v15 with std.cc v15 reports DoctorStatus::Ok");
-        ctx.expect_eq(matched.detail, std::string("/usr/include/c++/15/bits/std.cc"),
-                      "matched std.cc detail is clean path");
-        ctx.expect(matched.hint.empty(), "matched std.cc emits empty hint");
-
-        const auto missing_16 = argo::build::evaluate_std_cc_check(
-            std::nullopt, 16, /*has_gcc=*/true, /*has_std_cppm=*/false);
-        ctx.expect(missing_16.status == argo::build::DoctorStatus::Missing,
-                   "missing std.cc with g++ only reports Missing");
-        ctx.expect(missing_16.hint.find("libstdc++-16-dev") != std::string::npos,
-                   "missing std.cc hint matches detected g++ major version");
-
-        // End-to-end run_doctor check against mocked g++ whenever host has any std.cc
         constexpr std::array<std::string_view, 5> kHostStdCc = {
             "/usr/include/c++/16/bits/std.cc",
             "/usr/local/include/c++/16/bits/std.cc",
@@ -300,7 +563,6 @@ int main() {
             }
         }
         if (host_std_ver) {
-            // Mock a g++ with a guaranteed-different major version (99) -> Warn
             MockDoctorRunner gcc_mismatch_runner;
             gcc_mismatch_runner.tools = {
                 {"clang++-21", "Ubuntu clang version 21.1.0\n"},
@@ -320,7 +582,6 @@ int main() {
                            "run_doctor std.cc hint suggests matching libstdc++-dev");
             }
 
-            // Mock a g++ matching the detected host std.cc major version -> Ok
             MockDoctorRunner gcc_match_runner;
             gcc_match_runner.tools = {
                 {"clang++-21", "Ubuntu clang version 21.1.0\n"},
@@ -334,8 +595,7 @@ int main() {
                        "run_doctor emits Ok when mocked g++ version matches host std.cc version");
         }
 
-        // Bug #3: When both g++-16 and g++-15 exist, run_doctor prefers g++-16 (aligned with
-        // discover_gcc_config).
+        // When both g++-16 and g++-15 exist, run_doctor prefers g++-16.
         {
             MockDoctorRunner dual_gcc_runner;
             dual_gcc_runner.tools = {
@@ -353,9 +613,9 @@ int main() {
         }
     }
 
-    // 7. Live host probe smoke test via PosixProcessRunner
+    // 8. Live host probe smoke test via NativeProcessRunner
     {
-        argo::process::PosixProcessRunner live_runner;
+        argo::process::NativeProcessRunner live_runner;
         auto tmp = argo::test::TempDir::create("doctor-live");
         ctx.expect(tmp.has_value(), "created temp dir for live doctor");
         if (tmp) {
@@ -369,8 +629,6 @@ int main() {
             ctx.expect(text.find("Argo Doctor Report") != std::string::npos,
                        "live doctor formatted cleanly");
 
-            // Bug #3 live parity check: when host has a paired GCC + matching std.cc,
-            // `argo doctor` and `discover_gcc_config()` agree on the exact compiler binary!
             const auto* gcc_chk = find_check(report, "g++");
             const auto* std_cc_chk = find_check(report, "std.cc");
             const auto gcc_cfg = argo::toolchain::discover_gcc_config();
@@ -382,6 +640,7 @@ int main() {
             }
         }
     }
+#endif
 
     return ctx.summary();
 }

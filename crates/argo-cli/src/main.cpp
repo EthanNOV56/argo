@@ -14,21 +14,28 @@ import argo.json;
 import argo.manifest;
 import argo.pool;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.registry;
 import argo.resolver;
 import argo.semver;
 import argo.toolchain;
+import argo.toolchain.clang_cl;
 import argo.toolchain.gcc;
+import argo.toolchain.msvc;
+import argo.toolchain.vs_env;
 import argo.ui;
 import argo.watch;
 
 namespace {
 
 volatile std::sig_atomic_t g_sigint_received = 0;
+std::atomic<argo::watch::NativeFileWatcher*> g_active_watcher{nullptr};
 
 void handle_sigint(int) noexcept {
     g_sigint_received = 1;
+    if (auto* watcher = g_active_watcher.load(std::memory_order_acquire); watcher != nullptr) {
+        watcher->request_stop();
+    }
 }
 
 class ScopedSigIntGuard {
@@ -49,6 +56,18 @@ class ScopedSigIntGuard {
 
   private:
     void (*prev_)(int) = SIG_DFL;
+};
+
+class ScopedActiveWatcher {
+  public:
+    explicit ScopedActiveWatcher(argo::watch::NativeFileWatcher* watcher) noexcept {
+        g_active_watcher.store(watcher, std::memory_order_release);
+    }
+    ~ScopedActiveWatcher() {
+        g_active_watcher.store(nullptr, std::memory_order_release);
+    }
+    ScopedActiveWatcher(const ScopedActiveWatcher&) = delete;
+    ScopedActiveWatcher& operator=(const ScopedActiveWatcher&) = delete;
 };
 
 template <typename T> using Result = std::expected<T, std::string>;
@@ -108,11 +127,26 @@ resolve_install_root(const std::optional<std::filesystem::path>& cli_root) {
     if (const auto env_root = read_env("ARGO_INSTALL_ROOT")) {
         return std::filesystem::path(*env_root);
     }
+#ifdef _WIN32
+    if (const auto argo_home = read_env("ARGO_HOME")) {
+        return std::filesystem::path(*argo_home);
+    }
+    if (const auto userprofile = read_env("USERPROFILE")) {
+        return std::filesystem::path(*userprofile) / ".argo";
+    }
+    if (const auto home = read_env("HOME")) {
+        return std::filesystem::path(*home) / ".argo";
+    }
+    return std::unexpected(
+        "USERPROFILE/ARGO_HOME/ARGO_INSTALL_ROOT is not set; pass '--root <dir>' to specify "
+        "install prefix");
+#else
     if (const auto home = read_env("HOME")) {
         return std::filesystem::path(*home) / ".local";
     }
     return std::unexpected(
         "HOME/ARGO_INSTALL_ROOT is not set; pass '--root <dir>' to specify install prefix");
+#endif
 }
 
 class VerboseProcessRunner final : public argo::process::ProcessRunner {
@@ -125,7 +159,7 @@ class VerboseProcessRunner final : public argo::process::ProcessRunner {
         if (reporter_ != nullptr && reporter_->verbosity() == argo::ui::Verbosity::Verbose &&
             !spec.args.empty()) {
             std::scoped_lock lock(log_mtx_);
-            for (const std::string_view key : {"LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"}) {
+            for (const std::string_view key : {"LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PATH"}) {
                 if (const auto it = spec.env_overrides.find(std::string(key));
                     it != spec.env_overrides.end()) {
                     reporter_->detail(std::format("{}={}", it->first, it->second));
@@ -138,7 +172,7 @@ class VerboseProcessRunner final : public argo::process::ProcessRunner {
 
   private:
     const argo::ui::Reporter* reporter_ = nullptr;
-    argo::process::PosixProcessRunner inner_{};
+    argo::process::NativeProcessRunner inner_{};
     std::mutex log_mtx_{};
 };
 
@@ -191,7 +225,11 @@ struct Dispatcher {
         if (!cfg.toolchain.empty()) {
             return cfg.toolchain;
         }
+#ifdef _WIN32
+        return {};
+#else
         return "clang";
+#endif
     }
 
     [[nodiscard]] std::string effective_wrapper(const argo::config::GlobalConfig& cfg) const {
@@ -224,6 +262,20 @@ struct Dispatcher {
 
     [[nodiscard]] Result<std::unique_ptr<argo::toolchain::Toolchain>>
     make_toolchain(std::string_view name) const {
+        if (name == "msvc") {
+            auto cfg = argo::toolchain::discover_msvc_config(runner);
+            if (!cfg) {
+                return std::unexpected(cfg.error());
+            }
+            return std::make_unique<argo::toolchain::MsvcToolchain>(std::move(*cfg));
+        }
+        if (name == "clang-cl") {
+            auto cfg = argo::toolchain::discover_clang_cl_config(runner);
+            if (!cfg) {
+                return std::unexpected(cfg.error());
+            }
+            return std::make_unique<argo::toolchain::ClangClToolchain>(std::move(*cfg));
+        }
         if (name == "gcc") {
             auto cfg = argo::toolchain::discover_gcc_config();
             if (!cfg) {
@@ -231,11 +283,44 @@ struct Dispatcher {
             }
             return std::make_unique<argo::toolchain::GccToolchain>(std::move(*cfg));
         }
-        auto cfg = argo::toolchain::discover_clang_config();
-        if (!cfg) {
-            return std::unexpected(cfg.error());
+        if (name == "clang") {
+            auto cfg = argo::toolchain::discover_clang_config();
+            if (!cfg) {
+                return std::unexpected(cfg.error());
+            }
+            return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
         }
-        return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
+        if (name.empty()) {
+#ifdef _WIN32
+            // Windows auto-detection priority: msvc -> clang -> clang-cl
+            auto msvc_cfg = argo::toolchain::discover_msvc_config(runner);
+            if (msvc_cfg) {
+                return std::make_unique<argo::toolchain::MsvcToolchain>(std::move(*msvc_cfg));
+            }
+            auto clang_cfg = argo::toolchain::discover_clang_config();
+            if (clang_cfg) {
+                return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*clang_cfg));
+            }
+            auto cl_cfg = argo::toolchain::discover_clang_cl_config(runner);
+            if (cl_cfg) {
+                return std::make_unique<argo::toolchain::ClangClToolchain>(std::move(*cl_cfg));
+            }
+            return std::unexpected(std::format(
+                "no usable Windows C++23 toolchain found (tried msvc, clang, clang-cl):\n"
+                "  msvc:     {}\n"
+                "  clang:    {}\n"
+                "  clang-cl: {}",
+                msvc_cfg.error(), clang_cfg.error(), cl_cfg.error()));
+#else
+            auto cfg = argo::toolchain::discover_clang_config();
+            if (!cfg) {
+                return std::unexpected(cfg.error());
+            }
+            return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
+#endif
+        }
+        return std::unexpected(std::format(
+            "unsupported toolchain '{}' (expected 'msvc', 'clang', 'clang-cl', or 'gcc')", name));
     }
 
     [[nodiscard]] Result<void> sync_workspace_lockfile(const argo::build::LoadedWorkspace& ws,
@@ -371,12 +456,12 @@ struct Dispatcher {
         if (!cfg) {
             return;
         }
-        const std::string tc_name = effective_toolchain_name(*cfg);
-        const auto tc = make_toolchain(tc_name);
+        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
         if (!tc) {
             reporter.warning(std::format("compile_commands.json skipped: {}", tc.error()));
             return;
         }
+        const std::string tc_name((*tc)->toolchain_id());
         const std::size_t jobs = effective_jobs(cli_jobs, *cfg);
         const auto exec = make_exec_options(*ws, *cfg, tc_name);
         if (ws->is_workspace) {
@@ -529,11 +614,11 @@ struct Dispatcher {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const std::string tc_name = effective_toolchain_name(*cfg);
-        const auto tc = make_toolchain(tc_name);
+        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
         if (!tc) {
             return std::unexpected(tc.error());
         }
+        const std::string tc_name((*tc)->toolchain_id());
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
         const bool want_examples =
             cmd.build_examples || cmd.example_filter.has_value() || cmd.all_targets;
@@ -694,11 +779,11 @@ struct Dispatcher {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const std::string tc_name = effective_toolchain_name(*cfg);
-        const auto tc = make_toolchain(tc_name);
+        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
         if (!tc) {
             return std::unexpected(tc.error());
         }
+        const std::string tc_name((*tc)->toolchain_id());
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
         if (auto lk = sync_workspace_lockfile(*ws, *cfg); !lk) {
             return std::unexpected(lk.error());
@@ -736,11 +821,11 @@ struct Dispatcher {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const std::string tc_name = effective_toolchain_name(*cfg);
-        const auto tc = make_toolchain(tc_name);
+        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
         if (!tc) {
             return std::unexpected(tc.error());
         }
+        const std::string tc_name((*tc)->toolchain_id());
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
         if (auto lk = sync_workspace_lockfile(*ws, *cfg); !lk) {
             return std::unexpected(lk.error());
@@ -779,11 +864,11 @@ struct Dispatcher {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const std::string tc_name = effective_toolchain_name(*cfg);
-        const auto tc = make_toolchain(tc_name);
+        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
         if (!tc) {
             return std::unexpected(tc.error());
         }
+        const std::string tc_name((*tc)->toolchain_id());
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
         if (auto lk = sync_workspace_lockfile(*ws, *cfg, /*include_dev=*/true); !lk) {
             return std::unexpected(lk.error());
@@ -831,11 +916,11 @@ struct Dispatcher {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const std::string tc_name = effective_toolchain_name(*cfg);
-        const auto tc = make_toolchain(tc_name);
+        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
         if (!tc) {
             return std::unexpected(tc.error());
         }
+        const std::string tc_name((*tc)->toolchain_id());
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
         if (auto lk = sync_workspace_lockfile(*ws, *cfg, /*include_dev=*/true); !lk) {
             return std::unexpected(lk.error());
@@ -990,11 +1075,11 @@ struct Dispatcher {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const std::string tc_name = effective_toolchain_name(*cfg);
-        const auto tc = make_toolchain(tc_name);
+        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
         if (!tc) {
             return std::unexpected(tc.error());
         }
+        const std::string tc_name((*tc)->toolchain_id());
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
         if (auto lk = sync_workspace_lockfile(*ws, *cfg); !lk) {
             return std::unexpected(lk.error());
@@ -1084,11 +1169,11 @@ struct Dispatcher {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const std::string tc_name = effective_toolchain_name(*cfg);
-        const auto tc = make_toolchain(tc_name);
+        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
         if (!tc) {
             return std::unexpected(tc.error());
         }
+        const std::string tc_name((*tc)->toolchain_id());
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
         if (auto lk = sync_workspace_lockfile(*ws, *cfg, /*include_dev=*/cmd.all_targets); !lk) {
             return std::unexpected(lk.error());
@@ -1456,11 +1541,11 @@ struct Dispatcher {
                 return std::unexpected(std::move(err));
             };
             if (added->is_xrepo) {
-                const std::string tc_name = effective_toolchain_name(*cfg);
-                const auto tc = make_toolchain(tc_name);
+                const auto tc = make_toolchain(effective_toolchain_name(*cfg));
                 if (!tc) {
                     return fail_or_interrupt(tc.error());
                 }
+                const std::string tc_name((*tc)->toolchain_id());
                 argo::build::XrepoOptions xopts{
                     .toolchain = tc_name,
                     .stdlib = std::string((*tc)->stdlib_name()),
@@ -1634,11 +1719,11 @@ struct Dispatcher {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const std::string tc_name = effective_toolchain_name(*cfg);
-        const auto tc = make_toolchain(tc_name);
+        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
         if (!tc) {
             return std::unexpected(tc.error());
         }
+        const std::string tc_name((*tc)->toolchain_id());
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
 
         std::optional<std::filesystem::path> install_path = cmd.path;
@@ -1733,11 +1818,11 @@ struct Dispatcher {
             return std::unexpected(cfg.error());
         }
         if (!cmd.no_verify) {
-            const std::string tc_name = effective_toolchain_name(*cfg);
-            const auto tc = make_toolchain(tc_name);
+            const auto tc = make_toolchain(effective_toolchain_name(*cfg));
             if (!tc) {
                 return std::unexpected(tc.error());
             }
+            const std::string tc_name((*tc)->toolchain_id());
             const auto exec = make_exec_options(*ws, *cfg, tc_name);
             reporter.status("Verifying", member->name);
             if (auto r = argo::build::check_project(
@@ -1754,13 +1839,7 @@ struct Dispatcher {
         }
 
         // Resolve local index directory (support direct path or file:// URL).
-        std::filesystem::path index_dir;
-        constexpr std::string_view kFilePrefix = "file://";
-        if (reg->second.starts_with(kFilePrefix)) {
-            index_dir = std::filesystem::path(reg->second.substr(kFilePrefix.size()));
-        } else {
-            index_dir = std::filesystem::path(reg->second);
-        }
+        const std::filesystem::path index_dir = argo::registry::file_url_to_path(reg->second);
 
         argo::registry::RegistryVersionRecord meta;
         meta.name = member->manifest.package.name;
@@ -1860,13 +1939,7 @@ struct Dispatcher {
         if (!reg) {
             return std::unexpected(reg.error());
         }
-        std::filesystem::path index_dir;
-        constexpr std::string_view kFilePrefix = "file://";
-        if (reg->second.starts_with(kFilePrefix)) {
-            index_dir = std::filesystem::path(reg->second.substr(kFilePrefix.size()));
-        } else {
-            index_dir = std::filesystem::path(reg->second);
-        }
+        const std::filesystem::path index_dir = argo::registry::file_url_to_path(reg->second);
         if (auto r = argo::registry::yank_in_registry(index_dir, cmd.package, cmd.version, cmd.undo,
                                                       runner);
             !r) {
@@ -1956,23 +2029,45 @@ struct Dispatcher {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const std::string tc_name = effective_toolchain_name(*cfg);
-        const auto tc = make_toolchain(tc_name);
+        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
         if (!tc) {
             return std::unexpected(tc.error());
         }
+        const std::string tc_name((*tc)->toolchain_id());
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
 
         const auto mode = cmd.asan_only   ? argo::build::IrimMode::StrictAsanUbsan
                           : cmd.tsan_only ? argo::build::IrimMode::Tsan
                                           : argo::build::IrimMode::Both;
 
+#ifdef _WIN32
+        constexpr bool kIsWindows = true;
+#else
+        constexpr bool kIsWindows = false;
+#endif
+        const std::string_view active_tc_id = (*tc)->toolchain_id();
+        for (const auto& note : argo::build::irim_skip_notes(mode, active_tc_id, kIsWindows)) {
+            reporter.warning(note);
+        }
+        if (kIsWindows && mode == argo::build::IrimMode::Tsan) {
+            return std::unexpected(
+                "ThreadSanitizer (TSan) is not supported on Windows; run `argo irim --asan-only` "
+                "or omit `--tsan-only` to run the supported Windows sanitizer pass");
+        }
+
         int total_passed = 0;
         int total_failed = 0;
         for (const auto* member : *members) {
             const auto base_opts = argo::build::resolve_compile_options(
                 member->manifest, argo::toolchain::BuildProfile::Debug, member->root_dir);
-            const auto passes = argo::build::build_irim_passes(base_opts, mode);
+            const auto passes =
+                argo::build::build_irim_passes(base_opts, mode, active_tc_id, kIsWindows);
+            if (passes.empty()) {
+                return std::unexpected(std::format(
+                    "no supported irim sanitizer passes available for toolchain '{}' on this "
+                    "platform",
+                    active_tc_id));
+            }
 
             for (const auto& pass : passes) {
                 reporter.status("Checking", std::format("{} [irim: {}]", member->name, pass.name));
@@ -2078,11 +2173,11 @@ struct Dispatcher {
             if (!cfg) {
                 return std::unexpected(cfg.error());
             }
-            const std::string tc_name = effective_toolchain_name(*cfg);
-            const auto tc = make_toolchain(tc_name);
+            const auto tc = make_toolchain(effective_toolchain_name(*cfg));
             if (!tc) {
                 return std::unexpected(tc.error());
             }
+            const std::string tc_name((*tc)->toolchain_id());
             const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
             if (auto lk = sync_workspace_lockfile(*ws, *cfg); !lk) {
                 return std::unexpected(lk.error());
@@ -2128,11 +2223,11 @@ struct Dispatcher {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const std::string tc_name = effective_toolchain_name(*cfg);
-        const auto tc = make_toolchain(tc_name);
+        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
         if (!tc) {
             return std::unexpected(tc.error());
         }
+        const std::string tc_name((*tc)->toolchain_id());
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
         const auto exec = make_exec_options(*ws, *cfg, tc_name);
 
@@ -2220,17 +2315,19 @@ struct Dispatcher {
         const std::array<std::filesystem::path, 1> roots{ws->root_dir};
         argo::watch::WatchOptions wopts;
         wopts.debounce_ms = static_cast<std::uint32_t>(cmd.debounce_ms);
-        auto watcher = argo::watch::InotifyWatcher::create(roots, wopts);
+        ScopedSigIntGuard sigint_guard;
+        auto watcher = argo::watch::NativeFileWatcher::create(roots, wopts);
         if (!watcher) {
             return std::unexpected(watcher.error());
         }
+        ScopedActiveWatcher watcher_guard(&*watcher);
 
-        while (true) {
+        while (!sigint_guard.interrupted()) {
             auto batch = watcher->wait_for_batch();
             if (!batch) {
                 return std::unexpected(batch.error());
             }
-            if (batch->empty()) {
+            if (batch->empty() || sigint_guard.interrupted()) {
                 return 0;
             }
             reporter.status(
@@ -2239,6 +2336,7 @@ struct Dispatcher {
                 reporter.error(r.error());
             }
         }
+        return 0;
     }
 
     [[nodiscard]] Result<int> operator()(const argo::cli::CompletionsCommand& cmd) const {
@@ -2295,12 +2393,20 @@ struct Dispatcher {
                                     gen->item_count, gen->index_html.string()));
         if (cmd.open) {
             argo::process::CommandSpec spec;
-#ifdef __APPLE__
+#ifdef _WIN32
+            spec.args = {"cmd.exe", "/c", "start", "", gen->index_html.string()};
+#elif defined(__APPLE__)
             spec.args = {"open", gen->index_html.string()};
 #else
             spec.args = {"xdg-open", gen->index_html.string()};
 #endif
-            (void)runner.run(spec);
+            if (const auto open_res = runner.run(spec); !open_res) {
+                reporter.warning(std::format("failed to open '{}': {}", gen->index_html.string(),
+                                             open_res.error()));
+            } else if (open_res->exit_code != 0) {
+                reporter.warning(std::format("browser launcher exited with code {} for '{}'",
+                                             open_res->exit_code, gen->index_html.string()));
+            }
         }
         return 0;
     }
@@ -2469,11 +2575,11 @@ struct Dispatcher {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const std::string tc_name = effective_toolchain_name(*cfg);
-        const auto tc = make_toolchain(tc_name);
+        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
         if (!tc) {
             return std::unexpected(tc.error());
         }
+        const std::string tc_name((*tc)->toolchain_id());
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
         const auto exec = make_exec_options(*ws, *cfg, tc_name);
 
@@ -2548,11 +2654,11 @@ struct Dispatcher {
         }
 
         if (!xrepo_pkgs.empty()) {
-            const std::string tc_name = effective_toolchain_name(*cfg);
-            const auto tc = make_toolchain(tc_name);
+            const auto tc = make_toolchain(effective_toolchain_name(*cfg));
             if (!tc) {
                 return std::unexpected(tc.error());
             }
+            const std::string tc_name((*tc)->toolchain_id());
             argo::build::XrepoOptions xopts;
             xopts.toolchain = tc_name;
             xopts.stdlib = std::string((*tc)->stdlib_name());
@@ -2638,11 +2744,11 @@ struct Dispatcher {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const std::string tc_name = effective_toolchain_name(*cfg);
-        const auto tc = make_toolchain(tc_name);
+        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
         if (!tc) {
             return std::unexpected(tc.error());
         }
+        const std::string tc_name((*tc)->toolchain_id());
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
         if (auto lk = sync_workspace_lockfile(*ws, *cfg); !lk) {
             return std::unexpected(lk.error());
@@ -2807,7 +2913,7 @@ struct Dispatcher {
     if (!inv) {
         if (inv.error().starts_with("unknown command '")) {
             if (const auto ext = argo::cli::resolve_external_subcommand(args)) {
-                argo::process::PosixProcessRunner raw_runner;
+                argo::process::NativeProcessRunner raw_runner;
                 argo::process::CommandSpec spec;
                 spec.args.reserve(1 + ext->forwarded_args.size());
                 spec.args.push_back(ext->executable.string());
@@ -2843,6 +2949,7 @@ struct Dispatcher {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    argo::ui::init_console();
     try {
         const auto args = collect_args(argc, argv);
         const auto res = run(args);

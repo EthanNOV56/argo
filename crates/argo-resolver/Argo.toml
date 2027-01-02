@@ -5,8 +5,22 @@ edition = { workspace = true }
 license = { workspace = true }
 description = "PubGrub CDCL dependency solver, Git source cache, and sharded Git Index Registry client for Argo"
 
-[build]
-flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type", "-Wdeprecated-copy-dtor"]
+[lints.cxx]
+all = "warn"
+extra = "warn"
+pedantic = "warn"
+conversion = "warn"
+shadow = "warn"
+return-type = "deny"
+
+[target.'cfg(not(msvc))'.build]
+flags = ["-Wdeprecated-copy-dtor"]
+
+[target.'cfg(windows)'.build]
+defines = ["_CRT_SECURE_NO_WARNINGS"]
+
+[target.'cfg(msvc)'.build]
+flags = ["/bigobj"]
 
 [dependencies]
 argo-core = { workspace = true }

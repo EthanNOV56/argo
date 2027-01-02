@@ -3,14 +3,19 @@ export module argo.build.doctor;
 import std;
 import argo.fs;
 import argo.process;
+import argo.toolchain.vs_env;
 
 // ---------------------------------------------------------------------------
 // Public API (exported from `argo.build.doctor`)
 // Environment & toolchain diagnostics (`argo doctor`):
-// - Probes C++23 compilers (`clang++-21`/`clang++`, `g++-16`/`g++-15`/`g++`), std module
-//   sources (`std.cppm`, `bits/std.cc`), fast linkers (`mold`, `ld.lld`), `ar`,
-//   companion developer tools (`clangd`, `clang-format`, `clang-tidy`, `clang-scan-deps`,
-//   `llvm-profdata`, `pkg-config`, `git`, `tar`, `gzip`, `curl`, `sccache`).
+// - On Unix: probes C++23 compilers (`clang++-22..19`/`clang++`,
+//   `g++-16`/`g++-15`/`g++`), std module sources (`std.cppm`, `bits/std.cc`),
+//   fast linkers (`mold`, `ld.lld`), `ar`, and companion developer tools.
+// - On Windows: probes Visual Studio / MSVC (`cl.exe`, `link.exe`, `lib.exe`,
+//   MSVC STL `std.ixx`, `vs_env` active Dev Shell vs cached snapshot), Windows
+//   LLVM/Clang tools (`clang++.exe`, `clang-cl.exe`, `lld-link.exe`,
+//   `llvm-lib.exe`, `clang-scan-deps.exe`, `clangd.exe`, `clang-format.exe`,
+//   `clang-tidy.exe`, `llvm-profdata.exe`), and Windows system tools.
 // - Summarizes global cache directory usage (`std/`, `git/`, `registry/`, `cas/`).
 // - Renders human-readable (plain or ANSI) and JSON diagnostic reports.
 // ---------------------------------------------------------------------------
@@ -94,18 +99,6 @@ namespace argo::build {
 
 namespace {
 
-[[nodiscard]] std::string trim_first_line(std::string_view text) {
-    const std::size_t nl = text.find('\n');
-    std::string_view line = (nl == std::string_view::npos) ? text : text.substr(0, nl);
-    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
-        line.remove_suffix(1);
-    }
-    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
-        line.remove_prefix(1);
-    }
-    return std::string(line);
-}
-
 [[nodiscard]] std::optional<int> parse_major_version(std::string_view version_line) noexcept {
     constexpr std::string_view kMarker = "version ";
     const std::size_t pos = version_line.find(kMarker);
@@ -133,6 +126,175 @@ struct ProbeHit {
     std::string binary;
     std::string version_line;
 };
+
+#ifdef _WIN32
+
+[[nodiscard]] std::string extract_best_version_line(std::string_view text) {
+    std::string first_nonempty;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        std::string_view line =
+            (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+        while (!line.empty() &&
+               (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+            line.remove_suffix(1);
+        }
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+            line.remove_prefix(1);
+        }
+        if (!line.empty()) {
+            if (first_nonempty.empty()) {
+                first_nonempty = std::string(line);
+            }
+            if (line.find("version") != std::string_view::npos ||
+                line.find("Version") != std::string_view::npos ||
+                line.find("LLD") != std::string_view::npos ||
+                line.find("OVERVIEW") != std::string_view::npos ||
+                line.find("bsdtar") != std::string_view::npos) {
+                return std::string(line);
+            }
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    return first_nonempty;
+}
+
+[[nodiscard]] std::optional<ProbeHit>
+probe_win_tool(argo::process::ProcessRunner& runner, std::span<const std::string> candidates,
+               std::span<const std::string_view> extra_args,
+               const std::map<std::string, std::string>& env_overrides = {},
+               bool allow_nonzero_with_banner = false) {
+    std::vector<std::string> seen;
+    for (const auto& cand : candidates) {
+        if (cand.empty() || std::ranges::find(seen, cand) != seen.end()) {
+            continue;
+        }
+        seen.push_back(cand);
+        argo::process::CommandSpec spec;
+        spec.args.reserve(1 + extra_args.size());
+        spec.args.push_back(cand);
+        for (const std::string_view a : extra_args) {
+            spec.args.emplace_back(a);
+        }
+        spec.capture_output = true;
+        spec.env_overrides = env_overrides;
+        const auto res = runner.run(spec);
+        if (!res) {
+            continue;
+        }
+        const std::string detail = extract_best_version_line(res->output);
+        if (res->exit_code == 0 || (allow_nonzero_with_banner && !detail.empty())) {
+            return ProbeHit{cand, detail.empty() ? cand : detail};
+        }
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::string normalize_win_path_key(std::string_view raw) {
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '"')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '"')) {
+        raw.remove_suffix(1);
+    }
+    std::string out;
+    out.reserve(raw.size());
+    for (const char c : raw) {
+        if (c == '\\') {
+            out.push_back('/');
+        } else if (c >= 'A' && c <= 'Z') {
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else {
+            out.push_back(c);
+        }
+    }
+    while (out.size() > 1 && out.back() == '/') {
+        if (out.size() == 3 && out[1] == ':') {
+            break;
+        }
+        out.pop_back();
+    }
+    return out;
+}
+
+[[nodiscard]] std::optional<std::filesystem::path> resolve_windows_argo_bin_dir() {
+    if (const char* argo_home = std::getenv("ARGO_HOME");
+        argo_home != nullptr && argo_home[0] != '\0') {
+        return std::filesystem::path(argo_home) / "bin";
+    }
+    if (const char* userprofile = std::getenv("USERPROFILE");
+        userprofile != nullptr && userprofile[0] != '\0') {
+        return std::filesystem::path(userprofile) / ".argo" / "bin";
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] bool is_dir_on_windows_path(const std::filesystem::path& target_dir) {
+    const char* path_env = std::getenv("PATH");
+    if (path_env == nullptr || path_env[0] == '\0') {
+        return false;
+    }
+    const std::string target_key = normalize_win_path_key(target_dir.string());
+    if (target_key.empty()) {
+        return false;
+    }
+    std::string_view rem(path_env);
+    while (true) {
+        const std::size_t sep = rem.find(';');
+        const std::string_view entry = (sep == std::string_view::npos) ? rem : rem.substr(0, sep);
+        if (!entry.empty() && normalize_win_path_key(entry) == target_key) {
+            return true;
+        }
+        if (sep == std::string_view::npos) {
+            break;
+        }
+        rem.remove_prefix(sep + 1);
+    }
+    return false;
+}
+
+[[nodiscard]] std::string lookup_windows_sdk_summary(const argo::toolchain::VsEnv& vs) {
+    auto lookup = [&](const char* key) -> std::string {
+        if (const auto it = vs.env_overrides.find(key);
+            it != vs.env_overrides.end() && !it->second.empty()) {
+            return it->second;
+        }
+        if (const char* v = std::getenv(key); v != nullptr && v[0] != '\0') {
+            return std::string(v);
+        }
+        return {};
+    };
+    std::string ver = lookup("WindowsSDKVersion");
+    while (!ver.empty() && (ver.back() == '\\' || ver.back() == '/')) {
+        ver.pop_back();
+    }
+    if (!ver.empty()) {
+        return "SDK " + ver;
+    }
+    const std::string dir = lookup("WindowsSdkDir");
+    if (!dir.empty()) {
+        return "SDK " + dir;
+    }
+    return {};
+}
+
+#else
+
+[[nodiscard]] std::string trim_first_line(std::string_view text) {
+    const std::size_t nl = text.find('\n');
+    std::string_view line = (nl == std::string_view::npos) ? text : text.substr(0, nl);
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+        line.remove_suffix(1);
+    }
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+        line.remove_prefix(1);
+    }
+    return std::string(line);
+}
 
 [[nodiscard]] std::optional<ProbeHit>
 probe_first_tool(argo::process::ProcessRunner& runner,
@@ -193,6 +355,8 @@ find_std_cc_for_gcc(std::span<const std::string_view> candidates,
     return find_first_existing_file(candidates);
 }
 
+#endif
+
 [[nodiscard]] std::filesystem::path
 resolve_doctor_cache_root(const std::optional<std::filesystem::path>& override_root) {
     if (override_root && !override_root->empty()) {
@@ -205,6 +369,21 @@ resolve_doctor_cache_root(const std::optional<std::filesystem::path>& override_r
             return std::filesystem::path(val);
         }
     }
+#ifdef _WIN32
+    if (const char* local_app_data = std::getenv("LOCALAPPDATA");
+        local_app_data != nullptr && local_app_data[0] != '\0') {
+        return std::filesystem::path(local_app_data) / "argo" / "cache";
+    }
+    if (const char* userprofile = std::getenv("USERPROFILE");
+        userprofile != nullptr && userprofile[0] != '\0') {
+        return std::filesystem::path(userprofile) / ".argo" / "cache";
+    }
+    std::error_code ec;
+    if (const auto tmp = std::filesystem::temp_directory_path(ec); !ec && !tmp.empty()) {
+        return tmp / "argo-cache";
+    }
+    return std::filesystem::path(".cache") / "argo";
+#else
     if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] != '\0') {
         return std::filesystem::path(xdg) / "argo";
     }
@@ -212,6 +391,7 @@ resolve_doctor_cache_root(const std::optional<std::filesystem::path>& override_r
         return std::filesystem::path(home) / ".cache" / "argo";
     }
     return std::filesystem::path(".cache") / "argo";
+#endif
 }
 
 [[nodiscard]] CacheDirStats scan_cache_subdir(std::string_view name,
@@ -396,12 +576,19 @@ std::optional<int> parse_gcc_major_version(std::string_view version_line) noexce
 }
 
 std::optional<int> parse_std_cc_major_version(std::string_view std_cc_path) noexcept {
-    constexpr std::string_view kMarker = "/c++/";
-    const std::size_t pos = std_cc_path.find(kMarker);
-    if (pos == std::string_view::npos) {
+    auto is_sep = [](char c) noexcept { return c == '/' || c == '\\'; };
+    std::size_t ver_start = std::string_view::npos;
+    for (std::size_t i = 0; i + 4 < std_cc_path.size(); ++i) {
+        if (is_sep(std_cc_path[i]) && std_cc_path[i + 1] == 'c' && std_cc_path[i + 2] == '+' &&
+            std_cc_path[i + 3] == '+' && is_sep(std_cc_path[i + 4])) {
+            ver_start = i + 5;
+            break;
+        }
+    }
+    if (ver_start == std::string_view::npos) {
         return std::nullopt;
     }
-    const std::string_view rest = std_cc_path.substr(pos + kMarker.size());
+    const std::string_view rest = std_cc_path.substr(ver_start);
     if (rest.empty() || rest.front() < '0' || rest.front() > '9') {
         return std::nullopt;
     }
@@ -412,7 +599,7 @@ std::optional<int> parse_std_cc_major_version(std::string_view std_cc_path) noex
     if (ec != std::errc{} || ptr == begin || major <= 0) {
         return std::nullopt;
     }
-    if (ptr != end && *ptr != '/' && *ptr != '.') {
+    if (ptr != end && !is_sep(*ptr) && *ptr != '.') {
         return std::nullopt;
     }
     return major;
@@ -457,6 +644,424 @@ DoctorReport run_doctor(argo::process::ProcessRunner& runner,
                         const std::optional<std::filesystem::path>& cache_root_override) {
     DoctorReport report;
 
+#ifdef _WIN32
+    const auto vs_env = argo::toolchain::discover_vs_env(runner);
+    const std::filesystem::path vs_dir = vs_env ? vs_env->install_dir : std::filesystem::path{};
+    const std::map<std::string, std::string> empty_env;
+    const auto& vs_overrides = vs_env ? vs_env->env_overrides : empty_env;
+    const auto llvm = argo::toolchain::discover_windows_llvm_tools(vs_dir);
+
+    constexpr std::array<std::string_view, 0> kNoArgs{};
+    constexpr std::array<std::string_view, 1> kVersionArg{"--version"};
+    constexpr std::array<std::string_view, 1> kHelpArg{"/help"};
+
+    auto make_cands = [](const std::filesystem::path& discovered, std::string_view exe_name,
+                         std::string_view bare_name = {}) {
+        std::vector<std::string> out;
+        if (!discovered.empty()) {
+            out.push_back(discovered.string());
+        }
+        if (!exe_name.empty()) {
+            out.emplace_back(exe_name);
+        }
+        if (!bare_name.empty()) {
+            out.emplace_back(bare_name);
+        }
+        return out;
+    };
+
+    const auto cl_hit = probe_win_tool(
+        runner, make_cands(vs_env ? vs_env->cl_exe : std::filesystem::path{}, "cl.exe"), kNoArgs,
+        vs_overrides, /*allow_nonzero_with_banner=*/false);
+    const auto link_hit = probe_win_tool(
+        runner, make_cands(vs_env ? vs_env->link_exe : std::filesystem::path{}, "link.exe"),
+        kNoArgs, vs_overrides, /*allow_nonzero_with_banner=*/true);
+    const auto lib_hit = probe_win_tool(
+        runner, make_cands(vs_env ? vs_env->lib_exe : std::filesystem::path{}, "lib.exe"), kNoArgs,
+        vs_overrides, /*allow_nonzero_with_banner=*/true);
+
+    const auto clang_hit = probe_win_tool(
+        runner, make_cands(llvm.clangxx_exe, "clang++.exe", "clang++"), kVersionArg);
+    const auto clang_cl_hit = probe_win_tool(
+        runner, make_cands(llvm.clang_cl_exe, "clang-cl.exe", "clang-cl"), kVersionArg);
+    const auto lld_link_hit = probe_win_tool(
+        runner, make_cands(llvm.lld_link_exe, "lld-link.exe", "lld-link"), kVersionArg);
+    const auto llvm_lib_hit =
+        probe_win_tool(runner, make_cands(llvm.llvm_lib_exe, "llvm-lib.exe", "llvm-lib"), kHelpArg);
+
+    const bool has_any_compiler =
+        cl_hit.has_value() || clang_hit.has_value() || clang_cl_hit.has_value();
+
+    // 1. Native MSVC compiler (`cl.exe`)
+    if (cl_hit) {
+        report.checks.push_back(DoctorCheck{
+            "cl.exe",
+            DoctorStatus::Ok,
+            std::format("{} ({})", cl_hit->binary, cl_hit->version_line),
+            {},
+        });
+    } else {
+        report.checks.push_back(DoctorCheck{
+            "cl.exe",
+            has_any_compiler ? DoctorStatus::Warn : DoctorStatus::Missing,
+            "not found",
+            "install Visual Studio / Build Tools ('Desktop development with C++') for native MSVC",
+        });
+    }
+
+    // 2. MSVC linker (`link.exe`)
+    if (link_hit) {
+        report.checks.push_back(DoctorCheck{
+            "link.exe",
+            DoctorStatus::Ok,
+            std::format("{} ({})", link_hit->binary, link_hit->version_line),
+            {},
+        });
+    } else {
+        report.checks.push_back(DoctorCheck{
+            "link.exe",
+            (cl_hit && !lld_link_hit) ? DoctorStatus::Missing : DoctorStatus::Warn,
+            "not found",
+            "install Visual Studio C++ build tools (`link.exe`) or LLVM (`lld-link.exe`)",
+        });
+    }
+
+    // 3. MSVC archiver (`lib.exe`)
+    if (lib_hit) {
+        report.checks.push_back(DoctorCheck{
+            "lib.exe",
+            DoctorStatus::Ok,
+            std::format("{} ({})", lib_hit->binary, lib_hit->version_line),
+            {},
+        });
+    } else {
+        report.checks.push_back(DoctorCheck{
+            "lib.exe",
+            (cl_hit && !llvm_lib_hit) ? DoctorStatus::Missing : DoctorStatus::Warn,
+            "not found",
+            "install Visual Studio C++ build tools (`lib.exe`) or LLVM (`llvm-lib.exe`)",
+        });
+    }
+
+    // 4. MSVC STL C++23 module source (`std.ixx`)
+    const bool has_std_ixx =
+        vs_env && !vs_env->std_ixx.empty() && argo::fs::exists(vs_env->std_ixx).value_or(false);
+    if (has_std_ixx) {
+        report.checks.push_back(DoctorCheck{
+            "std.ixx",
+            DoctorStatus::Ok,
+            vs_env->std_ixx.string(),
+            {},
+        });
+    } else {
+        report.checks.push_back(DoctorCheck{
+            "std.ixx",
+            has_any_compiler ? DoctorStatus::Missing : DoctorStatus::Warn,
+            "MSVC STL std.ixx not found",
+            "install Visual Studio C++23 standard library modules (std.ixx) for `import std;`",
+        });
+    }
+
+    // 5. Visual Studio / Windows SDK environment (`vs_env`)
+    if (vs_env) {
+        const std::string_view env_mode =
+            vs_env->env_overrides.empty() ? "active Developer Shell" : "cached/discovered vs_env";
+        const std::string sdk_summary = lookup_windows_sdk_summary(*vs_env);
+        std::string detail;
+        if (!vs_env->install_dir.empty()) {
+            detail = vs_env->install_dir.string();
+        } else {
+            detail = "Visual Studio";
+        }
+        if (!vs_env->msvc_version.empty()) {
+            detail += std::format(" (MSVC {})", vs_env->msvc_version);
+        }
+        detail += std::format(" [{}]", env_mode);
+        if (!sdk_summary.empty()) {
+            detail += " | " + sdk_summary;
+        }
+        report.checks.push_back(DoctorCheck{
+            "vs-env",
+            cl_hit ? DoctorStatus::Ok : DoctorStatus::Warn,
+            std::move(detail),
+            cl_hit ? std::string{}
+                   : std::string("Visual Studio detected on disk, but cl.exe could not be executed"),
+        });
+    } else {
+        report.checks.push_back(DoctorCheck{
+            "vs-env",
+            has_any_compiler ? DoctorStatus::Warn : DoctorStatus::Missing,
+            vs_env.error(),
+            "install Visual Studio / Build Tools with Windows SDK or launch a Developer Prompt",
+        });
+    }
+
+    // 6. Windows Clang (`clang++.exe`, MSVC ABI)
+    if (clang_hit) {
+        report.checks.push_back(DoctorCheck{
+            "clang++",
+            DoctorStatus::Ok,
+            std::format("{} ({})", clang_hit->binary, clang_hit->version_line),
+            {},
+        });
+    } else {
+        report.checks.push_back(DoctorCheck{
+            "clang++",
+            has_any_compiler ? DoctorStatus::Warn : DoctorStatus::Missing,
+            "not found",
+            "install LLVM for Windows or Visual Studio C++ Clang tools for `--toolchain clang`",
+        });
+    }
+
+    // 7. Windows Clang-cl (`clang-cl.exe`)
+    if (clang_cl_hit) {
+        report.checks.push_back(DoctorCheck{
+            "clang-cl",
+            DoctorStatus::Ok,
+            std::format("{} ({})", clang_cl_hit->binary, clang_cl_hit->version_line),
+            {},
+        });
+    } else {
+        report.checks.push_back(DoctorCheck{
+            "clang-cl",
+            DoctorStatus::Warn,
+            "not found",
+            "install LLVM for Windows or Visual Studio C++ Clang tools for `--toolchain clang-cl`",
+        });
+    }
+
+    // 8. LLVM linker (`lld-link.exe`)
+    if (lld_link_hit) {
+        report.checks.push_back(DoctorCheck{
+            "lld-link",
+            DoctorStatus::Ok,
+            std::format("{} ({})", lld_link_hit->binary, lld_link_hit->version_line),
+            {},
+        });
+    } else {
+        report.checks.push_back(DoctorCheck{
+            "lld-link",
+            DoctorStatus::Warn,
+            "not found",
+            "install LLVM (`lld-link.exe`) for fast Windows linking with Clang/Clang-cl",
+        });
+    }
+
+    // 9. LLVM archiver (`llvm-lib.exe`)
+    if (llvm_lib_hit) {
+        report.checks.push_back(DoctorCheck{
+            "llvm-lib",
+            DoctorStatus::Ok,
+            std::format("{} ({})", llvm_lib_hit->binary, llvm_lib_hit->version_line),
+            {},
+        });
+    } else {
+        report.checks.push_back(DoctorCheck{
+            "llvm-lib",
+            DoctorStatus::Warn,
+            "not found",
+            "install LLVM (`llvm-lib.exe`) for Clang/Clang-cl static library archiving",
+        });
+    }
+
+    // 10. clang-scan-deps (`clang-scan-deps.exe`)
+    if (const auto hit = probe_win_tool(
+            runner, make_cands(llvm.clang_scan_deps_exe, "clang-scan-deps.exe", "clang-scan-deps"),
+            kVersionArg)) {
+        report.checks.push_back(DoctorCheck{
+            "clang-scan-deps",
+            DoctorStatus::Ok,
+            std::format("{} ({})", hit->binary, hit->version_line),
+            {},
+        });
+    } else {
+        report.checks.push_back(DoctorCheck{
+            "clang-scan-deps",
+            DoctorStatus::Warn,
+            "not found",
+            "install LLVM (`clang-scan-deps.exe`) for Clang P1689R5 module scanning",
+        });
+    }
+
+    // 11. clangd (`clangd.exe`) with major-version parity check against `clang++`
+    {
+        const auto clangd_path = argo::toolchain::discover_windows_llvm_tool("clangd", vs_dir);
+        if (const auto hit = probe_win_tool(
+                runner, make_cands(clangd_path.value_or(std::filesystem::path{}), "clangd.exe",
+                                   "clangd"),
+                kVersionArg)) {
+            const std::string detail = std::format("{} ({})", hit->binary, hit->version_line);
+            const auto clangd_major = parse_major_version(hit->version_line);
+            const auto clang_major =
+                clang_hit ? parse_major_version(clang_hit->version_line) : std::nullopt;
+            if (clangd_major && clang_major && *clangd_major != *clang_major) {
+                report.checks.push_back(DoctorCheck{
+                    "clangd",
+                    DoctorStatus::Warn,
+                    detail,
+                    std::format("clangd major version {} differs from clang++ {}; align LLVM "
+                                "versions so C++23 BMIs load cleanly in your IDE",
+                                *clangd_major, *clang_major),
+                });
+            } else {
+                report.checks.push_back(DoctorCheck{
+                    "clangd",
+                    DoctorStatus::Ok,
+                    detail,
+                    {},
+                });
+            }
+        } else {
+            report.checks.push_back(DoctorCheck{
+                "clangd",
+                DoctorStatus::Warn,
+                "not found",
+                "install LLVM (`clangd.exe`) for C++23 module IDE/LSP support",
+            });
+        }
+    }
+
+    // 12-14. LLVM developer tools (`clang-format`, `clang-tidy`, `llvm-profdata`)
+    {
+        struct WinLlvmOptionalSpec {
+            std::string_view name;
+            std::string_view exe;
+            std::filesystem::path discovered;
+            std::string_view hint;
+        };
+        const std::array<WinLlvmOptionalSpec, 3> kLlvmTools = {{
+            {"clang-format", "clang-format.exe",
+             argo::toolchain::discover_windows_llvm_tool("clang-format", vs_dir)
+                 .value_or(std::filesystem::path{}),
+             "install LLVM (`clang-format.exe`) for `argo fmt`"},
+            {"clang-tidy", "clang-tidy.exe",
+             argo::toolchain::discover_windows_llvm_tool("clang-tidy", vs_dir)
+                 .value_or(std::filesystem::path{}),
+             "install LLVM (`clang-tidy.exe`) for `argo clippy` and `argo fix`"},
+            {"llvm-profdata", "llvm-profdata.exe", llvm.llvm_profdata_exe,
+             "install LLVM (`llvm-profdata.exe`) for Clang PGO profile merging (`--pgo-use`)"},
+        }};
+        for (const auto& tool : kLlvmTools) {
+            if (const auto hit = probe_win_tool(
+                    runner, make_cands(tool.discovered, tool.exe, tool.name), kVersionArg)) {
+                report.checks.push_back(DoctorCheck{
+                    std::string(tool.name),
+                    DoctorStatus::Ok,
+                    std::format("{} ({})", hit->binary, hit->version_line),
+                    {},
+                });
+            } else {
+                report.checks.push_back(DoctorCheck{
+                    std::string(tool.name),
+                    DoctorStatus::Warn,
+                    "not found",
+                    std::string(tool.hint),
+                });
+            }
+        }
+    }
+
+    // 15-20. Windows system tools (`git`, `tar` [bsdtar], `curl`, `pkg-config`, `xrepo`, `sccache`)
+    {
+        struct WinSystemToolSpec {
+            std::string_view name;
+            std::array<std::string_view, 3> candidates;
+            std::string_view hint;
+        };
+        constexpr std::array<WinSystemToolSpec, 6> kSystemTools = {{
+            {"git", {"git.exe", "git", ""},
+             "install Git for Windows for Git dependencies and `argo fix` dirty-tree checks"},
+            {"tar", {"tar.exe", R"(C:\Windows\System32\tar.exe)", "tar"},
+             "Windows 10/11 includes bsdtar at System32\\tar.exe for verified registry extraction"},
+            {"curl", {"curl.exe", R"(C:\Windows\System32\curl.exe)", "curl"},
+             "Windows 10/11 includes curl at System32\\curl.exe for HTTP/sparse registry fetches"},
+            {"pkg-config", {"pkg-config.exe", "pkg-config", ""},
+             "install pkg-config (or pkgconf) for `[build].pkg_config` discovery"},
+            {"xrepo", {"xrepo.exe", "xrepo", ""},
+             "install xmake/xrepo for `[build].xrepo` C/C++ package discovery"},
+            {"sccache", {"sccache.exe", "sccache", ""},
+             "install sccache for optional `--wrapper sccache` caching"},
+        }};
+        for (const auto& tool : kSystemTools) {
+            std::vector<std::string> cands;
+            for (const std::string_view c : tool.candidates) {
+                if (!c.empty()) {
+                    cands.emplace_back(c);
+                }
+            }
+            if (const auto hit = probe_win_tool(runner, cands, kVersionArg)) {
+                report.checks.push_back(DoctorCheck{
+                    std::string(tool.name),
+                    DoctorStatus::Ok,
+                    std::format("{} ({})", hit->binary, hit->version_line),
+                    {},
+                });
+            } else {
+                report.checks.push_back(DoctorCheck{
+                    std::string(tool.name),
+                    DoctorStatus::Warn,
+                    "not found",
+                    std::string(tool.hint),
+                });
+            }
+        }
+    }
+
+    // 21. `%USERPROFILE%\.argo\bin` presence on `PATH`
+    if (const auto bin_dir = resolve_windows_argo_bin_dir()) {
+        if (is_dir_on_windows_path(*bin_dir)) {
+            report.checks.push_back(DoctorCheck{
+                "argo-bin",
+                DoctorStatus::Ok,
+                std::format("{} (on PATH)", bin_dir->string()),
+                {},
+            });
+        } else {
+            report.checks.push_back(DoctorCheck{
+                "argo-bin",
+                DoctorStatus::Warn,
+                std::format("{} (not on PATH)", bin_dir->string()),
+                std::format("add '{}' to PATH so binaries installed via `argo install` are directly "
+                            "runnable",
+                            bin_dir->string()),
+            });
+        }
+    }
+
+    // 22. Platform capability notes for Linux/LLVM-only features on Windows
+    report.checks.push_back(DoctorCheck{
+        "capabilities",
+        DoctorStatus::Ok,
+        "Windows native (MSVC/Clang/Clang-cl): ASan supported; TSan/LSan unavailable "
+        "(Linux/macOS only)",
+        "argo fuzz requires --toolchain clang or clang-cl (libFuzzer unavailable on MSVC); "
+        "argo bloat per-symbol sizes require ELF/DWARF (PE/COFF section sizes supported)",
+    });
+
+    // Global cache directory breakdown (`std/`, `git/`, `registry/`, `cas/`, `vs_env/`)
+    report.cache_root = resolve_doctor_cache_root(cache_root_override);
+    constexpr std::array<std::string_view, 5> kCacheSubdirs = {
+        "std", "git", "registry", "cas", "vs_env",
+    };
+    std::size_t total_cache_files = 0;
+    std::uintmax_t total_cache_bytes = 0;
+    for (const std::string_view sub : kCacheSubdirs) {
+        auto stats = scan_cache_subdir(sub, report.cache_root / sub);
+        total_cache_files += stats.file_count;
+        total_cache_bytes += stats.total_bytes;
+        report.cache_breakdown.push_back(std::move(stats));
+    }
+
+    const auto root_exists = argo::fs::is_directory(report.cache_root);
+    report.checks.push_back(DoctorCheck{
+        "cache",
+        DoctorStatus::Ok,
+        std::format("{} ({}, {} files, {})", report.cache_root.string(),
+                    (root_exists && *root_exists) ? "present" : "not created yet",
+                    total_cache_files, format_byte_size(total_cache_bytes)),
+        {},
+    });
+#else
     constexpr std::array<std::string_view, 5> kClangBins = {
         "clang++-22", "clang++-21", "clang++-20", "clang++-19", "clang++",
     };
@@ -686,6 +1291,7 @@ DoctorReport run_doctor(argo::process::ProcessRunner& runner,
                     total_cache_files, format_byte_size(total_cache_bytes)),
         {},
     });
+#endif
 
     for (const auto& c : report.checks) {
         switch (c.status) {
