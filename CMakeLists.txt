@@ -424,47 +424,62 @@ argo_add_crate_tests(argo-resolver
         sparse_registry_test
 )
 
-# Layers 3-5 tests (remaining in root tests/ until Step 2 migration)
-set(ARGO_CORE_TESTS
-    new_cmd_test
-    cli_test
-    compdb_test
-    fmt_test
-    pkg_config_test
-    xrepo_test
-    catalog_test
-    clippy_test
-    tree_test
-    workspace_test
-    pkg_ops_test
-    build_script_test
-    deny_test
-    irim_test
-    module_partitions_test
-    build_test
-    test_cmd_test
-    deps_test
-    e2e_cargo_parity_test
-    doctor_test
-    ide_test
-    fix_test
-    timings_test
-    completions_test
-    cc_helper_test
-    doc_test
-    fuzz_cmd_test
-    metadata_test
-    bench_baseline_test
-    bloat_test
-    migrate_test
-    e2e_v05_test
+# Layer 3: argo-build (17)
+argo_add_crate_tests(argo-build
+    LIBS argo_mod_build argo_toolchain_test_support
+    TESTS
+        build_script_test
+        cc_helper_test
+        compdb_test
+        deps_test
+        e2e_cargo_parity_test
+        fuzz_cmd_test
+        module_partitions_test
+        pkg_config_test
+        test_cmd_test
+        timings_test
+        workspace_test
+        xrepo_test
+        build_unit_test
+        build_e2e_test
+        build_deps_headers_test
+        build_editions_arch_test
+        build_targets_cfg_test
 )
 
-foreach(test_name IN LISTS ARGO_CORE_TESTS)
-    add_executable(${test_name} tests/${test_name}.cpp)
-    target_link_libraries(${test_name} PRIVATE argo_core argo_test argo_options)
-    add_test(NAME ${test_name} COMMAND ${test_name})
-endforeach()
+# Layer 4: argo-tools (17)
+argo_add_crate_tests(argo-tools
+    LIBS argo_mod_tools argo_toolchain_test_support
+    TESTS
+        bench_baseline_test
+        bloat_test
+        catalog_test
+        clippy_test
+        deny_test
+        doc_test
+        doctor_test
+        e2e_v05_test
+        fix_test
+        fmt_test
+        ide_test
+        irim_test
+        irim_e2e_test
+        metadata_test
+        migrate_test
+        pkg_ops_test
+        tree_test
+)
+
+# Layer 5: argo-cli (5)
+argo_add_crate_tests(argo-cli
+    LIBS argo_mod_cli argo_test_support
+    TESTS
+        cli_core_test
+        cli_tools_test
+        cli_help_test
+        completions_test
+        new_cmd_test
+)
 
 if(ARGO_BUILD_FUZZERS)
     set(ARGO_FUZZ_TARGETS

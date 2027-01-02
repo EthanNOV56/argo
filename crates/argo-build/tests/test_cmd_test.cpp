@@ -1,106 +1,24 @@
 import std;
 import argo.test;
-import argo.build;
+import argo.test.support;
 import argo.build.engine;
-import argo.cmd.scaffold;
+import argo.build.ops;
+import argo.build.test;
 import argo.fs;
 import argo.process;
 import argo.process.native;
 import argo.toolchain;
-import argo.toolchain.msvc;
-import argo.toolchain.clang_cl;
+import argo.toolchain.test_support;
 
-namespace {
-
-[[nodiscard]] std::expected<std::unique_ptr<argo::toolchain::Toolchain>, std::string>
-discover_test_toolchain(argo::process::ProcessRunner& runner,
-                        bool use_global_std_cache = true) {
-    std::string requested;
-    if (const char* env = std::getenv("ARGO_TEST_TOOLCHAIN")) {
-        requested = env;
-    }
-#ifdef _WIN32
-    if (requested.empty()) {
-        requested = "msvc";
-    }
-    if (requested == "msvc") {
-        auto cfg = argo::toolchain::discover_msvc_config(runner);
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        cfg->use_global_std_cache = use_global_std_cache;
-        return std::make_unique<argo::toolchain::MsvcToolchain>(std::move(*cfg));
-    }
-    if (requested == "clang-cl" || requested == "clang_cl") {
-        auto cfg = argo::toolchain::discover_clang_cl_config(runner);
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        cfg->use_global_std_cache = use_global_std_cache;
-        return std::make_unique<argo::toolchain::ClangClToolchain>(std::move(*cfg));
-    }
-    if (requested == "clang") {
-        auto cfg = argo::toolchain::discover_clang_config();
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        cfg->use_global_std_cache = use_global_std_cache;
-        return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
-    }
-    return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN: " + requested);
-#else
-    (void)runner;
-    if (!requested.empty() && requested != "clang") {
-        return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN on POSIX: " + requested);
-    }
-    auto cfg = argo::toolchain::discover_clang_config();
-    if (!cfg) {
-        return std::unexpected(cfg.error());
-    }
-    cfg->use_global_std_cache = use_global_std_cache;
-    return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
-#endif
-}
-
-class FakeProcessRunner final : public argo::process::ProcessRunner {
-  public:
-    std::mutex mtx;
-    int next_exit_code = 0;
-    std::vector<argo::process::CommandSpec> recorded;
-
-    [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
-    run(const argo::process::CommandSpec& spec) override {
-        std::scoped_lock lock(mtx);
-        recorded.push_back(spec);
-        return argo::process::ProcessResult{next_exit_code, {}};
-    }
-};
-
-class RecordingNativeRunner final : public argo::process::ProcessRunner {
-  public:
-    std::mutex mtx;
-    std::vector<argo::process::CommandSpec> recorded;
-
-    [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
-    run(const argo::process::CommandSpec& spec) override {
-        {
-            std::scoped_lock lock(mtx);
-            recorded.push_back(spec);
-        }
-        return inner_.run(spec);
-    }
-
-  private:
-    argo::process::NativeProcessRunner inner_{};
-};
-
-} // namespace
+using argo::test::discover_test_toolchain;
+using argo::test::FakeProcessRunner;
+using argo::test::make_fake_clang_toolchain;
+using argo::test::RecordingNativeRunner;
+using argo::test::write_minimal_project;
 
 int main() {
     argo::test::Context ctx;
     using argo::toolchain::BuildProfile;
-    using argo::toolchain::ClangConfig;
-    using argo::toolchain::ClangToolchain;
 
     auto tmp = argo::test::TempDir::create("test_cmd");
     ctx.expect(tmp.has_value(), "TempDir created for test_cmd_test");
@@ -110,8 +28,7 @@ int main() {
 
     // 1. Mock unit tests (fast)
     {
-        const ClangToolchain fake_tc(
-            ClangConfig{"clang++-21", "/usr/lib/llvm-21/share/libc++/v1/std.cppm", "", false});
+        const auto fake_tc = make_fake_clang_toolchain();
         FakeProcessRunner fake;
 
         // Missing Argo.toml fails
@@ -122,7 +39,7 @@ int main() {
 
         // Package without tests/ succeeds with 0 passed, 0 failed
         const auto no_tests = tmp->path() / "no_tests_app";
-        ctx.expect(argo::cmd::new_project(no_tests, argo::cmd::ProjectKind::Lib).has_value(),
+        ctx.expect(write_minimal_project(no_tests, "no_tests_app", true).has_value(),
                    "scaffold no_tests_app");
         const auto empty_sum =
             argo::build::test_project(no_tests, BuildProfile::Debug, "", fake_tc, fake);
@@ -134,7 +51,7 @@ int main() {
 
         // Test importing unknown module fails cleanly
         const auto bad_imp = tmp->path() / "bad_test_imp";
-        ctx.expect(argo::cmd::new_project(bad_imp, argo::cmd::ProjectKind::Lib).has_value(),
+        ctx.expect(write_minimal_project(bad_imp, "bad_test_imp", true).has_value(),
                    "scaffold bad_test_imp");
         ctx.expect(argo::fs::create_directories(bad_imp / "tests").has_value(), "create tests/");
         ctx.expect(argo::fs::write_text_file(bad_imp / "tests" / "bad_test.cpp",
@@ -153,7 +70,7 @@ int main() {
         // Decoupled lib-only build: `test_project` on a Bin package skips compiling `src/main.cpp`
         // and skips linking the main binary!
         const auto skip_main_proj = tmp->path() / "skip_main_app";
-        ctx.expect(argo::cmd::new_project(skip_main_proj, argo::cmd::ProjectKind::Bin).has_value(),
+        ctx.expect(write_minimal_project(skip_main_proj, "skip_main_app", false).has_value(),
                    "scaffold skip_main_app");
         FakeProcessRunner skip_fake;
         const auto skip_res =
@@ -171,9 +88,8 @@ int main() {
 
         // Issue #7.2: bench_project forwards cpu_affinity and repeats execution `bopts.repeat` times
         const auto bench_mock_proj = tmp->path() / "bench_mock_app";
-        ctx.expect(
-            argo::cmd::new_project(bench_mock_proj, argo::cmd::ProjectKind::Lib).has_value(),
-            "scaffold bench_mock_app");
+        ctx.expect(write_minimal_project(bench_mock_proj, "bench_mock_app", true).has_value(),
+                   "scaffold bench_mock_app");
         ctx.expect(argo::fs::create_directories(bench_mock_proj / "benches").has_value(),
                    "create benches/");
         ctx.expect(argo::fs::write_text_file(bench_mock_proj / "benches" / "b1.cpp",
@@ -229,7 +145,7 @@ int main() {
             const bool msvc_flags = real_tc.uses_msvc_flags();
 
             const auto proj = tmp->path() / "calc_app";
-            ctx.expect(argo::cmd::new_project(proj, argo::cmd::ProjectKind::Bin).has_value(),
+            ctx.expect(write_minimal_project(proj, "calc_app", false).has_value(),
                        "scaffold calc_app (Bin)");
             // Add a library module imported by both main.cpp and tests/*.cpp
             ctx.expect(argo::fs::write_text_file(

@@ -99,6 +99,9 @@ cmake --preset debug
 cmake --build --preset debug
 ctest --preset debug --output-on-failure
 
+# Run a single crate's tests via CTest labels (e.g. argo-core, argo-build, argo-cli):
+ctest --preset debug -L argo-core --output-on-failure
+
 # Optional ThreadSanitizer suite:
 cmake --preset tsan && cmake --build --preset tsan && ctest --preset tsan --output-on-failure
 ```
@@ -122,12 +125,14 @@ Once the bootstrap binary is built, Argo compiles and installs itself directly f
 ```bash
 # Linux / macOS:
 ./build/debug/argo build --release
+./build/debug/argo test --workspace          # or `argo test -p <crate>` for one crate
 ./target/release/argo install --path . --force
 ```
 
 ```powershell
 # Windows (defaults to MSVC; pass --toolchain clang or --toolchain clang-cl to switch):
 .\build\windows-msvc-debug\argo.exe build --release
+.\build\windows-msvc-debug\argo.exe test --workspace   # or `argo test -p <crate>`
 .\target\release\argo.exe install --path . --force
 ```
 
@@ -142,7 +147,7 @@ argo doctor
 
 ## Workspace Architecture
 
-Argo dogfoods its own pure virtual multi-package workspace layout (with zero root `src/` or `fuzz/` directories), partitioned into **eight single-owner crates** under `crates/` arranged in a strict acyclic dependency graph:
+Argo dogfoods its own pure virtual multi-package workspace layout (with zero root `src/`, `tests/`, or `fuzz/` directories), partitioned into **eight single-owner crates** under `crates/` arranged in a strict acyclic dependency graph:
 
 ```mermaid
 flowchart TD

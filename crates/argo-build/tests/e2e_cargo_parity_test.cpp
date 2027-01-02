@@ -1,62 +1,15 @@
 import std;
 import argo.test;
-import argo.build;
+import argo.build.ops;
+import argo.build.test;
 import argo.fs;
 import argo.process;
 import argo.process.native;
 import argo.toolchain;
-import argo.toolchain.clang_cl;
 import argo.toolchain.gcc;
-import argo.toolchain.msvc;
+import argo.toolchain.test_support;
 
-namespace {
-
-[[nodiscard]] std::expected<std::unique_ptr<argo::toolchain::Toolchain>, std::string>
-discover_test_toolchain(argo::process::ProcessRunner& runner) {
-    std::string requested;
-    if (const char* env = std::getenv("ARGO_TEST_TOOLCHAIN")) {
-        requested = env;
-    }
-#ifdef _WIN32
-    if (requested.empty()) {
-        requested = "msvc";
-    }
-    if (requested == "msvc") {
-        auto cfg = argo::toolchain::discover_msvc_config(runner);
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        return std::make_unique<argo::toolchain::MsvcToolchain>(std::move(*cfg));
-    }
-    if (requested == "clang-cl" || requested == "clang_cl") {
-        auto cfg = argo::toolchain::discover_clang_cl_config(runner);
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        return std::make_unique<argo::toolchain::ClangClToolchain>(std::move(*cfg));
-    }
-    if (requested == "clang") {
-        auto cfg = argo::toolchain::discover_clang_config();
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
-    }
-    return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN: " + requested);
-#else
-    (void)runner;
-    if (!requested.empty() && requested != "clang") {
-        return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN on POSIX: " + requested);
-    }
-    auto cfg = argo::toolchain::discover_clang_config();
-    if (!cfg) {
-        return std::unexpected(cfg.error());
-    }
-    return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
-#endif
-}
-
-} // namespace
+using argo::test::discover_test_toolchain;
 
 int main() {
     argo::test::Context ctx;

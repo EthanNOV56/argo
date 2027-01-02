@@ -4,64 +4,11 @@ import argo.fs;
 import argo.process;
 import argo.process.native;
 import argo.toolchain;
-import argo.toolchain.msvc;
-import argo.toolchain.clang_cl;
+import argo.toolchain.test_support;
 import argo.build.plan;
 import argo.build.engine;
 
-namespace {
-
-[[nodiscard]] std::expected<std::unique_ptr<argo::toolchain::Toolchain>, std::string>
-discover_test_toolchain(argo::process::ProcessRunner& runner,
-                        bool use_global_std_cache = true) {
-    std::string requested;
-    if (const char* env = std::getenv("ARGO_TEST_TOOLCHAIN")) {
-        requested = env;
-    }
-#ifdef _WIN32
-    if (requested.empty()) {
-        requested = "msvc";
-    }
-    if (requested == "msvc") {
-        auto cfg = argo::toolchain::discover_msvc_config(runner);
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        cfg->use_global_std_cache = use_global_std_cache;
-        return std::make_unique<argo::toolchain::MsvcToolchain>(std::move(*cfg));
-    }
-    if (requested == "clang-cl" || requested == "clang_cl") {
-        auto cfg = argo::toolchain::discover_clang_cl_config(runner);
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        cfg->use_global_std_cache = use_global_std_cache;
-        return std::make_unique<argo::toolchain::ClangClToolchain>(std::move(*cfg));
-    }
-    if (requested == "clang") {
-        auto cfg = argo::toolchain::discover_clang_config();
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        cfg->use_global_std_cache = use_global_std_cache;
-        return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
-    }
-    return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN: " + requested);
-#else
-    (void)runner;
-    if (!requested.empty() && requested != "clang") {
-        return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN on POSIX: " + requested);
-    }
-    auto cfg = argo::toolchain::discover_clang_config();
-    if (!cfg) {
-        return std::unexpected(cfg.error());
-    }
-    cfg->use_global_std_cache = use_global_std_cache;
-    return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
-#endif
-}
-
-} // namespace
+using argo::test::discover_test_toolchain;
 
 int main() {
     argo::test::Context ctx;

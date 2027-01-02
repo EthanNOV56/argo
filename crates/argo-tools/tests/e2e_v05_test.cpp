@@ -5,65 +5,19 @@ import argo.json;
 import argo.process;
 import argo.process.native;
 import argo.test;
+import argo.test.support;
 import argo.toolchain;
-import argo.toolchain.clang_cl;
-import argo.toolchain.msvc;
+import argo.toolchain.test_support;
+
+using argo::test::discover_test_toolchain;
+using argo::test::RecordingNativeRunner;
 
 namespace {
 
-[[nodiscard]] std::expected<std::unique_ptr<argo::toolchain::Toolchain>, std::string>
-discover_test_toolchain(argo::process::ProcessRunner& runner) {
-    std::string requested;
-    if (const char* env = std::getenv("ARGO_TEST_TOOLCHAIN")) {
-        requested = env;
-    }
-#ifdef _WIN32
-    if (requested.empty()) {
-        requested = "msvc";
-    }
-    if (requested == "msvc") {
-        auto cfg = argo::toolchain::discover_msvc_config(runner);
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        return std::make_unique<argo::toolchain::MsvcToolchain>(std::move(*cfg));
-    }
-    if (requested == "clang-cl" || requested == "clang_cl") {
-        auto cfg = argo::toolchain::discover_clang_cl_config(runner);
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        return std::make_unique<argo::toolchain::ClangClToolchain>(std::move(*cfg));
-    }
-    if (requested == "clang") {
-        auto cfg = argo::toolchain::discover_clang_config();
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
-    }
-    return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN: " + requested);
-#else
-    (void)runner;
-    if (!requested.empty() && requested != "clang") {
-        return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN on POSIX: " + requested);
-    }
-    auto cfg = argo::toolchain::discover_clang_config();
-    if (!cfg) {
-        return std::unexpected(cfg.error());
-    }
-    return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
-#endif
-}
-
-class CountingNativeRunner final : public argo::process::ProcessRunner {
-  public:
-    argo::process::NativeProcessRunner inner;
-    std::mutex mtx;
-    std::size_t user_compile_calls = 0;
-
-    [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
-    run(const argo::process::CommandSpec& spec) override {
+[[nodiscard]] std::size_t
+count_user_compile_calls(const std::vector<argo::process::CommandSpec>& cmds) {
+    std::size_t n = 0;
+    for (const auto& spec : cmds) {
         bool is_compile = false;
         bool is_user_unit = false;
         for (const auto& arg : spec.args) {
@@ -80,12 +34,11 @@ class CountingNativeRunner final : public argo::process::ProcessRunner {
             }
         }
         if (is_compile && is_user_unit) {
-            std::scoped_lock lock(mtx);
-            ++user_compile_calls;
+            ++n;
         }
-        return inner.run(spec);
     }
-};
+    return n;
+}
 
 } // namespace
 
@@ -325,14 +278,14 @@ int main() {
         // Wipe target/ completely to simulate clean build / branch switch.
         ctx.expect(argo::fs::remove_all(proj / "target").has_value(), "clean cas_pkg/target");
 
-        CountingNativeRunner counting_runner;
+        RecordingNativeRunner counting_runner;
         auto warm = argo::build::build_project(proj, argo::toolchain::BuildProfile::Debug, tc,
                                                counting_runner, 2, cas_exec);
         ctx.expect(warm.has_value(), "warm CAS build after clean succeeds");
         if (warm) {
             ctx.expect(warm->cas_hits >= 2, "warm CAS build hits cache for module + source");
             ctx.expect_eq(warm->cas_misses, std::size_t{0}, "warm CAS build has 0 misses");
-            ctx.expect_eq(counting_runner.user_compile_calls, std::size_t{0},
+            ctx.expect_eq(count_user_compile_calls(counting_runner.recorded), std::size_t{0},
                           "0 user compiler invocations on CAS hit");
             if (warm->executable) {
                 argo::process::CommandSpec run_spec;

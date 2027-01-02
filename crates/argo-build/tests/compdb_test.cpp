@@ -1,29 +1,18 @@
 import std;
-import argo.build;
-import argo.cmd.scaffold;
+import argo.build.ops;
 import argo.compdb;
 import argo.fs;
 import argo.process;
 import argo.test;
+import argo.test.support;
 import argo.toolchain;
 import argo.toolchain.msvc;
+import argo.toolchain.test_support;
 
-namespace {
-
-class ThreadSafeFakeRunner final : public argo::process::ProcessRunner {
-  public:
-    std::mutex mtx;
-    std::vector<argo::process::CommandSpec> recorded;
-
-    [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
-    run(const argo::process::CommandSpec& spec) override {
-        std::scoped_lock lock(mtx);
-        recorded.push_back(spec);
-        return argo::process::ProcessResult{0, {}};
-    }
-};
-
-} // namespace
+using argo::test::FakeProcessRunner;
+using argo::test::has_arg;
+using argo::test::make_fake_clang_toolchain;
+using argo::test::write_minimal_project;
 
 int main() {
     argo::test::Context ctx;
@@ -56,7 +45,7 @@ int main() {
         ctx.expect(tmp.has_value(), "TempDir created for compdb_test");
         if (tmp) {
             const auto proj = tmp->path() / "ide_app";
-            ctx.expect(argo::cmd::new_project(proj, argo::cmd::ProjectKind::Bin).has_value(),
+            ctx.expect(write_minimal_project(proj, "ide_app", false).has_value(),
                        "scaffold ide_app");
             ctx.expect(argo::fs::write_text_file(
                            proj / "Argo.toml",
@@ -81,9 +70,8 @@ int main() {
                            .has_value(),
                        "write math_test.cpp");
 
-            const argo::toolchain::ClangToolchain fake_tc(argo::toolchain::ClangConfig{
-                "clang++-21", "/usr/lib/llvm-21/share/libc++/v1/std.cppm", "", false});
-            ThreadSafeFakeRunner fake;
+            const auto fake_tc = make_fake_clang_toolchain();
+            FakeProcessRunner fake;
             const auto out_json = proj / "compile_commands.json";
             const auto res = argo::build::generate_compdb(
                 proj, argo::toolchain::BuildProfile::Debug, out_json, fake_tc, fake, 2);
@@ -141,7 +129,7 @@ int main() {
         ctx.expect(tmp.has_value(), "TempDir created for compdb_sync_test");
         if (tmp) {
             const auto proj = tmp->path() / "sync_app";
-            ctx.expect(argo::cmd::new_project(proj, argo::cmd::ProjectKind::Bin).has_value(),
+            ctx.expect(write_minimal_project(proj, "sync_app", false).has_value(),
                        "scaffold sync_app");
             ctx.expect(argo::fs::write_text_file(
                            proj / "src" / "util.cppm",
@@ -154,9 +142,8 @@ int main() {
                            .has_value(),
                        "write main.cpp");
 
-            const argo::toolchain::ClangToolchain fake_tc(argo::toolchain::ClangConfig{
-                "clang++-21", "/usr/lib/llvm-21/share/libc++/v1/std.cppm", "", false});
-            ThreadSafeFakeRunner fake;
+            const auto fake_tc = make_fake_clang_toolchain();
+            FakeProcessRunner fake;
             const auto root_compdb = proj / "compile_commands.json";
 
             // Default `sync_compdb = false` does not create root compile_commands.json.
@@ -222,10 +209,6 @@ int main() {
 
     // 6. MSVC clangd BMI flag sanitization (unit tests + MsvcToolchain compdb integration)
     {
-        auto has_arg = [](const std::vector<std::string>& v, std::string_view needle) {
-            return std::ranges::find(v, needle) != v.end();
-        };
-
         const std::vector<std::string> raw_msvc_args = {
             R"(C:\VS\bin\cl.exe)",
             "/nologo",
@@ -324,7 +307,7 @@ int main() {
         ctx.expect(tmp.has_value(), "TempDir created for compdb_msvc_test");
         if (tmp) {
             const auto proj = tmp->path() / "msvc_ide_app";
-            ctx.expect(argo::cmd::new_project(proj, argo::cmd::ProjectKind::Bin).has_value(),
+            ctx.expect(write_minimal_project(proj, "msvc_ide_app", false).has_value(),
                        "scaffold msvc_ide_app");
             ctx.expect(argo::fs::write_text_file(
                            proj / "Argo.toml",
@@ -351,7 +334,7 @@ int main() {
             msvc_cfg.msvc_version = "14.50.35717";
             const argo::toolchain::MsvcToolchain msvc_tc(msvc_cfg);
 
-            ThreadSafeFakeRunner fake;
+            FakeProcessRunner fake;
             const auto out_json = proj / "compile_commands.json";
             const auto res = argo::build::generate_compdb(
                 proj, argo::toolchain::BuildProfile::Debug, out_json, msvc_tc, fake, 2);

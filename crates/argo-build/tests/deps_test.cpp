@@ -1,87 +1,23 @@
 import std;
 import argo.test;
-import argo.build;
+import argo.test.support;
+import argo.build.ops;
 import argo.build.plan;
-import argo.cmd.scaffold;
+import argo.build.test;
 import argo.fs;
 import argo.process;
 import argo.process.native;
 import argo.toolchain;
-import argo.toolchain.msvc;
-import argo.toolchain.clang_cl;
+import argo.toolchain.test_support;
 
-namespace {
-
-[[nodiscard]] std::expected<std::unique_ptr<argo::toolchain::Toolchain>, std::string>
-discover_test_toolchain(argo::process::ProcessRunner& runner,
-                        bool use_global_std_cache = true) {
-    std::string requested;
-    if (const char* env = std::getenv("ARGO_TEST_TOOLCHAIN")) {
-        requested = env;
-    }
-#ifdef _WIN32
-    if (requested.empty()) {
-        requested = "msvc";
-    }
-    if (requested == "msvc") {
-        auto cfg = argo::toolchain::discover_msvc_config(runner);
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        cfg->use_global_std_cache = use_global_std_cache;
-        return std::make_unique<argo::toolchain::MsvcToolchain>(std::move(*cfg));
-    }
-    if (requested == "clang-cl" || requested == "clang_cl") {
-        auto cfg = argo::toolchain::discover_clang_cl_config(runner);
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        cfg->use_global_std_cache = use_global_std_cache;
-        return std::make_unique<argo::toolchain::ClangClToolchain>(std::move(*cfg));
-    }
-    if (requested == "clang") {
-        auto cfg = argo::toolchain::discover_clang_config();
-        if (!cfg) {
-            return std::unexpected(cfg.error());
-        }
-        cfg->use_global_std_cache = use_global_std_cache;
-        return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
-    }
-    return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN: " + requested);
-#else
-    (void)runner;
-    if (!requested.empty() && requested != "clang") {
-        return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN on POSIX: " + requested);
-    }
-    auto cfg = argo::toolchain::discover_clang_config();
-    if (!cfg) {
-        return std::unexpected(cfg.error());
-    }
-    cfg->use_global_std_cache = use_global_std_cache;
-    return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
-#endif
-}
-
-class FakeProcessRunner final : public argo::process::ProcessRunner {
-  public:
-    std::mutex mtx;
-    std::vector<argo::process::CommandSpec> recorded;
-
-    [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
-    run(const argo::process::CommandSpec& spec) override {
-        std::scoped_lock lock(mtx);
-        recorded.push_back(spec);
-        return argo::process::ProcessResult{0, {}};
-    }
-};
-
-} // namespace
+using argo::test::discover_test_toolchain;
+using argo::test::FakeProcessRunner;
+using argo::test::make_fake_clang_toolchain;
+using argo::test::write_minimal_project;
 
 int main() {
     argo::test::Context ctx;
     using argo::toolchain::BuildProfile;
-    using argo::toolchain::ClangConfig;
-    using argo::toolchain::ClangToolchain;
 
     auto tmp = argo::test::TempDir::create("deps_test");
     ctx.expect(tmp.has_value(), "TempDir created for deps_test");
@@ -91,16 +27,13 @@ int main() {
 
     // 1. Package-level dependency cycle is rejected BEFORE invoking compiler
     {
-        const ClangToolchain fake_tc(
-            ClangConfig{"clang++-21", "/usr/lib/llvm-21/share/libc++/v1/std.cppm", "", false});
+        const auto fake_tc = make_fake_clang_toolchain();
         FakeProcessRunner fake;
 
         const auto pkg_a = tmp->path() / "cyc_a";
         const auto pkg_b = tmp->path() / "cyc_b";
-        ctx.expect(argo::cmd::new_project(pkg_a, argo::cmd::ProjectKind::Lib).has_value(),
-                   "scaffold cyc_a");
-        ctx.expect(argo::cmd::new_project(pkg_b, argo::cmd::ProjectKind::Lib).has_value(),
-                   "scaffold cyc_b");
+        ctx.expect(write_minimal_project(pkg_a, "cyc_a", true).has_value(), "scaffold cyc_a");
+        ctx.expect(write_minimal_project(pkg_b, "cyc_b", true).has_value(), "scaffold cyc_b");
         ctx.expect(argo::fs::write_text_file(pkg_a / "Argo.toml",
                                              "[package]\nname = \"cyc_a\"\nversion = \"0.1.0\"\n"
                                              "[dependencies]\ncyc_b = { path = \"../cyc_b\" }\n")
@@ -135,11 +68,11 @@ int main() {
             const auto mid_dir = tmp->path() / "mid_lib";
             const auto app_dir = tmp->path() / "app_pkg";
 
-            ctx.expect(argo::cmd::new_project(base_dir, argo::cmd::ProjectKind::Lib).has_value(),
+            ctx.expect(write_minimal_project(base_dir, "base_lib", true).has_value(),
                        "scaffold base_lib");
-            ctx.expect(argo::cmd::new_project(mid_dir, argo::cmd::ProjectKind::Lib).has_value(),
+            ctx.expect(write_minimal_project(mid_dir, "mid_lib", true).has_value(),
                        "scaffold mid_lib");
-            ctx.expect(argo::cmd::new_project(app_dir, argo::cmd::ProjectKind::Bin).has_value(),
+            ctx.expect(write_minimal_project(app_dir, "app_pkg", false).has_value(),
                        "scaffold app_pkg");
 
             // base_lib exports non-inline function (forces genuine symbol resolution from archive)
@@ -310,7 +243,7 @@ int main() {
             const std::string obj_ext(real_tc.object_extension());
 
             const auto inj_dir = tmp->path() / "injective_obj_app";
-            ctx.expect(argo::cmd::new_project(inj_dir, argo::cmd::ProjectKind::Bin).has_value(),
+            ctx.expect(write_minimal_project(inj_dir, "injective_obj_app", false).has_value(),
                        "scaffold injective_obj_app");
             ctx.expect(argo::fs::create_directories(inj_dir / "src" / "net").has_value(),
                        "create src/net/");

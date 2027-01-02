@@ -1,9 +1,9 @@
 import std;
 import argo.test;
+import argo.test.support;
 import argo.build.engine;
 import argo.build.fuzz;
 import argo.build.ops;
-import argo.cmd.scaffold;
 import argo.fs;
 import argo.manifest;
 import argo.process;
@@ -12,6 +12,12 @@ import argo.toolchain;
 import argo.toolchain.clang_cl;
 import argo.toolchain.gcc;
 import argo.toolchain.msvc;
+import argo.toolchain.test_support;
+
+using argo::test::FakeProcessRunner;
+using argo::test::make_fake_clang_toolchain;
+using argo::test::RecordingNativeRunner;
+using argo::test::write_minimal_project;
 
 namespace {
 
@@ -19,20 +25,6 @@ namespace {
                                      std::string_view target) {
     return static_cast<std::size_t>(std::ranges::count(flags, target));
 }
-
-class FakeProcessRunner final : public argo::process::ProcessRunner {
-  public:
-    std::mutex mtx;
-    int next_exit_code = 0;
-    std::vector<argo::process::CommandSpec> recorded;
-
-    [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
-    run(const argo::process::CommandSpec& spec) override {
-        std::scoped_lock lock(mtx);
-        recorded.push_back(spec);
-        return argo::process::ProcessResult{next_exit_code, {}};
-    }
-};
 
 } // namespace
 
@@ -195,8 +187,7 @@ int main() {
             .supports_cpp23preview = true,
             .use_global_std_cache = false,
         });
-        const ClangToolchain clang_tc(
-            ClangConfig{"clang++-21", "/usr/lib/llvm-21/share/libc++/v1/std.cppm", "", false});
+        const auto clang_tc = make_fake_clang_toolchain();
 
         // MSVC toolchain is rejected with clear actionable message
         const auto msvc_res =
@@ -231,7 +222,7 @@ int main() {
 
         // Project without fuzz/ fails with helpful error
         const auto no_fuzz_app = tmp->path() / "no_fuzz_app";
-        ctx.expect(argo::cmd::new_project(no_fuzz_app, argo::cmd::ProjectKind::Lib).has_value(),
+        ctx.expect(write_minimal_project(no_fuzz_app, "no_fuzz_app", true).has_value(),
                    "scaffold no_fuzz_app");
         const auto no_targets_res =
             fuzz_project(no_fuzz_app, "", FuzzOptions{}, clang_tc, fake);
@@ -299,9 +290,8 @@ int main() {
         // `fuzz/corpus/<target>` (neither creates nor prepends in-tree corpus dir)
         {
             const auto corpus_proj = tmp->path() / "corpus_prec_app";
-            ctx.expect(
-                argo::cmd::new_project(corpus_proj, argo::cmd::ProjectKind::Lib).has_value(),
-                "scaffold corpus_prec_app");
+            ctx.expect(write_minimal_project(corpus_proj, "corpus_prec_app", true).has_value(),
+                       "scaffold corpus_prec_app");
             ctx.expect(argo::fs::create_directories(corpus_proj / "fuzz").has_value(),
                        "create fuzz/");
             ctx.expect(argo::fs::write_text_file(
@@ -362,7 +352,7 @@ int main() {
             argo::process::NativeProcessRunner real_runner;
 
             const auto proj = tmp->path() / "fuzz_demo_pkg";
-            ctx.expect(argo::cmd::new_project(proj, argo::cmd::ProjectKind::Lib).has_value(),
+            ctx.expect(write_minimal_project(proj, "fuzz_demo_pkg", true).has_value(),
                        "scaffold fuzz_demo_pkg (Lib)");
             ctx.expect(argo::fs::write_text_file(
                            proj / "src" / "lib.cppm",
@@ -437,22 +427,6 @@ int main() {
             // Issue #8: Fuzz harness emits .o.d depfile + obj/.fingerprint, recompiles on header
             // edits and flag changes even when library .fingerprint was already updated!
             {
-                class CountingNativeRunner final : public argo::process::ProcessRunner {
-                  public:
-                    std::mutex mtx;
-                    std::vector<argo::process::CommandSpec> recorded;
-                    argo::process::NativeProcessRunner inner;
-
-                    [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
-                    run(const argo::process::CommandSpec& spec) override {
-                        {
-                            std::scoped_lock lock(mtx);
-                            recorded.push_back(spec);
-                        }
-                        return inner.run(spec);
-                    }
-                };
-
                 const auto fhdr_proj = tmp->path() / "fuzz_hdr_cache_pkg";
                 ctx.expect(argo::fs::create_directories(fhdr_proj / "include").has_value(),
                            "mkdir fuzz_hdr_cache_pkg/include");
@@ -528,7 +502,7 @@ int main() {
                 bo.build_only = true;
 
                 // Run 1: initial build emits depfile and obj/.fingerprint
-                CountingNativeRunner r1;
+                RecordingNativeRunner r1;
                 const auto res1 = fuzz_project(fhdr_proj, "fuzz_hdr", bo, real_tc, r1, 2);
                 ctx.expect(res1.has_value(),
                            res1 ? "fuzz_hdr initial build succeeds"
@@ -546,7 +520,7 @@ int main() {
                            "fuzz harness persisted obj/.fingerprint");
 
                 // Run 2: immediate repeat build compiles 0 times
-                CountingNativeRunner r2;
+                RecordingNativeRunner r2;
                 const auto res2 = fuzz_project(fhdr_proj, "fuzz_hdr", bo, real_tc, r2, 2);
                 ctx.expect(res2.has_value(), "fuzz_hdr no-op repeat succeeds");
                 ctx.expect_eq(count_fuzz_hdr_compiles(r2.recorded), std::size_t{0},
@@ -554,7 +528,7 @@ int main() {
 
                 // Run 3: edit ONLY include/fuzz_cfg.hpp -> MUST recompile fuzz_hdr.cpp!
                 write_fhdr(2);
-                CountingNativeRunner r3;
+                RecordingNativeRunner r3;
                 const auto res3 = fuzz_project(fhdr_proj, "fuzz_hdr", bo, real_tc, r3, 2);
                 ctx.expect(res3.has_value(), "fuzz_hdr rebuild after header edit succeeds");
                 ctx.expect_eq(count_fuzz_hdr_compiles(r3.recorded), std::size_t{1},
@@ -594,7 +568,7 @@ int main() {
                                "pre-fuzz library build updates library .fingerprint");
                 }
 
-                CountingNativeRunner r4;
+                RecordingNativeRunner r4;
                 const auto res4 = fuzz_project(fhdr_proj, "fuzz_hdr", bo, real_tc, r4, 2);
                 ctx.expect(res4.has_value(), "fuzz_hdr rebuild after flag switch succeeds");
                 ctx.expect_eq(count_fuzz_hdr_compiles(r4.recorded), std::size_t{1},

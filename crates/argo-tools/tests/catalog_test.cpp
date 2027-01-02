@@ -1,9 +1,6 @@
-#ifdef _WIN32
-#include <stdlib.h>
-#endif
-
 import std;
 import argo.test;
+import argo.test.support;
 import argo.fs;
 import argo.process;
 import argo.process.native;
@@ -188,28 +185,10 @@ int main() {
                                .has_value(),
                            "write USERPROFILE/.argo/aliases.toml");
 
-                auto save_env = [](const char* k) -> std::optional<std::string> {
-                    const char* v = std::getenv(k);
-                    return (v != nullptr) ? std::optional<std::string>(v) : std::nullopt;
-                };
-                const auto orig_argo_home = save_env("ARGO_HOME");
-                const auto orig_home = save_env("HOME");
-                const auto orig_profile = save_env("USERPROFILE");
-
-                struct EnvRestore {
-                    std::optional<std::string> ah;
-                    std::optional<std::string> h;
-                    std::optional<std::string> up;
-                    ~EnvRestore() {
-                        (void)_putenv_s("ARGO_HOME", ah ? ah->c_str() : "");
-                        (void)_putenv_s("HOME", h ? h->c_str() : "");
-                        (void)_putenv_s("USERPROFILE", up ? up->c_str() : "");
-                    }
-                } restore{orig_argo_home, orig_home, orig_profile};
-
-                (void)_putenv_s("ARGO_HOME", "");
-                (void)_putenv_s("HOME", "");
-                (void)_putenv_s("USERPROFILE", fake_profile.string().c_str());
+                const argo::test::ScopedEnvVar unset_argo_home("ARGO_HOME", std::nullopt);
+                const argo::test::ScopedEnvVar unset_home("HOME", std::nullopt);
+                const argo::test::ScopedEnvVar set_profile(
+                    "USERPROFILE", std::optional<std::string>(fake_profile.string()));
 
                 const auto win_eff = argo::build::load_effective_catalog();
                 ctx.expect(win_eff.has_value(),

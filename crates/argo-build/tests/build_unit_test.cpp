@@ -1,0 +1,575 @@
+import std;
+import argo.test;
+import argo.test.support;
+import argo.build.ops;
+import argo.build.timings;
+import argo.fs;
+import argo.manifest;
+import argo.process;
+import argo.toolchain;
+import argo.toolchain.msvc;
+import argo.toolchain.test_support;
+
+using argo::test::FakeProcessRunner;
+using argo::test::make_fake_clang_toolchain;
+using argo::test::write_minimal_project;
+
+namespace {
+
+// Mock runner that checks whether two independent module precompilations overlap concurrently.
+class ParallelBarrierRunner final : public argo::process::ProcessRunner {
+  public:
+    std::mutex mtx;
+    std::condition_variable cv;
+    int sibling_arrived = 0;
+    bool overlapped = false;
+
+    [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
+    run(const argo::process::CommandSpec& spec) override {
+        const auto is_sibling_pcm = [&] {
+            bool is_precompile = false;
+            bool is_sibling_src = false;
+            for (const auto& arg : spec.args) {
+                if (arg == "--precompile" || arg.starts_with("-fmodule-output=")) {
+                    is_precompile = true;
+                }
+                if (arg.ends_with("left.cppm") || arg.ends_with("right.cppm")) {
+                    is_sibling_src = true;
+                }
+            }
+            return is_precompile && is_sibling_src;
+        };
+
+        if (is_sibling_pcm()) {
+            std::unique_lock lock(mtx);
+            ++sibling_arrived;
+            if (sibling_arrived >= 2) {
+                overlapped = true;
+                cv.notify_all();
+            } else {
+                cv.wait_for(lock, std::chrono::milliseconds(500),
+                            [&] { return sibling_arrived >= 2; });
+            }
+        }
+        return argo::process::ProcessResult{0, {}};
+    }
+};
+
+} // namespace
+
+int main() {
+    argo::test::Context ctx;
+    using argo::toolchain::BuildProfile;
+
+    auto tmp = argo::test::TempDir::create("build_unit_test");
+    ctx.expect(tmp.has_value(), "TempDir created for build_unit_test");
+    if (!tmp) {
+        return ctx.summary();
+    }
+
+    // 1. Unit tests with FakeProcessRunner (fast, deterministic)
+    {
+        const auto fake_tc = make_fake_clang_toolchain();
+        FakeProcessRunner fake;
+
+        // Missing Argo.toml fails
+        const auto no_manifest =
+            argo::build::build_project(tmp->path() / "missing", BuildProfile::Debug, fake_tc, fake);
+        ctx.expect(!no_manifest.has_value(), "build_project fails when Argo.toml is missing");
+
+        // Library-only project builds cleanly (no executable), but `run_project` rejects it
+        const auto lib_proj = tmp->path() / "my_lib";
+        ctx.expect(write_minimal_project(lib_proj, "my_lib", true).has_value(),
+                   "scaffold lib project");
+        const auto lib_built =
+            argo::build::build_project(lib_proj, BuildProfile::Debug, fake_tc, fake);
+        ctx.expect(lib_built.has_value(), "build_project succeeds on library-only package");
+        if (lib_built) {
+            ctx.expect(!lib_built->executable.has_value(),
+                       "library-only build produces no executable");
+            // 1 (combined std.pcm + std.o) + 1 (combined leaf module) = 2 commands (no link)
+            ctx.expect_eq(fake.recorded.size(), std::size_t{2},
+                          "library build runs 2 combined commands (std + leaf module, no link)");
+        }
+        const std::vector<std::string> no_args;
+        ctx.expect(!argo::build::run_project(lib_proj, BuildProfile::Debug, no_args, fake_tc, fake)
+                        .has_value(),
+                   "run_project fails on library-only package");
+
+        // Cycle detection in multi-module project fails BEFORE invoking compiler
+        {
+            const auto cyc_proj = tmp->path() / "cycle_app";
+            ctx.expect(write_minimal_project(cyc_proj, "cycle_app", false).has_value(),
+                       "scaffold cycle_app");
+            ctx.expect(argo::fs::write_text_file(cyc_proj / "src" / "a.cppm",
+                                                 "export module a;\nimport b;\n")
+                           .has_value(),
+                       "write a.cppm");
+            ctx.expect(argo::fs::write_text_file(cyc_proj / "src" / "b.cppm",
+                                                 "export module b;\nimport a;\n")
+                           .has_value(),
+                       "write b.cppm");
+            FakeProcessRunner cyc_fake;
+            const auto cyc_res =
+                argo::build::build_project(cyc_proj, BuildProfile::Debug, fake_tc, cyc_fake);
+            ctx.expect(!cyc_res.has_value(), "cyclic module project is rejected");
+            ctx.expect_eq(cyc_fake.recorded.size(), std::size_t{0},
+                          "cycle is caught before invoking compiler");
+            if (!cyc_res) {
+                ctx.expect(cyc_res.error().contains("cycle"), "cycle error mentions cycle");
+            }
+        }
+
+        // Parallel diamond build: `left.cppm` and `right.cppm` (both depending on `base.cppm`)
+        // actually precompile concurrently when jobs >= 2!
+        {
+            const auto par_proj = tmp->path() / "par_diamond";
+            ctx.expect(write_minimal_project(par_proj, "par_diamond", true).has_value(),
+                       "scaffold par_diamond");
+            ctx.expect(
+                argo::fs::write_text_file(par_proj / "src" / "lib.cppm",
+                                          "export module base;\nexport int v() { return 1; }\n")
+                    .has_value(),
+                "write base module");
+            ctx.expect(argo::fs::write_text_file(
+                           par_proj / "src" / "left.cppm",
+                           "export module left;\nimport base;\nexport int l() { return v(); }\n")
+                           .has_value(),
+                       "write left module");
+            ctx.expect(argo::fs::write_text_file(
+                           par_proj / "src" / "right.cppm",
+                           "export module right;\nimport base;\nexport int r() { return v(); }\n")
+                           .has_value(),
+                       "write right module");
+            ctx.expect(argo::fs::write_text_file(par_proj / "src" / "top.cppm",
+                                                 "export module top;\nimport left;\nimport "
+                                                 "right;\nexport int t() { return l() + r(); }\n")
+                           .has_value(),
+                       "write top module");
+
+            ParallelBarrierRunner barrier;
+            const auto par_res = argo::build::build_project(par_proj, BuildProfile::Debug, fake_tc,
+                                                            barrier, /*jobs=*/4);
+            ctx.expect(par_res.has_value(), "parallel diamond build succeeds");
+            ctx.expect(barrier.overlapped,
+                       "independent sibling modules left & right precompile concurrently");
+        }
+
+        // Bin project invokes 3 build steps (std + compile main + link) + 1 run step
+        FakeProcessRunner bin_fake;
+        const auto bin_proj = tmp->path() / "mock_app";
+        ctx.expect(write_minimal_project(bin_proj, "mock_app", false).has_value(),
+                   "scaffold mock_app");
+        const std::vector<std::string> run_args = {"--name", "argo"};
+        const auto run_res =
+            argo::build::run_project(bin_proj, BuildProfile::Debug, run_args, fake_tc, bin_fake);
+        ctx.expect(run_res.has_value(), "mock run_project succeeds");
+        if (run_res) {
+            ctx.expect_eq(*run_res, 0, "mock run_project returns exit code 0");
+        }
+        ctx.expect_eq(bin_fake.recorded.size(), std::size_t{4},
+                      "run_project invokes 3 build steps + 1 execute step");
+        if (bin_fake.recorded.size() == 4) {
+            const auto& exec_cmd = bin_fake.recorded[3].args;
+            ctx.expect_eq(exec_cmd.size(), std::size_t{3}, "exec command has exe + 2 args");
+            if (exec_cmd.size() == 3) {
+                ctx.expect_eq(exec_cmd[0], (bin_proj / "target" / "debug" / "mock_app").string(),
+                              "executes target/debug/mock_app");
+                ctx.expect_eq(exec_cmd[1], std::string("--name"), "forwarded arg 1");
+                ctx.expect_eq(exec_cmd[2], std::string("argo"), "forwarded arg 2");
+            }
+        }
+
+        // inject_runtime_library_paths unit tests
+        {
+#ifdef _WIN32
+            const std::string lib_path_key = "PATH";
+            const char sep = ';';
+#elif defined(__APPLE__)
+            const std::string lib_path_key = "DYLD_LIBRARY_PATH";
+            const char sep = ':';
+#else
+            const std::string lib_path_key = "LD_LIBRARY_PATH";
+            const char sep = ':';
+#endif
+            const std::map<std::string, std::string> base_env = {{"FOO", "bar"}};
+            const std::vector<std::string> empty_dirs;
+            const auto unchanged = argo::build::inject_runtime_library_paths(base_env, empty_dirs);
+            ctx.expect(unchanged == base_env,
+                       "inject_runtime_library_paths leaves base_env untouched when empty");
+
+            const std::map<std::string, std::string> base_with_ld = {
+                {"FOO", "bar"},
+                {lib_path_key,
+                 std::format("/existing/one{0}/dup/dir{0}{0}/existing/two", sep)},
+            };
+            const std::vector<std::string> link_dirs = {
+                "-L/sdk/lib",
+                "/dup/dir",
+                "-L/sdk/lib",
+                "-L",
+                "",
+            };
+            const std::vector<std::filesystem::path> extra_dirs = {
+                std::filesystem::path("/target/debug"),
+                std::filesystem::path("/sdk/lib"),
+                std::filesystem::path(),
+            };
+            const auto injected =
+                argo::build::inject_runtime_library_paths(base_with_ld, link_dirs, extra_dirs);
+            ctx.expect_eq(injected.at("FOO"), std::string("bar"),
+                          "inject_runtime_library_paths preserves unrelated env vars");
+            ctx.expect_eq(
+                injected.at(lib_path_key),
+                std::format("/sdk/lib{0}/dup/dir{0}/target/debug{0}/existing/one{0}/existing/two",
+                            sep),
+                "inject_runtime_library_paths strips -L, deduplicates, and prepends");
+
+            // Explicit Windows PATH override with case-insensitive `Path` key and `/LIBPATH:`
+            const std::map<std::string, std::string> win_env = {
+                {"Path", "C:\\Windows\\System32;C:\\dup"},
+            };
+            const std::vector<std::string> win_dirs = {"/LIBPATH:C:\\sdk\\bin", "C:\\dup"};
+            const std::vector<std::filesystem::path> win_extra = {
+                std::filesystem::path("C:\\out")};
+            const auto win_injected = argo::build::inject_runtime_library_paths(
+                win_env, win_dirs, win_extra, "PATH");
+            ctx.expect(!win_injected.contains("Path"),
+                       "inject_runtime_library_paths(PATH) replaces case-variant Path key");
+            ctx.expect(win_injected.contains("PATH"),
+                       "inject_runtime_library_paths(PATH) stores normalized PATH key");
+            if (win_injected.contains("PATH")) {
+                ctx.expect_eq(win_injected.at("PATH"),
+                              std::string("C:\\sdk\\bin;C:\\dup;C:\\out;C:\\Windows\\System32"),
+                              "inject_runtime_library_paths(PATH) strips /LIBPATH:, dedups, "
+                              "and joins with ';'");
+            }
+        }
+
+        // resolve_compile_options preserves & resolves link_dirs, direct shared links, and link_flags
+        {
+            argo::manifest::Manifest m;
+            m.package.name = "link_opts_demo";
+            m.package.version = "0.1.0";
+            m.package.edition = "2023";
+            m.build.include_dirs = {"include", "/abs/include"};
+            m.build.link_dirs = {"third_party/sdk/lib", "-Lrelative/lib", "/abs/lib"};
+            m.build.links = {":custom_sdk.so", "vendor/extra/libfoo.so", "m"};
+            m.build.link_flags = {"-Wl,--as-needed"};
+            m.dev_profile.link_flags = {"-Wl,-z,now"};
+            m.release_profile.link_flags = {"-Wl,--gc-sections"};
+
+            const std::filesystem::path proj_dir = "/workspace/demo";
+            const auto norm_p = [](const std::filesystem::path& p) {
+                return p.lexically_normal().string();
+            };
+            const auto dev_opts = argo::build::resolve_compile_options(
+                m, BuildProfile::Debug, proj_dir, "clang", /*uses_msvc_flags=*/false);
+            ctx.expect_eq(dev_opts.link_flags.size(), std::size_t{2},
+                          "dev link_flags merges [build] and [profile.dev]");
+            if (dev_opts.link_flags.size() == 2) {
+                ctx.expect_eq(dev_opts.link_flags[0], std::string("-Wl,--as-needed"),
+                              "dev link_flags[0]");
+                ctx.expect_eq(dev_opts.link_flags[1], std::string("-Wl,-z,now"),
+                              "dev link_flags[1]");
+            }
+            ctx.expect_eq(dev_opts.link_dirs.size(), std::size_t{4},
+                          "dev link_dirs includes resolved manifest dirs and direct .so parent");
+            if (dev_opts.link_dirs.size() == 4) {
+                ctx.expect_eq(dev_opts.link_dirs[0],
+                              norm_p(proj_dir / "third_party/sdk/lib"),
+                              "resolved relative link_dir[0]");
+                ctx.expect_eq(dev_opts.link_dirs[1], norm_p(proj_dir / "relative/lib"),
+                              "resolved -L relative link_dir[1]");
+                ctx.expect_eq(dev_opts.link_dirs[2],
+                              norm_p(std::filesystem::path("/abs/lib")),
+                              "absolute link_dir preserved");
+                ctx.expect_eq(dev_opts.link_dirs[3], norm_p(proj_dir / "vendor/extra"),
+                              "direct shared lib parent auto-added to link_dirs");
+            }
+            ctx.expect_eq(dev_opts.links.size(), std::size_t{3}, "dev links count");
+            if (dev_opts.links.size() == 3) {
+                ctx.expect_eq(dev_opts.links[0], std::string(":custom_sdk.so"),
+                              "colon-prefixed link preserved");
+                ctx.expect_eq(dev_opts.links[1], norm_p(proj_dir / "vendor/extra/libfoo.so"),
+                              "relative direct .so path resolved");
+                ctx.expect_eq(dev_opts.links[2], std::string("m"), "bare lib name preserved");
+            }
+
+            const auto rel_opts = argo::build::resolve_compile_options(
+                m, BuildProfile::Release, proj_dir, "clang", /*uses_msvc_flags=*/false);
+            ctx.expect_eq(rel_opts.link_flags.size(), std::size_t{2},
+                          "release link_flags merges [build] and [profile.release]");
+            if (rel_opts.link_flags.size() == 2) {
+                ctx.expect_eq(rel_opts.link_flags[0], std::string("-Wl,--as-needed"),
+                              "release link_flags[0]");
+                ctx.expect_eq(rel_opts.link_flags[1], std::string("-Wl,--gc-sections"),
+                              "release link_flags[1]");
+            }
+            ctx.expect(std::ranges::find(rel_opts.defines, "NDEBUG") != rel_opts.defines.end(),
+                       "resolve_compile_options(Release) defines NDEBUG by default");
+            ctx.expect(std::ranges::find(dev_opts.defines, "NDEBUG") == dev_opts.defines.end(),
+                       "resolve_compile_options(Debug) does not define NDEBUG");
+
+            // [lints.cxx] flags apply across Debug & Release and are deduplicated (GNU/Clang)
+            argo::manifest::Manifest lm = m;
+            lm.build.flags = {"-Wall"};
+            lm.lints.cxx = {{"all", "warn"}, {"conversion", "deny"}, {"unused-parameter", "allow"}};
+            const auto ldev = argo::build::resolve_compile_options(
+                lm, BuildProfile::Debug, proj_dir, "clang", /*uses_msvc_flags=*/false);
+            const auto lrel = argo::build::resolve_compile_options(
+                lm, BuildProfile::Release, proj_dir, "clang", /*uses_msvc_flags=*/false);
+            ctx.expect_eq(std::ranges::count(ldev.flags, "-Wall"), std::ptrdiff_t{1},
+                          "lints.cxx -Wall deduplicated against [build].flags in Debug");
+            ctx.expect(std::ranges::find(ldev.flags, "-Werror=conversion") != ldev.flags.end() &&
+                           std::ranges::find(ldev.flags, "-Wno-unused-parameter") !=
+                               ldev.flags.end(),
+                       "lints.cxx flags applied in Debug");
+            ctx.expect(std::ranges::find(lrel.flags, "-Werror=conversion") != lrel.flags.end() &&
+                           std::ranges::find(lrel.flags, "-Wno-unused-parameter") !=
+                               lrel.flags.end(),
+                       "lints.cxx flags applied in Release");
+
+            // MSVC backend lint translation, profile.crt propagation, /UNDEBUG opt-out, no rpath
+            argo::manifest::Manifest msvc_m = m;
+            msvc_m.build.flags = {};
+            msvc_m.build.rpath = true;
+            msvc_m.lints.cxx = {
+                {"all", "warn"}, {"conversion", "deny"}, {"unused-parameter", "allow"}};
+            msvc_m.dev_profile.crt = "static";
+            msvc_m.release_profile.flags = {"/UNDEBUG"};
+            const auto msvc_dev = argo::build::resolve_compile_options(
+                msvc_m, BuildProfile::Debug, proj_dir, "msvc", /*uses_msvc_flags=*/true);
+            ctx.expect_eq(msvc_dev.crt, std::string("static"),
+                          "resolve_compile_options propagates profile.crt");
+            ctx.expect(std::ranges::find(msvc_dev.flags, "/W4") != msvc_dev.flags.end() &&
+                           std::ranges::find(msvc_dev.flags, "/we4244") != msvc_dev.flags.end() &&
+                           std::ranges::find(msvc_dev.flags, "/wd4100") != msvc_dev.flags.end(),
+                       "resolve_compile_options translates [lints.cxx] to MSVC /W4 /we4244 /wd4100");
+            const bool msvc_has_rpath = std::ranges::any_of(
+                msvc_dev.link_flags, [](const std::string& f) { return f.contains("-rpath"); });
+            ctx.expect(!msvc_has_rpath, "resolve_compile_options omits -Wl,-rpath for MSVC");
+            const auto msvc_rel = argo::build::resolve_compile_options(
+                msvc_m, BuildProfile::Release, proj_dir, "msvc", /*uses_msvc_flags=*/true);
+            ctx.expect(std::ranges::find(msvc_rel.defines, "NDEBUG") == msvc_rel.defines.end(),
+                       "resolve_compile_options removes NDEBUG when [profile.release].flags has "
+                       "/UNDEBUG");
+
+            // Issue #7.1: `-UNDEBUG` in [profile.release].flags or [build].flags opts out of NDEBUG
+            argo::manifest::Manifest undef_prof = m;
+            undef_prof.release_profile.flags.push_back("-UNDEBUG");
+            const auto rel_undef_prof = argo::build::resolve_compile_options(
+                undef_prof, BuildProfile::Release, proj_dir, "clang", /*uses_msvc_flags=*/false);
+            ctx.expect(std::ranges::find(rel_undef_prof.defines, "NDEBUG") ==
+                           rel_undef_prof.defines.end(),
+                       "resolve_compile_options removes NDEBUG when [profile.release].flags has "
+                       "-UNDEBUG");
+
+            argo::manifest::Manifest undef_build = m;
+            undef_build.build.flags.push_back("-UNDEBUG");
+            const auto rel_undef_build = argo::build::resolve_compile_options(
+                undef_build, BuildProfile::Release, proj_dir, "clang", /*uses_msvc_flags=*/false);
+            ctx.expect(std::ranges::find(rel_undef_build.defines, "NDEBUG") ==
+                           rel_undef_build.defines.end(),
+                       "resolve_compile_options removes NDEBUG when [build].flags has -UNDEBUG");
+        }
+
+        // Workspace-wide CRT consistency check rejects static vs dynamic mismatch before compiler
+        {
+            const auto crt_ws = tmp->path() / "crt_conflict_ws";
+            const auto dep_c = crt_ws / "dep_c";
+            const auto app_c = crt_ws / "app_c";
+            ctx.expect(argo::fs::create_directories(dep_c / "src").has_value(), "mkdir dep_c/src");
+            ctx.expect(argo::fs::create_directories(app_c / "src").has_value(), "mkdir app_c/src");
+            ctx.expect(argo::fs::write_text_file(
+                           dep_c / "Argo.toml",
+                           "[package]\nname = \"dep_c\"\nversion = \"0.1.0\"\nedition = \"17\"\n\n"
+                           "[profile.dev]\ncrt = \"static\"\n")
+                           .has_value(),
+                       "write dep_c Argo.toml");
+            ctx.expect(argo::fs::write_text_file(dep_c / "src" / "lib.cpp",
+                                                 "int dep_c_fn() { return 1; }\n")
+                           .has_value(),
+                       "write dep_c/src/lib.cpp");
+            ctx.expect(argo::fs::write_text_file(
+                           app_c / "Argo.toml",
+                           "[package]\nname = \"app_c\"\nversion = \"0.1.0\"\nedition = \"17\"\n\n"
+                           "[profile.dev]\ncrt = \"dynamic\"\n\n"
+                           "[dependencies]\ndep_c = { path = \"../dep_c\" }\n")
+                           .has_value(),
+                       "write app_c Argo.toml");
+            ctx.expect(argo::fs::write_text_file(app_c / "src" / "main.cpp",
+                                                 "int dep_c_fn();\nint main() { return dep_c_fn(); }\n")
+                           .has_value(),
+                       "write app_c/src/main.cpp");
+
+            FakeProcessRunner crt_fake;
+            const auto crt_res =
+                argo::build::build_project(app_c, BuildProfile::Debug, fake_tc, crt_fake);
+            ctx.expect(!crt_res.has_value(), "conflicting static vs dynamic CRT is rejected");
+            ctx.expect_eq(crt_fake.recorded.size(), std::size_t{0},
+                          "CRT conflict caught before invoking compiler");
+            if (!crt_res) {
+                ctx.expect(crt_res.error().contains("CRT") || crt_res.error().contains("crt"),
+                           "CRT conflict diagnostic mentions CRT");
+            }
+        }
+
+        // Issue #2: Shared external TimingSink across multiple builds preserves unique event IDs
+        // and does not overwrite per-member argo-timing.html
+        {
+            const auto t_proj_a = tmp->path() / "timing_a";
+            const auto t_proj_b = tmp->path() / "timing_b";
+            ctx.expect(write_minimal_project(t_proj_a, "timing_a", true).has_value(),
+                       "scaffold timing_a");
+            ctx.expect(write_minimal_project(t_proj_b, "timing_b", false).has_value(),
+                       "scaffold timing_b");
+
+            argo::build::TimingSink shared_sink;
+            FakeProcessRunner t_fake;
+
+            argo::build::BuildExecOptions exec_a;
+            exec_a.emit_timings = true;
+            exec_a.external_timings_sink = &shared_sink;
+            exec_a.timing_id_prefix = "timing_a:";
+            const auto res_a = argo::build::build_project(t_proj_a, BuildProfile::Debug, fake_tc,
+                                                          t_fake, 2, exec_a);
+            ctx.expect(res_a.has_value(), "timing_a build succeeds");
+            if (res_a) {
+                ctx.expect(!res_a->timings_html_path.has_value(),
+                           "external_timings_sink suppresses per-member HTML emission (a)");
+            }
+
+            argo::build::BuildExecOptions exec_b;
+            exec_b.emit_timings = true;
+            exec_b.external_timings_sink = &shared_sink;
+            exec_b.timing_id_prefix = "timing_b:";
+            const auto res_b = argo::build::build_project(t_proj_b, BuildProfile::Debug, fake_tc,
+                                                          t_fake, 2, exec_b);
+            ctx.expect(res_b.has_value(), "timing_b build succeeds");
+            if (res_b) {
+                ctx.expect(!res_b->timings_html_path.has_value(),
+                           "external_timings_sink suppresses per-member HTML emission (b)");
+            }
+
+            const auto events = shared_sink.snapshot();
+            std::set<std::string> ids;
+            bool saw_a_std = false;
+            bool saw_b_std = false;
+            bool saw_a_unit = false;
+            bool saw_b_unit = false;
+            bool any_dup = false;
+            for (const auto& ev : events) {
+                if (!ids.insert(ev.id).second) {
+                    any_dup = true;
+                }
+                if (ev.id == "timing_a:std") {
+                    saw_a_std = true;
+                }
+                if (ev.id == "timing_b:std") {
+                    saw_b_std = true;
+                }
+                if (ev.id.starts_with("timing_a:p0:")) {
+                    saw_a_unit = true;
+                }
+                if (ev.id.starts_with("timing_b:p0:")) {
+                    saw_b_unit = true;
+                }
+            }
+            ctx.expect(!any_dup, "shared TimingSink has zero duplicate event IDs across members");
+            ctx.expect(saw_a_std && saw_b_std, "shared TimingSink prefixes std events per member");
+            ctx.expect(saw_a_unit && saw_b_unit,
+                       "shared TimingSink records prefixed compile events from both members");
+            ctx.expect(!argo::fs::exists(t_proj_a / "target" / "argo-timings" / "argo-timing.html")
+                            .value_or(false),
+                       "external_timings_sink does not write per-member argo-timing.html");
+        }
+
+        // Issue #6.2: generate_compdb includes direct fuzz/*.cpp while ignoring fuzz/corpus &
+        // artifacts, AND ensures BMIs without spawning a redundant `-fsyntax-only` pass on src/*.cpp
+        {
+            const auto fcomp_proj = tmp->path() / "compdb_fuzz_proj";
+            ctx.expect(write_minimal_project(fcomp_proj, "compdb_fuzz_proj", true).has_value(),
+                       "scaffold compdb_fuzz_proj");
+            ctx.expect(argo::fs::write_text_file(fcomp_proj / "src" / "helper.cpp",
+                                                 "int helper_val() { return 42; }\n")
+                           .has_value(),
+                       "write src/helper.cpp");
+            ctx.expect(argo::fs::create_directories(fcomp_proj / "fuzz" / "corpus").has_value(),
+                       "mkdir fuzz/corpus");
+            ctx.expect(argo::fs::create_directories(fcomp_proj / "fuzz" / "artifacts").has_value(),
+                       "mkdir fuzz/artifacts");
+            ctx.expect(argo::fs::write_text_file(fcomp_proj / "fuzz" / "fuzz_target.cpp",
+                                                 "int main() { return 0; }\n")
+                           .has_value(),
+                       "write fuzz/fuzz_target.cpp");
+            ctx.expect(argo::fs::write_text_file(fcomp_proj / "fuzz" / "corpus" / "seed.cpp",
+                                                 "int x = 0;\n")
+                           .has_value(),
+                       "write fuzz/corpus/seed.cpp");
+            ctx.expect(argo::fs::write_text_file(fcomp_proj / "fuzz" / "artifacts" / "crash.cpp",
+                                                 "int y = 0;\n")
+                           .has_value(),
+                       "write fuzz/artifacts/crash.cpp");
+
+            FakeProcessRunner fc_fake;
+            const auto out_db = fcomp_proj / "compile_commands.json";
+            const auto gen = argo::build::generate_compdb(fcomp_proj, BuildProfile::Debug, out_db,
+                                                          fake_tc, fc_fake, 2);
+            ctx.expect(gen.has_value(), "generate_compdb succeeds with fuzz targets");
+            bool saw_syntax_only = false;
+            for (const auto& cmd : fc_fake.recorded) {
+                if (std::ranges::find(cmd.args, "-fsyntax-only") != cmd.args.end()) {
+                    saw_syntax_only = true;
+                }
+            }
+            ctx.expect(!saw_syntax_only,
+                       "generate_compdb spawns 0 -fsyntax-only commands on src/*.cpp");
+            if (gen) {
+                const auto txt = argo::fs::read_text_file(*gen);
+                ctx.expect(txt.has_value(), "compdb readable");
+                if (txt) {
+                    ctx.expect(txt->contains("fuzz_target.cpp"),
+                               "compdb contains direct fuzz/fuzz_target.cpp");
+                    ctx.expect(!txt->contains("seed.cpp"),
+                               "compdb ignores fuzz/corpus/seed.cpp");
+                    ctx.expect(!txt->contains("crash.cpp"),
+                               "compdb ignores fuzz/artifacts/crash.cpp");
+                }
+            }
+            ctx.expect(!fc_fake.recorded.empty(),
+                       "generate_compdb with ClangToolchain precompiles BMIs for clangd");
+
+            // MSVC compdb skips `std.ixx` and `.ifc` BMI precompilation because `clangd`
+            // cannot consume MSVC `.ifc` files and strips those flags anyway.
+            argo::toolchain::MsvcConfig msvc_cfg;
+            msvc_cfg.compiler = R"(C:\VS\bin\cl.exe)";
+            msvc_cfg.linker = R"(C:\VS\bin\link.exe)";
+            msvc_cfg.archiver = R"(C:\VS\bin\lib.exe)";
+            msvc_cfg.std_ixx = R"(C:\VS\modules\std.ixx)";
+            msvc_cfg.msvc_version = "14.50.35717";
+            const argo::toolchain::MsvcToolchain msvc_tc(msvc_cfg);
+
+            FakeProcessRunner msvc_compdb_fake;
+            const auto msvc_db = fcomp_proj / "compile_commands_msvc.json";
+            const auto msvc_gen = argo::build::generate_compdb(
+                fcomp_proj, BuildProfile::Debug, msvc_db, msvc_tc, msvc_compdb_fake, 2);
+            ctx.expect(msvc_gen.has_value(), "generate_compdb with MsvcToolchain succeeds");
+            ctx.expect_eq(msvc_compdb_fake.recorded.size(), std::size_t{0},
+                          "generate_compdb with MsvcToolchain invokes 0 BMI compilations");
+
+            FakeProcessRunner msvc_ws_fake;
+            const std::array<std::filesystem::path, 1> msvc_members{fcomp_proj};
+            const auto msvc_ws_db = fcomp_proj / "compile_commands_ws_msvc.json";
+            const auto msvc_ws_gen = argo::build::generate_workspace_compdb(
+                msvc_members, BuildProfile::Debug, msvc_ws_db, msvc_tc, msvc_ws_fake, 2,
+                argo::build::BuildExecOptions{}, /*ensure_bmis=*/true, /*only_if_changed=*/false);
+            ctx.expect(msvc_ws_gen.has_value(),
+                       "generate_workspace_compdb with MsvcToolchain succeeds");
+            ctx.expect_eq(msvc_ws_fake.recorded.size(), std::size_t{0},
+                          "generate_workspace_compdb with MsvcToolchain invokes 0 BMI compilations");
+        }
+    }
+
+    return ctx.summary();
+}
