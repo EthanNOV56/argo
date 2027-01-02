@@ -13,6 +13,7 @@ class MockBloatRunner final : public argo::process::ProcessRunner {
     std::set<std::string, std::less<>> available_tools;
     std::string size_stdout;
     std::string nm_stdout;
+    int nm_exit_code = 0;
     std::vector<argo::process::CommandSpec> recorded;
 
     [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
@@ -29,7 +30,7 @@ class MockBloatRunner final : public argo::process::ProcessRunner {
         }
         if (!spec.args.empty() &&
             (spec.args[0].find("nm") != std::string::npos)) {
-            return argo::process::ProcessResult{0, nm_stdout, nm_stdout, ""};
+            return argo::process::ProcessResult{nm_exit_code, nm_stdout, nm_stdout, ""};
         }
         return std::unexpected("unexpected mock command");
     }
@@ -135,6 +136,21 @@ int main() {
         ctx.expect_eq(m_secs.rodata, std::uint64_t{8000}, "Mach-O __const parsed");
         ctx.expect_eq(m_secs.data, std::uint64_t{1000}, "Mach-O __data parsed");
         ctx.expect_eq(m_secs.bss, std::uint64_t{500}, "Mach-O __bss parsed");
+
+        const std::string pe_size =
+            "app.exe  :\n"
+            "section          size        addr\n"
+            ".text           65536  5368713216\n"
+            ".rdata          24576  5368778752\n"
+            ".data            8192  5368803328\n"
+            ".pdata           4096  5368811520\n"
+            ".bss             1024  5368815616\n"
+            "Total          103424\n";
+        const auto pe_secs = argo::build::parse_size_sysv_output(pe_size);
+        ctx.expect_eq(pe_secs.text, std::uint64_t{65536}, "PE/COFF .text parsed");
+        ctx.expect_eq(pe_secs.rodata, std::uint64_t{24576}, "PE/COFF .rdata folded into rodata");
+        ctx.expect_eq(pe_secs.data, std::uint64_t{8192}, "PE/COFF .data parsed");
+        ctx.expect_eq(pe_secs.bss, std::uint64_t{1024}, "PE/COFF .bss parsed");
     }
 
     // 4. parse_nm_text_symbols filters code symbols, ignores zero-size and data symbols, sorts desc
@@ -287,7 +303,89 @@ int main() {
         }
     }
 
-    // 6. Live run against `/proc/self/exe` on Linux via PosixProcessRunner
+    // 6. Windows PE/COFF graceful degradation when nm produces no symbol sizes or fails
+    {
+        const std::string pe_size =
+            "demo.exe :\n"
+            "section   size  addr\n"
+            ".text    40960  4096\n"
+            ".rdata   12288 45056\n"
+            ".data     2048 57344\n"
+            ".bss       512 59392\n";
+
+        // 6a. nm succeeds with empty/sizeless output on PE/COFF binary -> reports sections + note
+        {
+            MockBloatRunner pe_runner;
+#ifdef _WIN32
+            pe_runner.available_tools = {"llvm-size.exe", "llvm-nm.exe"};
+#else
+            pe_runner.available_tools = {"llvm-size", "llvm-nm"};
+#endif
+            pe_runner.size_stdout = pe_size;
+            pe_runner.nm_stdout = "";
+            argo::build::BloatOptions opts;
+            const auto rep = argo::build::analyze_binary_bloat("demo.exe", opts, pe_runner);
+            ctx.expect(rep.has_value(), "PE/COFF bloat succeeds with section sizes when nm empty");
+            if (rep) {
+                ctx.expect_eq(rep->sections.text, std::uint64_t{40960}, "PE .text reported");
+                ctx.expect_eq(rep->sections.rodata, std::uint64_t{12288}, "PE .rdata reported");
+                ctx.expect(rep->top_symbols.empty(), "PE has 0 per-symbol sizes");
+                ctx.expect(!rep->notes.empty() &&
+                               rep->notes[0].find("ELF/DWARF") != std::string::npos,
+                           "PE report explains per-symbol sizes require ELF/DWARF");
+
+                const std::string text = argo::build::format_bloat_text(*rep, opts);
+                ctx.expect(text.find("ELF/DWARF") != std::string::npos &&
+                               text.find("40.0 KiB") != std::string::npos,
+                           "PE text output renders sections and ELF/DWARF diagnostic");
+
+                const std::string json_str = argo::build::format_bloat_json(*rep, opts);
+                const auto parsed = argo::json::parse_json(json_str);
+                ctx.expect(parsed.has_value(), "PE JSON parses cleanly");
+                if (parsed) {
+                    const auto* notes = parsed->find("notes");
+                    ctx.expect(notes != nullptr && notes->is_array() &&
+                                   notes->as_array()->size() == 1,
+                               "PE JSON includes diagnostic notes array");
+                }
+            }
+            // Verify llvm-nm received `--demangle` (not `-C`).
+            bool saw_demangle = false;
+            for (const auto& call : pe_runner.recorded) {
+                if (call.args.size() >= 2 && call.args[0].find("llvm-nm") != std::string::npos &&
+                    call.args[1] == "--demangle") {
+                    saw_demangle = true;
+                }
+            }
+            ctx.expect(saw_demangle, "llvm-nm(.exe) uses --demangle flag");
+        }
+
+        // 6b. nm exits non-zero on PE/COFF (e.g. `no symbols`) -> still reports section sizes
+        {
+            MockBloatRunner pe_runner;
+            pe_runner.available_tools = {"llvm-size", "llvm-nm"};
+            pe_runner.size_stdout = pe_size;
+            pe_runner.nm_exit_code = 1;
+            pe_runner.nm_stdout = "llvm-nm: demo.exe: no symbols\n";
+            argo::build::BloatOptions opts;
+            const auto rep = argo::build::analyze_binary_bloat("demo.exe", opts, pe_runner);
+            ctx.expect(rep.has_value() && rep->sections.text == 40960 && !rep->notes.empty(),
+                       "PE/COFF bloat degrades gracefully when nm exits non-zero");
+        }
+
+        // 6c. nm unavailable while size succeeds on PE/COFF -> still reports section sizes
+        {
+            MockBloatRunner pe_runner;
+            pe_runner.available_tools = {"llvm-size"};
+            pe_runner.size_stdout = pe_size;
+            argo::build::BloatOptions opts;
+            const auto rep = argo::build::analyze_binary_bloat("demo.exe", opts, pe_runner);
+            ctx.expect(rep.has_value() && rep->sections.rodata == 12288 && !rep->notes.empty(),
+                       "PE/COFF bloat degrades gracefully when nm is absent");
+        }
+    }
+
+    // 7. Live run against `/proc/self/exe` on Linux via PosixProcessRunner
 #ifdef __linux__
     {
         std::error_code ec;

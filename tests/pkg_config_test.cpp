@@ -68,6 +68,30 @@ int main() {
                 ctx.expect_eq(parsed->links[2], std::string("m"), "link[2]");
             }
         }
+
+        // Windows backslash paths (unquoted & quoted) preserved without stripping `\`
+        const auto win_parsed = argo::build::parse_pkg_config_tokens(
+            R"(-IC:\vcpkg\installed\x64-windows\include -I"C:\Program Files\My Lib\include" )"
+            R"(-LC:\vcpkg\installed\x64-windows\lib -lzlib)");
+        ctx.expect(win_parsed.has_value(), "parses Windows backslash pkg-config paths");
+        if (win_parsed) {
+            ctx.expect_eq(win_parsed->include_dirs.size(), std::size_t{2}, "2 Windows include dirs");
+            if (win_parsed->include_dirs.size() == 2) {
+                ctx.expect_eq(win_parsed->include_dirs[0],
+                              std::string(R"(C:\vcpkg\installed\x64-windows\include)"),
+                              "unquoted Windows include path preserves backslashes");
+                ctx.expect_eq(win_parsed->include_dirs[1],
+                              std::string(R"(C:\Program Files\My Lib\include)"),
+                              "quoted Windows include path preserves backslashes");
+            }
+            ctx.expect_eq(win_parsed->link_dirs.size(), std::size_t{1}, "1 Windows link dir");
+            if (!win_parsed->link_dirs.empty()) {
+                ctx.expect_eq(win_parsed->link_dirs[0],
+                              std::string(R"(C:\vcpkg\installed\x64-windows\lib)"),
+                              "unquoted Windows link dir preserves backslashes");
+            }
+            ctx.expect(win_parsed->links == std::vector<std::string>{"zlib"}, "Windows -lzlib");
+        }
     }
 
     // 2. Malformed token inputs rejected cleanly
@@ -152,8 +176,13 @@ int main() {
             ctx.expect(it != path_runner.recorded[0].env_overrides.end(),
                        "PKG_CONFIG_PATH injected into env_overrides");
             if (it != path_runner.recorded[0].env_overrides.end()) {
+#ifdef _WIN32
+                ctx.expect(it->second.starts_with("/vcpkg/lib/pkgconfig;/conan/lib/pkgconfig"),
+                           "extra_search_paths prepended to PKG_CONFIG_PATH with ';' on Windows");
+#else
                 ctx.expect(it->second.starts_with("/vcpkg/lib/pkgconfig:/conan/lib/pkgconfig"),
                            "extra_search_paths prepended to PKG_CONFIG_PATH in order");
+#endif
             }
         }
     }

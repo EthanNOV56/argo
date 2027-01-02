@@ -262,6 +262,62 @@ int main() {
                            only_code.source == ide::DetectionSource::HostFallback,
                        "only .config/Code -> VsCode HostFallback");
         }
+
+#ifdef _WIN32
+        // Windows host config fallback (%APPDATA%\Code, %APPDATA%\Cursor, %LOCALAPPDATA%\Zed,
+        // %APPDATA%\Antigravity)
+        auto win_proj = argo::test::TempDir::create("ide-win-host-proj");
+        auto win_roaming = argo::test::TempDir::create("ide-win-appdata");
+        auto win_local = argo::test::TempDir::create("ide-win-localappdata");
+        ctx.expect(win_proj.has_value() && win_roaming.has_value() && win_local.has_value(),
+                   "created Windows host fallback temp dirs");
+        if (win_proj && win_roaming && win_local) {
+            const EnvMap win_env = {
+                {"APPDATA", win_roaming->path().string()},
+                {"LOCALAPPDATA", win_local->path().string()},
+            };
+
+            ctx.expect(argo::fs::create_directories(win_local->path() / "Zed").has_value(),
+                       "created LOCALAPPDATA/Zed");
+            const auto win_zed = ide::detect_ide(win_proj->path(), &win_env);
+            ctx.expect(win_zed.kind == ide::IdeKind::Zed &&
+                           win_zed.source == ide::DetectionSource::HostFallback,
+                       "%LOCALAPPDATA%\\Zed -> Zed HostFallback");
+
+            ctx.expect(argo::fs::create_directories(win_roaming->path() / "Code").has_value(),
+                       "created APPDATA/Code");
+            const auto win_amb = ide::detect_ide(win_proj->path(), &win_env);
+            ctx.expect(win_amb.kind == ide::IdeKind::None,
+                       "both %LOCALAPPDATA%\\Zed and %APPDATA%\\Code -> None");
+
+            ctx.expect(argo::fs::remove_all(win_local->path() / "Zed").has_value(),
+                       "removed LOCALAPPDATA/Zed");
+            const auto win_code = ide::detect_ide(win_proj->path(), &win_env);
+            ctx.expect(win_code.kind == ide::IdeKind::VsCode &&
+                           win_code.display_name == "VS Code" &&
+                           win_code.source == ide::DetectionSource::HostFallback,
+                       "%APPDATA%\\Code -> VS Code HostFallback");
+
+            ctx.expect(argo::fs::remove_all(win_roaming->path() / "Code").has_value(),
+                       "removed APPDATA/Code");
+            ctx.expect(argo::fs::create_directories(win_roaming->path() / "Cursor").has_value(),
+                       "created APPDATA/Cursor");
+            const auto win_cursor = ide::detect_ide(win_proj->path(), &win_env);
+            ctx.expect(win_cursor.kind == ide::IdeKind::VsCode &&
+                           win_cursor.display_name == "Cursor",
+                       "%APPDATA%\\Cursor -> Cursor HostFallback");
+
+            ctx.expect(argo::fs::remove_all(win_roaming->path() / "Cursor").has_value(),
+                       "removed APPDATA/Cursor");
+            ctx.expect(
+                argo::fs::create_directories(win_roaming->path() / "Antigravity").has_value(),
+                "created APPDATA/Antigravity");
+            const auto win_ag = ide::detect_ide(win_proj->path(), &win_env);
+            ctx.expect(win_ag.kind == ide::IdeKind::VsCode &&
+                           win_ag.display_name == "Antigravity",
+                       "%APPDATA%\\Antigravity -> Antigravity HostFallback");
+        }
+#endif
     }
 
     // 6. discover_clangd (matching, mismatched, missing)
@@ -307,6 +363,25 @@ int main() {
             ctx.expect(info.clang_major_version.has_value() && *info.clang_major_version == 21,
                        "clang++ major still recorded");
         }
+#ifdef _WIN32
+        {
+            MockIdeRunner runner;
+            runner.tools = {
+                {"clang++.exe", "clang version 20.1.8\n"},
+                {R"(C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe)",
+                 R"(C:\VS18\Community)" "\n"},
+                {R"(C:\VS18\Community\VC\Tools\Llvm\x64\bin\clangd.exe)",
+                 "clangd version 20.1.8\n"},
+            };
+            const auto info = ide::discover_clangd(runner);
+            ctx.expect(info.found, "discover_clangd locates VS clangd.exe via vswhere");
+            ctx.expect_eq(info.resolved_path,
+                          std::string(R"(C:\VS18\Community\VC\Tools\Llvm\x64\bin\clangd.exe)"),
+                          "resolved_path points to VS LLVM clangd.exe");
+            ctx.expect(info.version_matches && info.major_version == std::optional<int>{20},
+                       "VS clangd major version 20 matches clang++.exe");
+        }
+#endif
     }
 
     // 7. setup_ide_lsp for Zed, non-destructive preservation, and force overwrite
@@ -314,10 +389,15 @@ int main() {
         auto tmp = argo::test::TempDir::create("ide-setup-zed");
         ctx.expect(tmp.has_value(), "created zed setup temp dir");
         if (tmp) {
+#ifdef _WIN32
+            const std::string mock_clangd_abs = R"(C:\Program Files\LLVM\bin\clangd.exe)";
+#else
+            const std::string mock_clangd_abs = "/usr/bin/clangd-21";
+#endif
             MockIdeRunner runner;
             runner.tools = {
                 {"clang++-21", "Ubuntu clang version 21.1.8\n"},
-                {"/usr/bin/clangd-21", "Ubuntu clangd version 21.1.8\n"},
+                {mock_clangd_abs, "Ubuntu clangd version 21.1.8\n"},
             };
             const EnvMap empty_env;
             const ide::IdeSetupOptions opts{ide::IdeKind::Zed, false};
@@ -349,7 +429,7 @@ int main() {
                         const auto* path_val = bin ? bin->find("path") : nullptr;
                         const auto* args_val = bin ? bin->find("arguments") : nullptr;
                         ctx.expect(path_val != nullptr && path_val->as_string() != nullptr &&
-                                       *path_val->as_string() == "/usr/bin/clangd-21",
+                                       *path_val->as_string() == mock_clangd_abs,
                                    "Zed clangd binary.path matches discovered clangd");
                         ctx.expect(args_val != nullptr && args_val->is_array() &&
                                        args_val->as_array()->size() == 2,
@@ -423,10 +503,15 @@ int main() {
         auto tmp = argo::test::TempDir::create("ide-setup-vscode");
         ctx.expect(tmp.has_value(), "created vscode setup temp dir");
         if (tmp) {
+#ifdef _WIN32
+            const std::string mock_clangd_abs = R"(C:\Program Files\LLVM\bin\clangd.exe)";
+#else
+            const std::string mock_clangd_abs = "/usr/bin/clangd-21";
+#endif
             MockIdeRunner runner;
             runner.tools = {
                 {"clang++-21", "Ubuntu clang version 21.1.8\n"},
-                {"/usr/bin/clangd-21", "Ubuntu clangd version 21.1.8\n"},
+                {mock_clangd_abs, "Ubuntu clangd version 21.1.8\n"},
             };
             const EnvMap empty_env;
             const auto res = ide::setup_ide_lsp(tmp->path(), ide::IdeSetupOptions{ide::IdeKind::VsCode, false},
@@ -447,7 +532,7 @@ int main() {
                         const auto* args_val = parsed->find("clangd.arguments");
                         const auto* cpptools = parsed->find("C_Cpp.intelliSenseEngine");
                         ctx.expect(path_val != nullptr && path_val->as_string() != nullptr &&
-                                       *path_val->as_string() == "/usr/bin/clangd-21",
+                                       *path_val->as_string() == mock_clangd_abs,
                                    "vscode clangd.path matches");
                         ctx.expect(args_val != nullptr && args_val->is_array() &&
                                        args_val->as_array()->size() == 3,
@@ -572,6 +657,23 @@ int main() {
                 ide::IdeSetupOptions{ide::IdeKind::None, false}, runner, &empty_env);
             ctx.expect(!res.has_value(), "non-existent project_dir returns error");
         }
+
+#ifdef _WIN32
+        // When clangd is missing on Windows, fallback path is "clangd" (not Linux "clangd-21")
+        if (auto tmp = argo::test::TempDir::create("ide-win-fallback")) {
+            MockIdeRunner empty_runner;
+            const auto res = ide::setup_ide_lsp(
+                tmp->path(), ide::IdeSetupOptions{ide::IdeKind::VsCode, false}, empty_runner,
+                &empty_env);
+            ctx.expect(res.has_value(), "Windows fallback setup_ide_lsp(VsCode) succeeds");
+            const auto settings_text =
+                argo::fs::read_text_file(tmp->path() / ".vscode" / "settings.json");
+            ctx.expect(settings_text.has_value() &&
+                           settings_text->find("\"clangd.path\": \"clangd\"") !=
+                               std::string::npos,
+                       "Windows missing clangd falls back to \"clangd\" rather than \"clangd-21\"");
+        }
+#endif
     }
 
     return ctx.summary();

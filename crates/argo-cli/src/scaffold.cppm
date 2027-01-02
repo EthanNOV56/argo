@@ -193,6 +193,8 @@ write_scaffold_file(const std::filesystem::path& path, std::string_view content,
         "[profile.dev]\n"
         "opt_level = 0\n"
         "debug = true\n"
+        "\n"
+        "[target.'cfg(all(unix, clang))'.profile.dev]\n"
         "flags = [\n"
         "    \"-ftrivial-auto-var-init=zero\",\n"
         "    \"-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE\",\n"

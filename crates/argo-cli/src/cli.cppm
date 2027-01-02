@@ -289,7 +289,7 @@ struct WatchCommand {
     argo::toolchain::BuildProfile profile = argo::toolchain::BuildProfile::Debug;
 };
 
-// Parsed representation of `argo completions <bash|zsh|fish>`.
+// Parsed representation of `argo completions <bash|zsh|fish|powershell>`.
 struct CompletionsCommand {
     std::string shell = {};
 };
@@ -526,9 +526,10 @@ try_parse_global_flag(std::span<const std::string_view> args, std::size_t& idx,
         if (!*val) {
             return std::unexpected(val->error());
         }
-        if (**val != "clang" && **val != "gcc") {
-            return std::unexpected(
-                std::format("invalid --toolchain value '{}' (expected 'clang' or 'gcc')", **val));
+        if (**val != "clang" && **val != "gcc" && **val != "msvc" && **val != "clang-cl") {
+            return std::unexpected(std::format(
+                "invalid --toolchain value '{}' (expected 'clang', 'gcc', 'msvc', or 'clang-cl')",
+                **val));
         }
         g.toolchain = std::string(**val);
         return std::expected<void, std::string>{};
@@ -2018,17 +2019,19 @@ parse_completions_args(std::span<const std::string_view> rest, GlobalParseState&
         if (!cmd.shell.empty()) {
             return std::unexpected(std::format("unexpected argument '{}' for 'completions'", arg));
         }
-        if (arg != "bash" && arg != "zsh" && arg != "fish") {
+        if (arg != "bash" && arg != "zsh" && arg != "fish" && arg != "powershell" &&
+            arg != "pwsh") {
             return std::unexpected(
-                std::format("unsupported shell '{}' for 'completions' (expected bash, zsh, or "
-                            "fish)",
+                std::format("unsupported shell '{}' for 'completions' (expected bash, zsh, fish, "
+                            "or powershell)",
                             arg));
         }
         cmd.shell = std::string(arg);
     }
     if (cmd.shell.empty()) {
         return std::unexpected(
-            "missing required <shell> argument for 'completions' (expected bash, zsh, or fish)");
+            "missing required <shell> argument for 'completions' (expected bash, zsh, fish, or "
+            "powershell)");
     }
     return cmd;
 }
@@ -2356,7 +2359,8 @@ constexpr std::array<SubcommandHelpEntry, 35> kSubcommandHelp = {{
      "  --no-default-features           Do not activate the 'default' feature\n"
      "  -p, --package <pkg>             Build only the specified workspace package(s)\n"
      "  --workspace                     Build all workspace members\n"
-     "  --toolchain <clang|gcc>         Select compiler toolchain\n"
+     "  --toolchain <clang|gcc|msvc|clang-cl>\n"
+     "                                  Select compiler toolchain\n"
      "  --target <triple>               Cross/target triple under target/<triple>/\n"
      "  -h, --help                      Show help for 'build'\n\n"
      "Examples:\n"
@@ -2670,7 +2674,8 @@ constexpr std::array<SubcommandHelpEntry, 35> kSubcommandHelp = {{
      "  -F, --features <list>           Activate comma/space-separated features\n"
      "  --all-features                  Activate all available features\n"
      "  --no-default-features           Do not activate the 'default' feature\n"
-     "  --toolchain <clang|gcc>         Select toolchain for xrepo resolution\n"
+     "  --toolchain <clang|gcc|msvc|clang-cl>\n"
+     "                                  Select toolchain for xrepo resolution\n"
      "  -h, --help                      Show help for 'fetch'\n\n"
      "Examples:\n"
      "  argo fetch\n"
@@ -2778,7 +2783,8 @@ constexpr std::array<SubcommandHelpEntry, 35> kSubcommandHelp = {{
      "  clang-tidy, clang-format, git, pkg-config, xrepo, and local caches.\n\n"
      "Options:\n"
      "  -v, --verbose                   Print detailed diagnostic paths and versions\n"
-     "  --toolchain <clang|gcc>         Prefer specified compiler toolchain\n"
+     "  --toolchain <clang|gcc|msvc|clang-cl>\n"
+     "                                  Prefer specified compiler toolchain\n"
      "  -h, --help                      Show help for 'doctor'\n\n"
      "Examples:\n"
      "  argo doctor\n"
@@ -2838,18 +2844,19 @@ constexpr std::array<SubcommandHelpEntry, 35> kSubcommandHelp = {{
      "  argo watch\n"
      "  argo watch -x test --debounce 250 -j 8\n"},
     {"completions",
-     "Generate a shell completion script for bash, zsh, or fish\n\n"
+     "Generate a shell completion script for bash, zsh, fish, or powershell\n\n"
      "Usage:\n"
-     "  argo completions <bash|zsh|fish>\n\n"
+     "  argo completions <bash|zsh|fish|powershell>\n\n"
      "Description:\n"
      "  Emits a self-contained completion script to stdout for the requested shell.\n\n"
      "Options:\n"
-     "  <bash|zsh|fish>                 Target shell name (required)\n"
+     "  <bash|zsh|fish|powershell>      Target shell name (required)\n"
      "  -h, --help                      Show help for 'completions'\n\n"
      "Examples:\n"
      "  argo completions bash > ~/.local/share/bash-completion/completions/argo\n"
      "  argo completions zsh > ~/.zfunc/_argo\n"
-     "  argo completions fish > ~/.config/fish/completions/argo.fish\n"},
+     "  argo completions fish > ~/.config/fish/completions/argo.fish\n"
+     "  argo completions powershell | Out-String | Invoke-Expression\n"},
     {"doc",
      "Generate static HTML documentation for C++23 modules\n\n"
      "Usage:\n"
@@ -3001,6 +3008,88 @@ std::optional<std::filesystem::path> find_external_subcommand(std::string_view s
     }
 
     const std::string bin_name = "argo-" + std::string(subcmd);
+#ifdef _WIN32
+    constexpr char kPathSep = ';';
+    std::vector<std::string> extensions;
+    auto push_ext_unique = [&](std::string_view raw_ext) {
+        if (raw_ext.empty()) {
+            return;
+        }
+        std::string norm;
+        norm.reserve(raw_ext.size() + 1);
+        if (raw_ext.front() != '.') {
+            norm.push_back('.');
+        }
+        for (const char ch : raw_ext) {
+            if (ch >= 'A' && ch <= 'Z') {
+                norm.push_back(static_cast<char>(ch - 'A' + 'a'));
+            } else {
+                norm.push_back(ch);
+            }
+        }
+        if (std::ranges::find(extensions, norm) == extensions.end()) {
+            extensions.push_back(std::move(norm));
+        }
+    };
+    if (const char* pathext_env = std::getenv("PATHEXT");
+        pathext_env != nullptr && pathext_env[0] != '\0') {
+        const std::string_view pathext_sv(pathext_env);
+        std::vector<std::string_view> raw_exts;
+        std::size_t epos = 0;
+        while (epos <= pathext_sv.size()) {
+            const auto esep = pathext_sv.find(';', epos);
+            const auto part = (esep == std::string_view::npos)
+                                  ? pathext_sv.substr(epos)
+                                  : pathext_sv.substr(epos, esep - epos);
+            if (!part.empty()) {
+                raw_exts.push_back(part);
+            }
+            if (esep == std::string_view::npos) {
+                break;
+            }
+            epos = esep + 1;
+        }
+        for (const auto ext : raw_exts) {
+            if (ext.size() == 4 && ext[0] == '.' &&
+                (ext[1] == 'e' || ext[1] == 'E') && (ext[2] == 'x' || ext[2] == 'X') &&
+                (ext[3] == 'e' || ext[3] == 'E')) {
+                push_ext_unique(ext);
+            }
+        }
+        for (const auto ext : raw_exts) {
+            push_ext_unique(ext);
+        }
+    }
+    if (extensions.empty()) {
+        extensions = {".exe", ".cmd", ".bat", ".com"};
+    }
+
+    std::size_t pos = 0;
+    while (pos <= search_path.size()) {
+        const auto sep = search_path.find(kPathSep, pos);
+        std::string_view dir_sv =
+            (sep == std::string_view::npos) ? search_path.substr(pos)
+                                            : search_path.substr(pos, sep - pos);
+        if (dir_sv.size() >= 2 && dir_sv.front() == '"' && dir_sv.back() == '"') {
+            dir_sv = dir_sv.substr(1, dir_sv.size() - 2);
+        }
+        if (!dir_sv.empty()) {
+            const std::filesystem::path dir_path(dir_sv);
+            for (const auto& ext : extensions) {
+                const auto candidate = dir_path / (bin_name + ext);
+                std::error_code ec;
+                const auto st = std::filesystem::status(candidate, ec);
+                if (!ec && std::filesystem::is_regular_file(st)) {
+                    return candidate;
+                }
+            }
+        }
+        if (sep == std::string_view::npos) {
+            break;
+        }
+        pos = sep + 1;
+    }
+#else
     std::size_t pos = 0;
     while (pos <= search_path.size()) {
         const auto sep = search_path.find(':', pos);
@@ -3028,6 +3117,7 @@ std::optional<std::filesystem::path> find_external_subcommand(std::string_view s
         }
         pos = sep + 1;
     }
+#endif
     return std::nullopt;
 }
 
@@ -3073,7 +3163,8 @@ std::string_view usage_text() noexcept {
            "  --locked                        Require Argo.lock to be present and up to date\n"
            "  --frozen                        Implies --locked and --offline\n"
            "  --offline                       Forbid network/Git fetches (use local caches)\n"
-           "  --toolchain <clang|gcc>         Select compiler toolchain\n"
+           "  --toolchain <clang|gcc|msvc|clang-cl>\n"
+     "                                  Select compiler toolchain\n"
            "  --target <triple>               Target triple (isolates under target/<triple>/)\n"
            "  --wrapper <cmd>                 Compiler wrapper (e.g. sccache)\n"
            "  -p, --package <pkg>             Select workspace package(s) (repeatable)\n"
@@ -3113,7 +3204,8 @@ std::string_view usage_text() noexcept {
            "  watch [-x <cmd>] [--debounce N] Re-run checks automatically on file changes\n"
            "  doctor                          Diagnose host toolchains, tools, and caches\n"
            "  ide [setup|detect] [--ide ...]  Detect IDE and configure clangd LSP + compdb\n"
-           "  completions <bash|zsh|fish>     Emit shell completion script to stdout\n"
+           "  completions <bash|zsh|fish|powershell>\n"
+           "                                  Emit shell completion script to stdout\n"
            "  doc [--output <dir>] [--open]   Generate static HTML docs and search index\n"
            "  tree [--modules] [--depth <N>]  Print package or C++23 module dependency tree\n"
            "  compdb [--release] [-j <N>]     Generate compile_commands.json for clangd\n"

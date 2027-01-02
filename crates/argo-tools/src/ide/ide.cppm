@@ -523,12 +523,33 @@ DetectedIde detect_ide(const std::filesystem::path& project_dir,
     }
 
     // (d) Unambiguous host config fallback (only when env_override is nullptr or explicitly
-    // supplies HOME / XDG_CONFIG_HOME).
+    // supplies HOME / XDG_CONFIG_HOME / APPDATA / LOCALAPPDATA).
     const auto xdg = get_env_var("XDG_CONFIG_HOME", env_override);
     const auto home = get_env_var("HOME", env_override);
-    if (xdg || home) {
+#ifdef _WIN32
+    const auto appdata = get_env_var("APPDATA", env_override);
+    const auto localappdata = get_env_var("LOCALAPPDATA", env_override);
+    const bool has_host_env = xdg || home || appdata || localappdata;
+#else
+    const bool has_host_env = xdg || home;
+#endif
+    if (has_host_env) {
         std::optional<std::filesystem::path> zed_hit;
-        if (xdg) {
+#ifdef _WIN32
+        if (localappdata) {
+            const auto p = std::filesystem::path(*localappdata) / "Zed";
+            if (is_existing_dir(p)) {
+                zed_hit = p;
+            }
+        }
+        if (!zed_hit && appdata) {
+            const auto p = std::filesystem::path(*appdata) / "Zed";
+            if (is_existing_dir(p)) {
+                zed_hit = p;
+            }
+        }
+#endif
+        if (!zed_hit && xdg) {
             const auto p = std::filesystem::path(*xdg) / "zed";
             if (is_existing_dir(p)) {
                 zed_hit = p;
@@ -545,14 +566,37 @@ DetectedIde detect_ide(const std::filesystem::path& project_dir,
             std::string_view dir_name;
             std::string_view display_name;
         };
-        constexpr std::array<VsCodeHostCandidate, 3> kVsCodeHostDirs = {{
+        constexpr std::array<VsCodeHostCandidate, 4> kVsCodeHostDirs = {{
             {"Code", "VS Code"},
             {"Cursor", "Cursor"},
             {"Antigravity", "Antigravity"},
+            {"Windsurf", "Windsurf"},
         }};
 
         std::optional<std::pair<std::filesystem::path, std::string_view>> vscode_hit;
-        if (home) {
+#ifdef _WIN32
+        if (appdata) {
+            const auto base = std::filesystem::path(*appdata);
+            for (const auto& cand : kVsCodeHostDirs) {
+                const auto p = base / cand.dir_name;
+                if (is_existing_dir(p)) {
+                    vscode_hit = {p, cand.display_name};
+                    break;
+                }
+            }
+        }
+        if (!vscode_hit && localappdata) {
+            const auto base = std::filesystem::path(*localappdata);
+            for (const auto& cand : kVsCodeHostDirs) {
+                const auto p = base / cand.dir_name;
+                if (is_existing_dir(p)) {
+                    vscode_hit = {p, cand.display_name};
+                    break;
+                }
+            }
+        }
+#endif
+        if (!vscode_hit && home) {
             const auto base = std::filesystem::path(*home) / ".config";
             for (const auto& cand : kVsCodeHostDirs) {
                 const auto p = base / cand.dir_name;
@@ -590,9 +634,15 @@ ClangdInfo discover_clangd(argo::process::ProcessRunner& runner) {
     ClangdInfo info;
 
     // 1. Probe clang++ to learn the primary compiler major version.
+#ifdef _WIN32
+    constexpr std::array<std::string_view, 6> kClangBins = {
+        "clang++.exe", "clang++-22", "clang++-21", "clang++-20", "clang++-19", "clang++",
+    };
+#else
     constexpr std::array<std::string_view, 5> kClangBins = {
         "clang++-22", "clang++-21", "clang++-20", "clang++-19", "clang++",
     };
+#endif
     for (const std::string_view cand : kClangBins) {
         argo::process::CommandSpec spec;
         spec.args = {std::string(cand), "--version"};
@@ -607,6 +657,91 @@ ClangdInfo discover_clangd(argo::process::ProcessRunner& runner) {
 
     // 2. Build deduplicated clangd candidate list, preferring the clang++ major version.
     std::vector<std::string> candidates;
+#ifdef _WIN32
+    if (info.clang_major_version) {
+        push_unique(candidates, std::format("clangd-{}", *info.clang_major_version));
+    }
+
+    // Probe PATH entries (splitting on ';') for existing `clangd.exe`.
+    if (const auto path_env = get_env_var("PATH", nullptr)) {
+        const std::string_view sv(*path_env);
+        std::size_t pos = 0;
+        while (pos <= sv.size()) {
+            const auto sep = sv.find(';', pos);
+            std::string_view dir_sv =
+                (sep == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, sep - pos);
+            if (dir_sv.size() >= 2 && dir_sv.front() == '"' && dir_sv.back() == '"') {
+                dir_sv = dir_sv.substr(1, dir_sv.size() - 2);
+            }
+            if (!dir_sv.empty()) {
+                const auto cand_path = std::filesystem::path(dir_sv) / "clangd.exe";
+                if (const auto ex = argo::fs::exists(cand_path); ex && *ex) {
+                    push_unique(candidates, cand_path.string());
+                }
+            }
+            if (sep == std::string_view::npos) {
+                break;
+            }
+            pos = sep + 1;
+        }
+    }
+
+    push_unique(candidates, "clangd.exe");
+    push_unique(candidates, "clangd");
+    push_unique(candidates, R"(C:\Program Files\LLVM\bin\clangd.exe)");
+    if (const auto pf = get_env_var("ProgramFiles", nullptr)) {
+        push_unique(candidates,
+                    (std::filesystem::path(*pf) / "LLVM" / "bin" / "clangd.exe").string());
+    }
+
+    // Probe Visual Studio installations via vswhere.exe.
+    std::vector<std::string> vswhere_bins;
+    if (const auto pf86 = get_env_var("ProgramFiles(x86)", nullptr)) {
+        push_unique(vswhere_bins, (std::filesystem::path(*pf86) / "Microsoft Visual Studio" /
+                                   "Installer" / "vswhere.exe")
+                                      .string());
+    }
+    push_unique(vswhere_bins,
+                R"(C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe)");
+    for (const auto& vswhere : vswhere_bins) {
+        argo::process::CommandSpec vs_spec;
+        vs_spec.args = {vswhere, "-latest", "-products", "*", "-property", "installationPath"};
+        vs_spec.capture_output = true;
+        const auto vs_res = runner.run(vs_spec);
+        if (vs_res && vs_res->exit_code == 0) {
+            const std::string install_dir = trim_first_line(vs_res->output);
+            if (!install_dir.empty()) {
+                const std::filesystem::path base(install_dir);
+                push_unique(
+                    candidates,
+                    (base / "VC" / "Tools" / "Llvm" / "x64" / "bin" / "clangd.exe").string());
+                push_unique(
+                    candidates,
+                    (base / "VC" / "Tools" / "Llvm" / "ARM64" / "bin" / "clangd.exe").string());
+                push_unique(candidates,
+                            (base / "VC" / "Tools" / "Llvm" / "bin" / "clangd.exe").string());
+                break;
+            }
+        }
+    }
+
+    // Probe standard Visual Studio LLVM locations on disk as fallback.
+    constexpr std::array<std::string_view, 8> kVsLlvmFallbacks = {
+        R"(C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clangd.exe)",
+        R"(C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Tools\Llvm\x64\bin\clangd.exe)",
+        R"(C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin\clangd.exe)",
+        R"(C:\Program Files\Microsoft Visual Studio\18\BuildTools\VC\Tools\Llvm\x64\bin\clangd.exe)",
+        R"(C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clangd.exe)",
+        R"(C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin\clangd.exe)",
+        R"(C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin\clangd.exe)",
+        R"(C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin\clangd.exe)",
+    };
+    for (const std::string_view p : kVsLlvmFallbacks) {
+        if (const auto ex = argo::fs::exists(std::filesystem::path(p)); ex && *ex) {
+            push_unique(candidates, std::string(p));
+        }
+    }
+#else
     if (info.clang_major_version) {
         const int maj = *info.clang_major_version;
         push_unique(candidates, std::format("clangd-{}", maj));
@@ -617,6 +752,7 @@ ClangdInfo discover_clangd(argo::process::ProcessRunner& runner) {
     push_unique(candidates, "/usr/local/opt/llvm/bin/clangd");
     push_unique(candidates, "clangd-21");
     push_unique(candidates, "clangd");
+#endif
 
     // 3. Probe candidates until one exits cleanly.
     for (const std::string& cand : candidates) {
@@ -637,6 +773,35 @@ ClangdInfo discover_clangd(argo::process::ProcessRunner& runner) {
         if (bin_path.is_absolute()) {
             info.resolved_path = cand;
         } else {
+            info.resolved_path = cand;
+#ifdef _WIN32
+            if (const auto path_env = get_env_var("PATH", nullptr)) {
+                const std::string probe_name =
+                    ascii_to_lower(cand).ends_with(".exe") ? cand : (cand + ".exe");
+                const std::string_view sv(*path_env);
+                std::size_t pos = 0;
+                while (pos <= sv.size()) {
+                    const auto sep = sv.find(';', pos);
+                    std::string_view dir_sv = (sep == std::string_view::npos)
+                                                  ? sv.substr(pos)
+                                                  : sv.substr(pos, sep - pos);
+                    if (dir_sv.size() >= 2 && dir_sv.front() == '"' && dir_sv.back() == '"') {
+                        dir_sv = dir_sv.substr(1, dir_sv.size() - 2);
+                    }
+                    if (!dir_sv.empty()) {
+                        const auto p = std::filesystem::path(dir_sv) / probe_name;
+                        if (const auto ex = argo::fs::exists(p); ex && *ex) {
+                            info.resolved_path = p.string();
+                            break;
+                        }
+                    }
+                    if (sep == std::string_view::npos) {
+                        break;
+                    }
+                    pos = sep + 1;
+                }
+            }
+#else
             std::vector<std::filesystem::path> probe_paths = {
                 std::filesystem::path("/usr/bin") / cand,
                 std::filesystem::path("/usr/local/bin") / cand,
@@ -645,7 +810,6 @@ ClangdInfo discover_clangd(argo::process::ProcessRunner& runner) {
                 probe_paths.push_back(std::filesystem::path(
                     std::format("/usr/lib/llvm-{}/bin/clangd", *info.major_version)));
             }
-            info.resolved_path = cand;
             for (const auto& p : probe_paths) {
                 const auto ex = argo::fs::exists(p);
                 if (ex && *ex) {
@@ -653,6 +817,7 @@ ClangdInfo discover_clangd(argo::process::ProcessRunner& runner) {
                     break;
                 }
             }
+#endif
         }
 
         info.version_matches = (!info.major_version || !info.clang_major_version ||
@@ -690,8 +855,14 @@ setup_ide_lsp(const std::filesystem::path& project_dir, const IdeSetupOptions& o
 
     report.clangd = discover_clangd(runner);
     if (!report.clangd.found) {
+#ifdef _WIN32
+        report.notes.push_back(
+            "clangd not found; install LLVM (clangd) or Visual Studio Clang tools for C++23 "
+            "module LSP support");
+#else
         report.notes.push_back(
             "clangd not found; install clangd-21 (matching clang++) for C++23 module LSP support");
+#endif
     } else if (!report.clangd.version_matches && report.clangd.major_version &&
                report.clangd.clang_major_version) {
         report.notes.push_back(std::format(
@@ -713,8 +884,13 @@ setup_ide_lsp(const std::filesystem::path& project_dir, const IdeSetupOptions& o
         return std::unexpected(res.error());
     }
 
+#ifdef _WIN32
+    const std::string clangd_path =
+        report.clangd.found ? report.clangd.resolved_path : std::string("clangd");
+#else
     const std::string clangd_path =
         report.clangd.found ? report.clangd.resolved_path : std::string("clangd-21");
+#endif
 
     switch (report.detected.kind) {
     case IdeKind::Zed: {

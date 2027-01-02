@@ -91,7 +91,8 @@ tokenize_pkg_config(std::string_view text) {
                     return std::unexpected("unterminated double quote in pkg-config output");
                 }
                 ++pos; // consume closing '"'
-            } else if (c == '\\' && pos + 1 < text.size()) {
+            } else if (c == '\\' && pos + 1 < text.size() &&
+                       (is_ws(text[pos + 1]) || text[pos + 1] == '"' || text[pos + 1] == '\'')) {
                 has_token = true;
                 current.push_back(text[pos + 1]);
                 pos += 2;
@@ -205,6 +206,11 @@ resolve_pkg_config(std::span<const std::string> packages, argo::process::Process
         spec.args.push_back(pkg);
     }
     if (!extra_search_paths.empty()) {
+#ifdef _WIN32
+        constexpr char kPathListSep = ';';
+#else
+        constexpr char kPathListSep = ':';
+#endif
         std::vector<std::string> dirs;
         for (const auto& dir : extra_search_paths) {
             if (!dir.empty()) {
@@ -216,7 +222,7 @@ resolve_pkg_config(std::span<const std::string> packages, argo::process::Process
             std::string_view sv(existing);
             std::size_t pos = 0;
             while (pos <= sv.size()) {
-                const auto next = sv.find(':', pos);
+                const auto next = sv.find(kPathListSep, pos);
                 const auto part =
                     (next == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, next - pos);
                 if (!part.empty()) {
@@ -232,7 +238,7 @@ resolve_pkg_config(std::span<const std::string> packages, argo::process::Process
             std::string joined;
             for (std::size_t i = 0; i < dirs.size(); ++i) {
                 if (i > 0) {
-                    joined.push_back(':');
+                    joined.push_back(kPathListSep);
                 }
                 joined += dirs[i];
             }

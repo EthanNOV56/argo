@@ -548,7 +548,8 @@ load_effective_catalog(const std::filesystem::path& workspace_dir,
         }
     }
 
-    // 2. User global `$ARGO_HOME/aliases.toml` or `$HOME/.argo/aliases.toml`.
+    // 2. User global `$ARGO_HOME/aliases.toml`, `$HOME/.argo/aliases.toml`,
+    //    or `%USERPROFILE%\.argo\aliases.toml` on Windows.
     std::filesystem::path argo_home;
     if (home_override.has_value()) {
         argo_home = *home_override;
@@ -557,6 +558,11 @@ load_effective_catalog(const std::filesystem::path& workspace_dir,
     } else if (const auto user_home = read_env("HOME")) {
         argo_home = std::filesystem::path(*user_home) / ".argo";
     }
+#ifdef _WIN32
+    else if (const auto user_profile = read_env("USERPROFILE")) {
+        argo_home = std::filesystem::path(*user_profile) / ".argo";
+    }
+#endif
     if (!argo_home.empty()) {
         if (auto r = merge_aliases_file_if_exists(argo_home / "aliases.toml", merged); !r) {
             return std::unexpected(r.error());

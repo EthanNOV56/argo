@@ -123,6 +123,19 @@ int main() {
     }
     {
         const std::array<std::string_view, 3> args{"--toolchain", "msvc", "build"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value() && inv->global.toolchain == std::optional<std::string>{"msvc"},
+                   "accepts --toolchain msvc");
+    }
+    {
+        const std::array<std::string_view, 3> args{"--toolchain", "clang-cl", "build"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value() &&
+                       inv->global.toolchain == std::optional<std::string>{"clang-cl"},
+                   "accepts --toolchain clang-cl");
+    }
+    {
+        const std::array<std::string_view, 3> args{"--toolchain", "unknown_tc", "build"};
         ctx.expect(!parse_invocation(args).has_value(), "rejects invalid --toolchain");
     }
     {
@@ -909,18 +922,18 @@ int main() {
         const std::array<std::string_view, 3> args{"watch", "--debounce", "0"};
         ctx.expect(!parse_args(args).has_value(), "watch rejects --debounce 0");
     }
-    for (const std::string_view sh : {"bash", "zsh", "fish"}) {
+    for (const std::string_view sh : {"bash", "zsh", "fish", "powershell", "pwsh"}) {
         const std::array<std::string_view, 2> args{"completions", sh};
         const auto res = parse_args(args);
         ctx.expect(res.has_value() && std::get<CompletionsCommand>(*res).shell == sh,
-                   "completions accepts valid shell");
+                   std::format("completions accepts valid shell '{}'", sh));
     }
     {
         const std::array<std::string_view, 1> args{"completions"};
         ctx.expect(!parse_args(args).has_value(), "completions rejects missing shell");
     }
     {
-        const std::array<std::string_view, 2> args{"completions", "powershell"};
+        const std::array<std::string_view, 2> args{"completions", "tcsh"};
         ctx.expect(!parse_args(args).has_value(), "completions rejects unsupported shell");
     }
     {
@@ -1038,6 +1051,34 @@ int main() {
         auto tmp = argo::test::TempDir::create("ext_subcmd");
         ctx.expect(tmp.has_value(), "TempDir created for external subcommand test");
         if (tmp) {
+#ifdef _WIN32
+            const auto dir1 = tmp->path() / "bin1";
+            const auto dir2 = tmp->path() / "bin2";
+            ctx.expect(argo::fs::create_directories(dir1).has_value(), "mkdir bin1");
+            ctx.expect(argo::fs::create_directories(dir2).has_value(), "mkdir bin2");
+
+            const auto plugin_cmd = dir1 / "argo-hello.cmd";
+            ctx.expect(argo::fs::write_text_file(plugin_cmd, "@echo off\r\necho hi\r\n").has_value(),
+                       "wrote argo-hello.cmd script");
+            const auto plugin_exe = dir2 / "argo-world.exe";
+            ctx.expect(argo::fs::write_text_file(plugin_exe, "MZ").has_value(),
+                       "wrote argo-world.exe stub");
+
+            const std::string custom_path = dir1.string() + ";" + dir2.string();
+            const std::array<std::string_view, 3> args{"hello", "--flag", "42"};
+            const auto ext = resolve_external_subcommand(args, custom_path);
+            ctx.expect(ext.has_value() && ext->name == "hello" && ext->executable == plugin_cmd &&
+                           ext->forwarded_args == std::vector<std::string>{"--flag", "42"},
+                       "resolve_external_subcommand locates argo-hello.cmd across ';' PATH");
+
+            const auto exe_match = find_external_subcommand("world", custom_path);
+            ctx.expect(exe_match.has_value() && *exe_match == plugin_exe,
+                       "find_external_subcommand locates argo-world.exe in second PATH entry");
+
+            // Traversal / invalid names rejected
+            ctx.expect(!find_external_subcommand("../evil", custom_path).has_value(),
+                       "rejects path traversal in external subcommand");
+#else
             const auto plugin = tmp->path() / "argo-hello";
             ctx.expect(argo::fs::write_text_file(plugin, "#!/bin/sh\necho hi\n").has_value(),
                        "wrote argo-hello script");
@@ -1054,6 +1095,7 @@ int main() {
             // Traversal / invalid names rejected
             ctx.expect(!find_external_subcommand("../evil", tmp->path().string()).has_value(),
                        "rejects path traversal in external subcommand");
+#endif
         }
     }
     {

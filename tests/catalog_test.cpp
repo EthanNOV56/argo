@@ -1,3 +1,7 @@
+#ifdef _WIN32
+#include <stdlib.h>
+#endif
+
 import std;
 import argo.test;
 import argo.fs;
@@ -169,6 +173,54 @@ int main() {
                 ctx.expect(json.has_value() && json->name == "nlohmann-json",
                            "non-overridden built-in entries remain available");
             }
+
+#ifdef _WIN32
+            // Windows USERPROFILE fallback when ARGO_HOME and HOME are unset
+            {
+                const auto fake_profile = tmp->path() / "win_userprofile";
+                ctx.expect(argo::fs::create_directories(fake_profile / ".argo").has_value(),
+                           "mkdir fake USERPROFILE/.argo");
+                ctx.expect(argo::fs::write_text_file(
+                               fake_profile / ".argo" / "aliases.toml",
+                               "[packages.win-only-sdk]\n"
+                               "git = \"https://git.corp/win-sdk.git\"\n"
+                               "include_dirs = [\"include\"]\n")
+                               .has_value(),
+                           "write USERPROFILE/.argo/aliases.toml");
+
+                auto save_env = [](const char* k) -> std::optional<std::string> {
+                    const char* v = std::getenv(k);
+                    return (v != nullptr) ? std::optional<std::string>(v) : std::nullopt;
+                };
+                const auto orig_argo_home = save_env("ARGO_HOME");
+                const auto orig_home = save_env("HOME");
+                const auto orig_profile = save_env("USERPROFILE");
+
+                struct EnvRestore {
+                    std::optional<std::string> ah;
+                    std::optional<std::string> h;
+                    std::optional<std::string> up;
+                    ~EnvRestore() {
+                        (void)_putenv_s("ARGO_HOME", ah ? ah->c_str() : "");
+                        (void)_putenv_s("HOME", h ? h->c_str() : "");
+                        (void)_putenv_s("USERPROFILE", up ? up->c_str() : "");
+                    }
+                } restore{orig_argo_home, orig_home, orig_profile};
+
+                (void)_putenv_s("ARGO_HOME", "");
+                (void)_putenv_s("HOME", "");
+                (void)_putenv_s("USERPROFILE", fake_profile.string().c_str());
+
+                const auto win_eff = argo::build::load_effective_catalog();
+                ctx.expect(win_eff.has_value(),
+                           "load_effective_catalog succeeds via USERPROFILE fallback");
+                if (win_eff) {
+                    const auto sdk = argo::build::lookup_catalog_entry(*win_eff, "win-only-sdk");
+                    ctx.expect(sdk.has_value() && sdk->git_url == "https://git.corp/win-sdk.git",
+                               "loaded %USERPROFILE%\\.argo\\aliases.toml when HOME is unset");
+                }
+            }
+#endif
         }
     }
 

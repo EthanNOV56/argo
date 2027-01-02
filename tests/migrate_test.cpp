@@ -971,5 +971,164 @@ http_archive(
         }
     }
 
+    // 13. Windows MSVC compile_commands.json: filters Windows Kits & VC\Tools\MSVC SDK includes
+    {
+        auto tmp = argo::test::TempDir::create("migrate_win_compdb");
+        ctx.expect(tmp.has_value(), "TempDir created for Windows compdb test");
+        if (tmp) {
+            const auto root = tmp->path();
+            ctx.expect(argo::fs::create_directories(root / "src").has_value(), "mkdir src");
+            ctx.expect(argo::fs::create_directories(root / "include").has_value(), "mkdir include");
+            ctx.expect(argo::fs::write_text_file(root / "src" / "main.cpp",
+                                                 "int main() { return 0; }\n")
+                           .has_value(),
+                       "write main.cpp");
+
+            const std::string root_str = root.generic_string();
+            const std::string compdb =
+                "[\n"
+                "  {\n"
+                "    \"directory\": \"" +
+                root_str +
+                "\",\n"
+                "    \"file\": \"src/main.cpp\",\n"
+                "    \"arguments\": [\n"
+                "      \"cl.exe\", \"/nologo\", \"/std:c++20\", \"/Od\", \"/Zi\", \"/MDd\",\n"
+                "      \"/Iinclude\",\n"
+                "      \"/IC:\\\\Program Files (x86)\\\\Windows Kits\\\\10\\\\Include\\\\10.0.22621.0\\\\ucrt\",\n"
+                "      \"/external:I\", \"C:\\\\Program Files\\\\Microsoft Visual Studio\\\\18\\\\Community\\\\VC\\\\Tools\\\\MSVC\\\\14.50.35717\\\\include\",\n"
+                "      \"/DWIN_API=1\", \"/c\", \"src/main.cpp\"\n"
+                "    ]\n"
+                "  }\n"
+                "]\n";
+            ctx.expect(argo::fs::write_text_file(root / "compile_commands.json", compdb)
+                           .has_value(),
+                       "write Windows compile_commands.json");
+
+            MockProcessRunner mock;
+            argo::build::MigrateOptions opts;
+            opts.from = std::filesystem::path("compdb");
+            opts.dry_run = true;
+            const auto rep = argo::build::migrate_project(root, opts, mock);
+            ctx.expect(rep.has_value(), "Windows MSVC compdb migrate_project succeeds");
+            if (rep) {
+                const auto m = argo::manifest::parse_manifest(rep->generated_toml);
+                ctx.expect(m.has_value() && m->warnings.empty(),
+                           "Windows MSVC compdb Argo.toml parses with 0 warnings");
+                if (m) {
+                    ctx.expect_eq(m->package.edition, std::string("20"),
+                                  "detected edition 20 from /std:c++20");
+                    ctx.expect(std::ranges::find(m->build.include_dirs, "include") !=
+                                   m->build.include_dirs.end(),
+                               "kept user include_dir");
+                    ctx.expect(!rep->generated_toml.contains("Windows Kits"),
+                               "filtered Windows Kits SDK include dir");
+                    ctx.expect(!rep->generated_toml.contains("VC/Tools/MSVC") &&
+                                   !rep->generated_toml.contains("VC\\Tools\\MSVC"),
+                               "filtered VC\\Tools\\MSVC include dir");
+                    ctx.expect(std::ranges::find(m->build.defines, "WIN_API=1") !=
+                                   m->build.defines.end(),
+                               "extracted /DWIN_API=1");
+                }
+            }
+        }
+    }
+
+    // 14. Windows `.lib` / `.dll` direct library detection & `/LIBPATH:` via mocked CMake File API
+    {
+        auto tmp = argo::test::TempDir::create("migrate_win_libs");
+        ctx.expect(tmp.has_value(), "TempDir created for Windows .lib/.dll migrate test");
+        if (tmp) {
+            const auto root = tmp->path();
+            ctx.expect(argo::fs::create_directories(root / "src").has_value(), "mkdir src");
+            ctx.expect(argo::fs::write_text_file(root / "src" / "main.cpp",
+                                                 "int main() { return 0; }\n")
+                           .has_value(),
+                       "write main.cpp");
+            ctx.expect(argo::fs::write_text_file(root / "CMakeLists.txt",
+                                                 "cmake_minimum_required(VERSION 3.16)\n"
+                                                 "project(win_demo VERSION 1.0.0 LANGUAGES CXX)\n"
+                                                 "add_executable(win_demo src/main.cpp)\n")
+                           .has_value(),
+                       "write CMakeLists.txt");
+
+            MockProcessRunner mock;
+            mock.handler = [&](const argo::process::CommandSpec& spec)
+                -> std::expected<argo::process::ProcessResult, std::string> {
+                // Find `-B <tmp_dir>` argument and synthesize a minimal codemodel-v2 reply.
+                std::filesystem::path bdir;
+                for (std::size_t i = 0; i + 1 < spec.args.size(); ++i) {
+                    if (spec.args[i] == "-B") {
+                        bdir = spec.args[i + 1];
+                        break;
+                    }
+                }
+                const auto reply_dir = bdir / ".cmake" / "api" / "v1" / "reply";
+                if (auto mk = argo::fs::create_directories(reply_dir); !mk) {
+                    return std::unexpected(mk.error());
+                }
+                (void)argo::fs::write_text_file(
+                    reply_dir / "index-1.json",
+                    R"({"reply":{"client-argo":{"codemodel-v2":{"jsonFile":"codemodel.json"}}}})");
+                (void)argo::fs::write_text_file(
+                    reply_dir / "codemodel.json",
+                    R"({"configurations":[{"projects":[{"name":"win_demo"}],)"
+                    R"("targets":[{"name":"win_demo","id":"win_demo::@1","jsonFile":"t1.json"}]}]})");
+                (void)argo::fs::write_text_file(
+                    reply_dir / "t1.json",
+                    R"({
+  "id": "win_demo::@1",
+  "name": "win_demo",
+  "nameOnDisk": "win_demo.exe",
+  "type": "EXECUTABLE",
+  "sources": [{"path": "src/main.cpp", "compileGroupIndex": 0}],
+  "compileGroups": [{
+    "languageStandard": {"standard": "23"},
+    "includes": [
+      {"path": "C:\\Program Files (x86)\\Windows Kits\\10\\Include\\10.0.22621.0\\um", "isSystem": true}
+    ]
+  }],
+  "link": {
+    "commandFragments": [
+      {"fragment": "/LIBPATH:C:\\vcpkg\\lib C:\\vcpkg\\lib\\zlib.lib C:\\libs\\plugin.dll ws2_32.lib kernel32.lib Debug\\sibling.lib"}
+    ]
+  }
+})");
+                return argo::process::ProcessResult{0, "", "", ""};
+            };
+
+            argo::build::MigrateOptions opts;
+            opts.dry_run = true;
+            const auto rep = argo::build::migrate_project(root, opts, mock);
+            ctx.expect(rep.has_value(), "mocked Windows CMake File API migration succeeds");
+            if (rep) {
+                const auto m = argo::manifest::parse_manifest(rep->generated_toml);
+                ctx.expect(m.has_value() && m->warnings.empty(),
+                           "Windows CMake Argo.toml parses with 0 warnings");
+                if (m) {
+                    ctx.expect(std::ranges::find(m->build.links, "zlib") != m->build.links.end(),
+                               "extracted zlib from C:\\vcpkg\\lib\\zlib.lib");
+                    ctx.expect(std::ranges::find(m->build.links, "plugin") != m->build.links.end(),
+                               "extracted plugin from C:\\libs\\plugin.dll");
+                    ctx.expect(std::ranges::find(m->build.links, "ws2_32") != m->build.links.end(),
+                               "extracted ws2_32 from ws2_32.lib");
+                    ctx.expect(std::ranges::find(m->build.links, "kernel32") ==
+                                   m->build.links.end(),
+                               "filtered default Windows boilerplate kernel32.lib");
+                    ctx.expect(std::ranges::find(m->build.links, "sibling") == m->build.links.end(),
+                               "skipped relative sibling Debug\\sibling.lib");
+                    ctx.expect(std::ranges::find(m->build.link_dirs, "C:/vcpkg/lib") !=
+                                   m->build.link_dirs.end(),
+                               "extracted C:/vcpkg/lib into link_dirs");
+                    ctx.expect(std::ranges::find(m->build.link_dirs, "C:/libs") !=
+                                   m->build.link_dirs.end(),
+                               "extracted C:/libs from plugin.dll into link_dirs");
+                    ctx.expect(!rep->generated_toml.contains("Windows Kits"),
+                               "filtered Windows Kits include in CMake File API");
+                }
+            }
+        }
+    }
+
     return ctx.summary();
 }

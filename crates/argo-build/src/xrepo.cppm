@@ -14,8 +14,12 @@ import argo.process;
 export namespace argo::build {
 
 struct XrepoOptions {
-    std::string toolchain = "clang";     // "clang" | "gcc"
+    std::string toolchain = "clang";     // "clang" | "gcc" | "msvc" | "clang-cl"
+#ifdef _WIN32
+    std::string stdlib = "msvc-stl";     // "msvc-stl" | "libc++" | "libstdc++"
+#else
     std::string stdlib = "libc++";       // "libc++" | "libstdc++"
+#endif
     std::string mode = "debug";          // "debug" | "release"
     std::string configs_override = {};   // Overrides default `--configs=...` when non-empty
     bool auto_install = true;            // Run `xrepo install -y` if `fetch` misses
@@ -80,16 +84,92 @@ void push_unique(std::vector<std::string>& vec, std::string value) {
     }
 }
 
+[[nodiscard]] constexpr char lower_ascii_char(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+[[nodiscard]] bool equals_icase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (lower_ascii_char(a[i]) != lower_ascii_char(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool starts_with_icase(std::string_view s, std::string_view prefix) noexcept {
+    if (s.size() < prefix.size()) {
+        return false;
+    }
+    return equals_icase(s.substr(0, prefix.size()), prefix);
+}
+
+[[nodiscard]] bool ends_with_icase(std::string_view s, std::string_view suffix) noexcept {
+    if (s.size() < suffix.size()) {
+        return false;
+    }
+    return equals_icase(s.substr(s.size() - suffix.size()), suffix);
+}
+
+[[nodiscard]] bool is_valid_msvc_define(std::string_view def) noexcept {
+    if (def.empty()) {
+        return false;
+    }
+    const auto eq = def.find('=');
+    const std::string_view name = (eq == std::string_view::npos) ? def : def.substr(0, eq);
+    if (name.empty()) {
+        return false;
+    }
+    const char first = name.front();
+    const bool first_ok =
+        (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_';
+    if (!first_ok) {
+        return false;
+    }
+    for (const char c : name) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] bool is_direct_lib_path(std::string_view tok) noexcept {
     if (tok.empty() || tok.starts_with('-')) {
         return false;
     }
+    if (tok.starts_with('/') && tok.contains(':')) {
+        return false;
+    }
     return tok.ends_with(".a") || tok.ends_with(".so") || tok.contains(".so.") ||
-           tok.ends_with(".dylib");
+           tok.ends_with(".dylib") || ends_with_icase(tok, ".lib") || ends_with_icase(tok, ".dll");
 }
 
 [[nodiscard]] bool is_shared_lib_path(std::string_view tok) noexcept {
-    return tok.ends_with(".so") || tok.contains(".so.") || tok.ends_with(".dylib");
+    return tok.ends_with(".so") || tok.contains(".so.") || tok.ends_with(".dylib") ||
+           ends_with_icase(tok, ".dll");
+}
+
+// Extracts the parent directory portably across both `/` and `\` separators so
+// Windows library paths (e.g. `C:\xrepo\bin\extra.dll`) work identically on POSIX.
+[[nodiscard]] std::string portable_parent_dir(std::string_view p) {
+    const std::size_t sep = p.find_last_of("/\\");
+    if (sep == std::string_view::npos) {
+        return {};
+    }
+    if (sep == 0) {
+        return std::string(p.substr(0, 1));
+    }
+    if (sep == 2 && p[1] == ':' &&
+        ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))) {
+        return std::string(p.substr(0, 3));
+    }
+    return std::string(p.substr(0, sep));
 }
 
 [[nodiscard]] std::expected<std::vector<std::string>, std::string>
@@ -137,7 +217,8 @@ tokenize_xrepo_output(std::string_view text) {
                     return std::unexpected("unterminated double quote in xrepo output");
                 }
                 ++pos;
-            } else if (c == '\\' && pos + 1 < text.size()) {
+            } else if (c == '\\' && pos + 1 < text.size() &&
+                       (is_ws(text[pos + 1]) || text[pos + 1] == '"' || text[pos + 1] == '\'')) {
                 has_token = true;
                 current.push_back(text[pos + 1]);
                 pos += 2;
@@ -194,10 +275,16 @@ std::string effective_xrepo_configs(const XrepoOptions& opts) {
         env_cfg != nullptr && env_cfg[0] != '\0') {
         return std::string(env_cfg);
     }
+#ifdef _WIN32
+    // On Windows targeting the MSVC ABI (msvc, clang-cl, or Windows clang),
+    // do not hardcode Unix libc++ flags.
+    return {};
+#else
     if (opts.toolchain == "clang" && opts.stdlib == "libc++") {
         return "runtimes='c++_shared',cxxflags='-stdlib=libc++'";
     }
     return {};
+#endif
 }
 
 std::expected<XrepoFlags, std::string> parse_xrepo_flags(std::string_view stdout_text) {
@@ -207,27 +294,37 @@ std::expected<XrepoFlags, std::string> parse_xrepo_flags(std::string_view stdout
     }
 
     XrepoFlags out;
+    bool after_link = false;
     for (std::size_t i = 0; i < tokens->size(); ++i) {
         const std::string& tok = (*tokens)[i];
         if (tok.empty()) {
             continue;
         }
 
-        // Preserve Argo's C++23 and configured stdlib; ignore older `-std=c++*` / `-stdlib=*`.
-        if (tok.starts_with("-std=c++") || tok.starts_with("-stdlib=")) {
+        // Preserve Argo's C++23 and configured stdlib; ignore older `-std=c++*`,
+        // `/std:c++*`, and `-stdlib=*`.
+        if (tok.starts_with("-std=c++") || tok.starts_with("-stdlib=") ||
+            starts_with_icase(tok, "/std:c++") || starts_with_icase(tok, "-std:c++")) {
+            continue;
+        }
+
+        // MSVC `/link` separates compile options from trailing linker arguments.
+        if (equals_icase(tok, "/link")) {
+            after_link = true;
             continue;
         }
 
         if (tok == "-I" || tok == "-isystem" || tok == "-D" || tok == "-L" || tok == "-l" ||
-            tok == "-framework") {
+            tok == "-framework" || (!after_link && (tok == "/I" || tok == "/external:I" ||
+                                                    tok == "/D"))) {
             if (i + 1 >= tokens->size()) {
                 return std::unexpected(
                     std::format("xrepo emitted '{}' without a following argument", tok));
             }
             const std::string& arg = (*tokens)[++i];
-            if (tok == "-I" || tok == "-isystem") {
+            if (tok == "-I" || tok == "-isystem" || tok == "/I" || tok == "/external:I") {
                 push_unique(out.include_dirs, arg);
-            } else if (tok == "-D") {
+            } else if (tok == "-D" || tok == "/D") {
                 push_unique(out.defines, arg);
             } else if (tok == "-L") {
                 push_unique(out.link_dirs, arg);
@@ -240,11 +337,22 @@ std::expected<XrepoFlags, std::string> parse_xrepo_flags(std::string_view stdout
             continue;
         }
 
-        if (tok.starts_with("-I") && tok.size() > 2) {
+        if ((starts_with_icase(tok, "/LIBPATH:") || starts_with_icase(tok, "-LIBPATH:")) &&
+            tok.size() > 9) {
+            push_unique(out.link_dirs, tok.substr(9));
+        } else if (tok.starts_with("-I") && tok.size() > 2) {
             push_unique(out.include_dirs, tok.substr(2));
         } else if (tok.starts_with("-isystem") && tok.size() > 8) {
             push_unique(out.include_dirs, tok.substr(8));
+        } else if (!after_link && tok.starts_with("/I") && tok.size() > 2 &&
+                   !is_direct_lib_path(tok)) {
+            push_unique(out.include_dirs, tok.substr(2));
+        } else if (!after_link && tok.starts_with("/external:I") && tok.size() > 11) {
+            push_unique(out.include_dirs, tok.substr(11));
         } else if (tok.starts_with("-D") && tok.size() > 2) {
+            push_unique(out.defines, tok.substr(2));
+        } else if (!after_link && tok.starts_with("/D") && tok.size() > 2 &&
+                   !is_direct_lib_path(tok) && is_valid_msvc_define(std::string_view(tok).substr(2))) {
             push_unique(out.defines, tok.substr(2));
         } else if (tok.starts_with("-L") && tok.size() > 2) {
             push_unique(out.link_dirs, tok.substr(2));
@@ -257,12 +365,14 @@ std::expected<XrepoFlags, std::string> parse_xrepo_flags(std::string_view stdout
             push_unique(out.link_flags, tok);
         } else if (is_direct_lib_path(tok)) {
             if (is_shared_lib_path(tok)) {
-                const auto parent = std::filesystem::path(tok).parent_path();
+                const std::string parent = portable_parent_dir(tok);
                 if (!parent.empty()) {
-                    push_unique(out.link_dirs, parent.string());
+                    push_unique(out.link_dirs, parent);
                 }
             }
             out.links.push_back(tok);
+        } else if (after_link) {
+            push_unique(out.link_flags, tok);
         } else {
             push_unique(out.flags, tok);
         }

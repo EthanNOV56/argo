@@ -255,9 +255,39 @@ try_rel_to_project(const std::filesystem::path& path, const std::filesystem::pat
            ext == ".ixx";
 }
 
+[[nodiscard]] bool is_windows_drive_path(std::string_view p) noexcept {
+    return p.size() >= 2 && is_ascii_alpha(p[0]) && p[1] == ':';
+}
+
+[[nodiscard]] std::string normalize_slashes(std::string_view s) {
+    std::string out(s);
+    std::ranges::replace(out, '\\', '/');
+    while (out.size() > 1 && out.back() == '/' &&
+           !(out.size() == 3 && is_windows_drive_path(out))) {
+        out.pop_back();
+    }
+    return out;
+}
+
 [[nodiscard]] bool is_standard_system_include(std::string_view dir) noexcept {
-    return dir == "/usr/include" || dir == "/usr/local/include" ||
-           dir == "/usr/include/c++" || dir.starts_with("/usr/lib/");
+    if (dir == "/usr/include" || dir == "/usr/local/include" || dir == "/usr/include/c++" ||
+        dir.starts_with("/usr/lib/")) {
+        return true;
+    }
+    std::string norm;
+    norm.reserve(dir.size());
+    for (const char c : dir) {
+        if (c == '\\') {
+            norm.push_back('/');
+        } else if (c >= 'A' && c <= 'Z') {
+            norm.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else {
+            norm.push_back(c);
+        }
+    }
+    return norm.contains("/windows kits/") || norm.contains("/vc/tools/msvc/") ||
+           norm.contains("/vc/auxiliary/vs/include") || norm.contains("/vc/atlmfc/include") ||
+           norm.contains("/microsoft sdks/windows/") || norm.contains("/llvm/lib/clang/");
 }
 
 // Splits a POSIX-style shell command fragment into argument tokens, honoring
@@ -308,7 +338,8 @@ try_rel_to_project(const std::filesystem::path& path, const std::filesystem::pat
             in_single = true;
         } else if (c == '"') {
             in_double = true;
-        } else if (c == '\\' && i + 1 < text.size()) {
+        } else if (c == '\\' && i + 1 < text.size() &&
+                   (is_ascii_space(text[i + 1]) || text[i + 1] == '"' || text[i + 1] == '\'')) {
             cur.push_back(text[++i]);
         } else {
             cur.push_back(c);
@@ -339,7 +370,7 @@ try_rel_to_project(const std::filesystem::path& path, const std::filesystem::pat
     if (s == "20" || s == "2a") {
         return std::string("20");
     }
-    if (s == "23" || s == "2b") {
+    if (s == "23" || s == "2b" || s == "23preview" || s == "latest") {
         return std::string("23");
     }
     if (s == "26" || s == "2c") {
@@ -912,10 +943,19 @@ void classify_compile_tokens(std::span<const std::string> tokens,
                              MigratedTarget& target,
                              std::set<std::string, std::less<>>& deps_dir_hits) {
     auto handle_include = [&](std::string_view raw_dir, bool is_system) {
-        if (raw_dir.empty()) {
+        if (raw_dir.empty() || is_standard_system_include(raw_dir)) {
             return;
         }
         std::filesystem::path p(raw_dir);
+        if (is_windows_drive_path(raw_dir) && !p.is_absolute()) {
+            const std::string norm = normalize_slashes(raw_dir);
+            if (is_system) {
+                push_unique_str(target.system_include_dirs, norm);
+            } else {
+                push_unique_str(target.include_dirs, norm);
+            }
+            return;
+        }
         if (p.is_relative() && !working_dir.empty()) {
             p = (working_dir / p).lexically_normal();
         } else {
@@ -965,13 +1005,33 @@ void classify_compile_tokens(std::span<const std::string> tokens,
         push_unique_str(target.defines, std::string(def));
     };
 
+    auto is_valid_define_token = [](std::string_view def) noexcept {
+        if (def.empty()) {
+            return false;
+        }
+        const auto eq = def.find('=');
+        const std::string_view name = (eq == std::string_view::npos) ? def : def.substr(0, eq);
+        if (name.empty() || (!is_ascii_alpha(name.front()) && name.front() != '_')) {
+            return false;
+        }
+        return std::ranges::all_of(
+            name, [](char c) noexcept { return is_ascii_alnum(c) || c == '_'; });
+    };
+
     for (std::size_t i = 0; i < tokens.size(); ++i) {
         const std::string_view tok = tokens[i];
         if (tok.empty()) {
             continue;
         }
-        if (tok == "-c" || tok == "-MD" || tok == "-MMD" || tok == "-MP" || tok == "-fPIC" ||
-            tok == "-fpic" || tok == "-fPIE" || tok == "-fpie" || tok == "-pipe") {
+        if (!tok.starts_with('-') && is_compilable_source_ext(std::filesystem::path(tok))) {
+            continue;
+        }
+        if (tok == "-c" || tok == "/c" || tok == "-MD" || tok == "/MD" || tok == "-MDd" ||
+            tok == "/MDd" || tok == "-MT" || tok == "/MT" || tok == "-MTd" || tok == "/MTd" ||
+            tok == "-MMD" || tok == "-MP" || tok == "-fPIC" || tok == "-fpic" || tok == "-fPIE" ||
+            tok == "-fpie" || tok == "-pipe" || tok == "/nologo" || tok == "-nologo" ||
+            tok == "/TP" || tok == "/TC" || tok == "/FS" || tok == "/GR" || tok == "/EHsc" ||
+            tok == "/EHa" || tok == "/utf-8" || tok == "/permissive-") {
             continue;
         }
         if (tok == "-o" || tok == "-MF" || tok == "-MT" || tok == "-MQ" || tok == "-x" ||
@@ -980,26 +1040,32 @@ void classify_compile_tokens(std::span<const std::string> tokens,
             continue;
         }
         if (tok.starts_with("-MF") || tok.starts_with("-MT") || tok.starts_with("-MQ") ||
-            tok.starts_with("-Wp,")) {
+            tok.starts_with("-Wp,") || tok.starts_with("/Fo") || tok.starts_with("/Fd") ||
+            tok.starts_with("/RTC") || tok.starts_with("-RTC")) {
             continue;
         }
-        if (tok == "-I" && i + 1 < tokens.size()) {
+        if ((tok == "-I" || tok == "/I") && i + 1 < tokens.size()) {
             handle_include(tokens[++i], /*is_system=*/false);
             continue;
         }
-        if (tok.starts_with("-I") && tok.size() > 2) {
+        if ((tok.starts_with("-I") || tok.starts_with("/I")) && tok.size() > 2) {
             handle_include(tok.substr(2), /*is_system=*/false);
             continue;
         }
-        if ((tok == "-isystem" || tok == "-iquote") && i + 1 < tokens.size()) {
-            handle_include(tokens[++i], /*is_system=*/tok == "-isystem");
+        if ((tok == "-isystem" || tok == "-iquote" || tok == "/external:I") &&
+            i + 1 < tokens.size()) {
+            handle_include(tokens[++i], /*is_system=*/tok != "-iquote");
             continue;
         }
         if (tok.starts_with("-isystem") && tok.size() > 8) {
             handle_include(tok.substr(8), /*is_system=*/true);
             continue;
         }
-        if (tok == "-D" && i + 1 < tokens.size()) {
+        if (tok.starts_with("/external:I") && tok.size() > 11) {
+            handle_include(tok.substr(11), /*is_system=*/true);
+            continue;
+        }
+        if ((tok == "-D" || tok == "/D") && i + 1 < tokens.size()) {
             handle_define(tokens[++i]);
             continue;
         }
@@ -1007,7 +1073,11 @@ void classify_compile_tokens(std::span<const std::string> tokens,
             handle_define(tok.substr(2));
             continue;
         }
-        if (tok.starts_with("-std=")) {
+        if (tok.starts_with("/D") && tok.size() > 2 && is_valid_define_token(tok.substr(2))) {
+            handle_define(tok.substr(2));
+            continue;
+        }
+        if (tok.starts_with("-std=") || tok.starts_with("-std:") || tok.starts_with("/std:")) {
             update_highest_edition(target.cxx_standard, target.cxx_standard_detected,
                                    tok.substr(5));
             continue;
@@ -1016,7 +1086,10 @@ void classify_compile_tokens(std::span<const std::string> tokens,
         if (tok == "-O" || tok == "-O0" || tok == "-O1" || tok == "-O2" || tok == "-O3" ||
             tok == "-Os" || tok == "-Oz" || tok == "-Ofast" || tok == "-Og" || tok == "-g" ||
             tok.starts_with("-g0") || tok.starts_with("-g1") || tok.starts_with("-g2") ||
-            tok.starts_with("-g3") || tok.starts_with("-ggdb") || tok.starts_with("-gdwarf")) {
+            tok.starts_with("-g3") || tok.starts_with("-ggdb") || tok.starts_with("-gdwarf") ||
+            tok == "/Od" || tok == "/O1" || tok == "/O2" || tok == "/Ox" || tok == "/Ob0" ||
+            tok == "/Ob1" || tok == "/Ob2" || tok == "/Zi" || tok == "/Z7" || tok == "/ZI" ||
+            tok == "-Zi" || tok == "-Z7" || tok == "-Ob0" || tok == "-Od") {
             continue;
         }
         if (tok == "-pthread" || tok == "-fopenmp") {
@@ -1034,16 +1107,45 @@ void classify_link_tokens(std::span<const std::string> tokens,
                           const std::filesystem::path& project_dir,
                           const std::filesystem::path& canonical_project_dir,
                           const std::filesystem::path& temp_build_dir,
-                          MigratedTarget& target) {
+                          MigratedTarget& target,
+                          const std::set<std::string, std::less<>>& internal_target_names = {}) {
     auto is_ignored_system_lib = [](std::string_view lib) noexcept {
-        return lib == "stdc++" || lib == "c++" || lib == "c++abi" || lib == "gcc" ||
-               lib == "gcc_s" || lib == "c";
+        const std::string lower = to_lower_ascii(lib);
+        return lower == "stdc++" || lower == "c++" || lower == "c++abi" || lower == "gcc" ||
+               lower == "gcc_s" || lower == "c" || lower == "kernel32" || lower == "user32" ||
+               lower == "gdi32" || lower == "winspool" || lower == "shell32" || lower == "ole32" ||
+               lower == "oleaut32" || lower == "uuid" || lower == "comdlg32" ||
+               lower == "advapi32" || lower == "msvcrt" || lower == "msvcrtd" ||
+               lower == "libcmt" || lower == "libcmtd" || lower == "vcruntime" ||
+               lower == "ucrt";
     };
 
     for (std::size_t i = 0; i < tokens.size(); ++i) {
         const std::string_view tok = tokens[i];
         if (tok.empty() || tok == "-shared" || tok == "-fPIC" || tok == "-fpic" ||
             tok == "-rdynamic") {
+            continue;
+        }
+        const std::string lower_tok = to_lower_ascii(tok);
+        if ((lower_tok.starts_with("/libpath:") || lower_tok.starts_with("-libpath:")) &&
+            tok.size() > 9) {
+            const std::string_view raw_dir = tok.substr(9);
+            const std::filesystem::path dir(raw_dir);
+            if (is_windows_drive_path(raw_dir) && !dir.is_absolute()) {
+                const std::string norm = normalize_slashes(raw_dir);
+                if (!is_standard_system_include(norm)) {
+                    push_unique_str(target.link_dirs, norm);
+                }
+                continue;
+            }
+            if (!temp_build_dir.empty() && path_is_within(dir, temp_build_dir)) {
+                continue;
+            }
+            if (const auto rel = try_rel_to_project(dir, project_dir, canonical_project_dir)) {
+                push_unique_str(target.link_dirs, *rel);
+            } else {
+                push_unique_str(target.link_dirs, dir.lexically_normal().generic_string());
+            }
             continue;
         }
         if (tok == "-l" && i + 1 < tokens.size()) {
@@ -1100,18 +1202,78 @@ void classify_link_tokens(std::span<const std::string> tokens,
             push_unique_str(target.link_flags, std::string(tok));
             continue;
         }
-        // Direct library paths (e.g. `/usr/lib/x86_64-linux-gnu/libz.so`, `libfoo.a`).
+        // Direct library paths (e.g. `/usr/lib/x86_64-linux-gnu/libz.so`, `libfoo.a`,
+        // `C:\vcpkg\lib\zlib.lib`, `C:\libs\foo.dll`, `ws2_32.lib`).
+        // Decompose both `/` and `\` plus `[A-Za-z]:` drive prefixes portably so Windows
+        // library paths parse identically on POSIX and Windows hosts.
         if (!tok.starts_with("-")) {
+            const std::size_t last_sep = tok.find_last_of("/\\");
+            const std::string_view fname =
+                (last_sep == std::string_view::npos) ? tok : tok.substr(last_sep + 1);
+            std::string_view parent_sv;
+            if (last_sep != std::string_view::npos) {
+                if (last_sep == 0) {
+                    parent_sv = tok.substr(0, 1);
+                } else if (last_sep == 2 && is_windows_drive_path(tok)) {
+                    parent_sv = tok.substr(0, 3);
+                } else {
+                    parent_sv = tok.substr(0, last_sep);
+                }
+            }
+            const bool is_abs =
+                tok.starts_with('/') || tok.starts_with('\\') || is_windows_drive_path(tok);
+
+            const std::string lower_fname = to_lower_ascii(fname);
+            const bool is_win_lib = lower_fname.ends_with(".lib") || lower_fname.ends_with(".dll");
+            const bool is_unix_lib = lower_fname.ends_with(".a") || lower_fname.ends_with(".so") ||
+                                     lower_fname.contains(".so.") || lower_fname.ends_with(".dylib");
+            if (!is_win_lib && !is_unix_lib) {
+                continue;
+            }
             const std::filesystem::path lp(tok);
             if (!temp_build_dir.empty() && lp.is_absolute() && path_is_within(lp, temp_build_dir)) {
                 continue; // Sibling target built inside CMake temp dir.
             }
-            if (!lp.is_absolute() &&
-                (tok.ends_with(".a") || tok.ends_with(".so") || tok.ends_with(".dylib"))) {
+            if (!is_abs && is_unix_lib) {
                 // Relative archive inside CMake build dir (sibling static lib) -> skip.
                 continue;
             }
-            const std::string fname = lp.filename().string();
+            if (is_win_lib) {
+                if (!is_abs && !parent_sv.empty()) {
+                    // Relative path like `Debug\demo_core.lib` inside CMake build dir -> skip.
+                    continue;
+                }
+                const auto dot = fname.rfind('.');
+                const std::string stem =
+                    (dot == std::string_view::npos || dot == 0)
+                        ? std::string(fname)
+                        : std::string(fname.substr(0, dot));
+                if (!stem.empty() && !internal_target_names.contains(to_lower_ascii(stem)) &&
+                    !is_ignored_system_lib(stem)) {
+                    push_unique_str(target.links, stem);
+                    if (is_abs && !parent_sv.empty()) {
+                        const std::filesystem::path parent_path(parent_sv);
+                        if (parent_path.is_absolute()) {
+                            if (const auto rel = try_rel_to_project(parent_path, project_dir,
+                                                                    canonical_project_dir)) {
+                                push_unique_str(target.link_dirs, *rel);
+                            } else {
+                                const std::string abs_p =
+                                    parent_path.lexically_normal().generic_string();
+                                if (!is_standard_system_include(abs_p)) {
+                                    push_unique_str(target.link_dirs, abs_p);
+                                }
+                            }
+                        } else {
+                            const std::string abs_p = normalize_slashes(parent_sv);
+                            if (!is_standard_system_include(abs_p)) {
+                                push_unique_str(target.link_dirs, abs_p);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if (fname.starts_with("lib") &&
                 (fname.contains(".so") || fname.ends_with(".a") || fname.ends_with(".dylib"))) {
                 std::string_view stem(fname);
@@ -1519,6 +1681,15 @@ introspect_cmake_file_api(const std::filesystem::path& project_dir,
     std::map<std::string, RawCmakeTarget, std::less<>> targets_by_id;
     std::vector<std::string> target_order;
     std::set<std::string, std::less<>> deps_dir_hits;
+    std::set<std::string, std::less<>> internal_target_names;
+
+    if (const auto* tgts = cfg.find("targets"); tgts && tgts->as_array()) {
+        for (const auto& t_ref : *tgts->as_array()) {
+            if (const auto* nm = t_ref.find("name"); nm && nm->as_string() && !nm->as_string()->empty()) {
+                internal_target_names.insert(to_lower_ascii(*nm->as_string()));
+            }
+        }
+    }
 
     if (const auto* tgts = cfg.find("targets"); tgts && tgts->as_array()) {
         for (const auto& t_ref : *tgts->as_array()) {
@@ -1671,10 +1842,22 @@ introspect_cmake_file_api(const std::filesystem::path& project_dir,
                             if (!ip || !ip->as_string() || ip->as_string()->empty()) {
                                 continue;
                             }
+                            if (is_standard_system_include(*ip->as_string())) {
+                                continue;
+                            }
                             const bool is_sys = inc.find("isSystem") &&
                                                 inc.find("isSystem")->as_bool() &&
                                                 *inc.find("isSystem")->as_bool();
                             const std::filesystem::path p(*ip->as_string());
+                            if (is_windows_drive_path(*ip->as_string()) && !p.is_absolute()) {
+                                const std::string abs_s = normalize_slashes(*ip->as_string());
+                                if (is_sys) {
+                                    push_unique_str(raw.migrated.system_include_dirs, abs_s);
+                                } else {
+                                    push_unique_str(raw.migrated.include_dirs, abs_s);
+                                }
+                                continue;
+                            }
                             if (path_is_within(p, tmp_dir) ||
                                 (!canonical_tmp_dir.empty() &&
                                  path_is_within(p, canonical_tmp_dir))) {
@@ -1748,7 +1931,7 @@ introspect_cmake_file_api(const std::filesystem::path& project_dir,
                         if (const auto* fv = frag.find("fragment"); fv && fv->as_string()) {
                             const auto toks = split_shell_tokens(*fv->as_string());
                             classify_link_tokens(toks, project_dir, canonical_project_dir, tmp_dir,
-                                                 raw.migrated);
+                                                 raw.migrated, internal_target_names);
                         }
                     }
                 }

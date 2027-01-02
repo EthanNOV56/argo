@@ -44,6 +44,7 @@ struct BloatReport {
     std::size_t warn_exceeded_count = 0;
     std::size_t max_exceeded_count = 0;
     std::size_t total_text_symbols = 0;
+    std::vector<std::string> notes = {};
 };
 
 // Parses a byte size specification with case-insensitive IEC suffixes:
@@ -60,7 +61,7 @@ struct BloatReport {
 [[nodiscard]] std::string extract_symbol_namespace(std::string_view demangled);
 
 // Parses `llvm-size -A` / `size -A` SysV section listing output, summing
-// `.text`/`__text`, `.rodata`/`__const`, `.data`/`__data`, and `.bss`/`__bss`.
+// `.text`/`__text`, `.rodata`/`.rdata`/`__const`, `.data`/`__data`, and `.bss`/`__bss`.
 [[nodiscard]] SectionSizes parse_size_sysv_output(std::string_view stdout_text);
 
 // Parses `llvm-nm --demangle --size-sort --radix=d --print-size` or
@@ -250,20 +251,74 @@ namespace {
 }
 
 [[nodiscard]] std::expected<std::string, std::string>
-probe_tool(argo::process::ProcessRunner& runner, std::span<const std::string_view> candidates,
+probe_tool(argo::process::ProcessRunner& runner, std::span<const std::string> candidates,
            std::string_view tool_family) {
-    for (const std::string_view candidate : candidates) {
+    for (const std::string& candidate : candidates) {
         argo::process::CommandSpec probe;
-        probe.args = {std::string(candidate), "--version"};
+        probe.args = {candidate, "--version"};
         probe.capture_output = true;
         const auto res = runner.run(probe);
         if (res && res->exit_code == 0) {
-            return std::string(candidate);
+            return candidate;
         }
     }
     return std::unexpected(
         std::format("no '{}' binary found in PATH; install LLVM binutils or GNU binutils",
                     tool_family));
+}
+
+[[nodiscard]] bool looks_like_pe_coff(const std::filesystem::path& binary_path,
+                                      std::string_view size_stdout) noexcept {
+    const std::string ext = to_lower_ascii(binary_path.extension().string());
+    if (ext == ".exe" || ext == ".dll" || ext == ".pyd" || ext == ".sys") {
+        return true;
+    }
+    return size_stdout.contains(".rdata") || size_stdout.contains(".pdata") ||
+           size_stdout.contains(".xdata");
+}
+
+[[nodiscard]] std::vector<std::string> build_tool_candidates(std::string_view llvm_base,
+                                                             std::string_view gnu_base) {
+    std::vector<std::string> out;
+    auto push_unique = [&](std::string cand) {
+        if (std::ranges::find(out, cand) == out.end()) {
+            out.push_back(std::move(cand));
+        }
+    };
+#ifdef _WIN32
+    push_unique(std::string(llvm_base) + ".exe");
+#endif
+    push_unique(std::format("{}-22", llvm_base));
+    push_unique(std::format("{}-21", llvm_base));
+    push_unique(std::format("{}-20", llvm_base));
+    push_unique(std::format("{}-19", llvm_base));
+    push_unique(std::string(llvm_base));
+#ifdef _WIN32
+    push_unique(std::string(gnu_base) + ".exe");
+#endif
+    push_unique(std::string(gnu_base));
+
+#ifdef _WIN32
+    const std::string exe_name = std::string(llvm_base) + ".exe";
+    constexpr std::array<std::string_view, 9> kWinLlvmDirs = {
+        R"(C:\Program Files\LLVM\bin)",
+        R"(C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin)",
+        R"(C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Tools\Llvm\x64\bin)",
+        R"(C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin)",
+        R"(C:\Program Files\Microsoft Visual Studio\18\BuildTools\VC\Tools\Llvm\x64\bin)",
+        R"(C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin)",
+        R"(C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin)",
+        R"(C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin)",
+        R"(C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin)",
+    };
+    for (const std::string_view dir : kWinLlvmDirs) {
+        const auto p = std::filesystem::path(dir) / exe_name;
+        if (const auto ex = argo::fs::exists(p); ex && *ex) {
+            push_unique(p.string());
+        }
+    }
+#endif
+    return out;
 }
 
 [[nodiscard]] std::string_view extract_stdout(const argo::process::ProcessResult& res) noexcept {
@@ -643,7 +698,8 @@ SectionSizes parse_size_sysv_output(std::string_view stdout_text) {
 
         if (sec_name == ".text" || sec_name == "__text" || sec_name == "__TEXT,__text") {
             result.text += sz;
-        } else if (sec_name == ".rodata" || sec_name == "__const" || sec_name == "__TEXT,__const") {
+        } else if (sec_name == ".rodata" || sec_name == ".rdata" || sec_name == "__const" ||
+                   sec_name == "__TEXT,__const") {
             result.rodata += sz;
         } else if (sec_name == ".data" || sec_name == "__data" || sec_name == "__DATA,__data") {
             result.data += sz;
@@ -760,20 +816,10 @@ analyze_binary_bloat(const std::filesystem::path& binary_path, const BloatOption
             std::format("invalid format '{}' (expected 'text' or 'json')", opts.format));
     }
 
-    constexpr std::array<std::string_view, 6> kSizeCandidates = {
-        "llvm-size-22", "llvm-size-21", "llvm-size-20", "llvm-size-19", "llvm-size", "size",
-    };
-    const auto size_bin = probe_tool(runner, kSizeCandidates, "llvm-size/size");
+    const auto size_candidates = build_tool_candidates("llvm-size", "size");
+    const auto size_bin = probe_tool(runner, size_candidates, "llvm-size/size");
     if (!size_bin) {
         return std::unexpected(size_bin.error());
-    }
-
-    constexpr std::array<std::string_view, 6> kNmCandidates = {
-        "llvm-nm-22", "llvm-nm-21", "llvm-nm-20", "llvm-nm-19", "llvm-nm", "nm",
-    };
-    const auto nm_bin = probe_tool(runner, kNmCandidates, "llvm-nm/nm");
-    if (!nm_bin) {
-        return std::unexpected(nm_bin.error());
     }
 
     argo::process::CommandSpec size_spec;
@@ -791,28 +837,65 @@ analyze_binary_bloat(const std::filesystem::path& binary_path, const BloatOption
                                            trim_ascii(size_res->output)));
     }
 
-    argo::process::CommandSpec nm_spec;
-    const std::string demangle_flag = nm_bin->starts_with("llvm-nm") ? "--demangle" : "-C";
-    nm_spec.args = {*nm_bin,      demangle_flag, "--size-sort",
-                    "--radix=d",  "--print-size", binary_path.string()};
-    nm_spec.capture_output = true;
-    nm_spec.capture_stderr_separately = true;
-    const auto nm_res = runner.run(nm_spec);
-    if (!nm_res) {
-        return std::unexpected(std::format("failed to run '{}' on '{}': {}", *nm_bin,
-                                           binary_path.string(), nm_res.error()));
-    }
-    if (nm_res->exit_code != 0) {
-        return std::unexpected(std::format("'{}' exited with code {} on '{}': {}", *nm_bin,
-                                           nm_res->exit_code, binary_path.string(),
-                                           trim_ascii(nm_res->output)));
-    }
+    const std::string_view size_stdout = extract_stdout(*size_res);
+    const bool is_pe_coff = looks_like_pe_coff(binary_path, size_stdout);
 
     BloatReport report;
     report.binary = binary_path;
-    report.sections = parse_size_sysv_output(extract_stdout(*size_res));
+    report.sections = parse_size_sysv_output(size_stdout);
 
-    auto all_symbols = parse_nm_text_symbols(extract_stdout(*nm_res));
+    constexpr std::string_view kPeNoSymbolSizeNote =
+        "note: per-symbol size breakdown is unavailable for PE/COFF binaries "
+        "(per-symbol sizes require ELF/DWARF); reporting section sizes only";
+
+    std::vector<SymbolEntry> all_symbols;
+    const auto nm_candidates = build_tool_candidates("llvm-nm", "nm");
+    const auto nm_bin = probe_tool(runner, nm_candidates, "llvm-nm/nm");
+    if (!nm_bin) {
+#ifdef _WIN32
+        report.notes.emplace_back(kPeNoSymbolSizeNote);
+#else
+        if (is_pe_coff) {
+            report.notes.emplace_back(kPeNoSymbolSizeNote);
+        } else {
+            return std::unexpected(nm_bin.error());
+        }
+#endif
+    } else {
+        argo::process::CommandSpec nm_spec;
+        const std::size_t nm_sep = nm_bin->find_last_of("/\\");
+        const std::string nm_fname = to_lower_ascii(
+            (nm_sep == std::string::npos) ? std::string_view(*nm_bin)
+                                          : std::string_view(*nm_bin).substr(nm_sep + 1));
+        const std::string demangle_flag = nm_fname.starts_with("llvm-nm") ? "--demangle" : "-C";
+        nm_spec.args = {*nm_bin,     demangle_flag, "--size-sort",
+                        "--radix=d", "--print-size", binary_path.string()};
+        nm_spec.capture_output = true;
+        nm_spec.capture_stderr_separately = true;
+        const auto nm_res = runner.run(nm_spec);
+        if (!nm_res) {
+            if (is_pe_coff) {
+                report.notes.emplace_back(kPeNoSymbolSizeNote);
+            } else {
+                return std::unexpected(std::format("failed to run '{}' on '{}': {}", *nm_bin,
+                                                   binary_path.string(), nm_res.error()));
+            }
+        } else if (nm_res->exit_code != 0) {
+            if (is_pe_coff) {
+                report.notes.emplace_back(kPeNoSymbolSizeNote);
+            } else {
+                return std::unexpected(std::format("'{}' exited with code {} on '{}': {}", *nm_bin,
+                                                   nm_res->exit_code, binary_path.string(),
+                                                   trim_ascii(nm_res->output)));
+            }
+        } else {
+            all_symbols = parse_nm_text_symbols(extract_stdout(*nm_res));
+            if (all_symbols.empty() && is_pe_coff) {
+                report.notes.emplace_back(kPeNoSymbolSizeNote);
+            }
+        }
+    }
+
     report.total_text_symbols = all_symbols.size();
 
     std::uint64_t total_sym_bytes = 0;
@@ -904,24 +987,38 @@ std::string format_bloat_text(const BloatReport& report, const BloatOptions& opt
     append_section_row(".bss", report.sections.bss, prev.bss);
     append_section_row("Total", total_section_bytes(report.sections), total_section_bytes(prev));
 
-    const std::string_view kind = (opts.group_by == "namespace") ? "namespaces" : "symbols";
-    out += std::format("\nTop {} {} (of {} text symbols):\n", report.top_symbols.size(), kind,
-                       report.total_text_symbols);
-    out += std::format("{:>12}  {:>7}  {}\n", "Size", "%.text",
-                       (opts.group_by == "namespace") ? "Namespace" : "Symbol");
-    out += "------------  -------  ----------------------------------------\n";
-
-    for (const auto& entry : report.top_symbols) {
-        std::string_view tag;
-        if (opts.group_by == "symbol") {
-            if (opts.max_symbol_size.has_value() && entry.size > *opts.max_symbol_size) {
-                tag = " [MAX]";
-            } else if (opts.warn_symbol_size.has_value() && entry.size > *opts.warn_symbol_size) {
-                tag = " [WARN]";
-            }
+    if (report.top_symbols.empty() && !report.notes.empty()) {
+        out += "\n";
+        for (const auto& note : report.notes) {
+            out += note;
+            out.push_back('\n');
         }
-        out += std::format("{:>12}  {:>6.2f}%  {}{}\n", format_byte_size_short(entry.size),
-                           entry.pct_text, entry.name, tag);
+    } else {
+        const std::string_view kind = (opts.group_by == "namespace") ? "namespaces" : "symbols";
+        out += std::format("\nTop {} {} (of {} text symbols):\n", report.top_symbols.size(), kind,
+                           report.total_text_symbols);
+        out += std::format("{:>12}  {:>7}  {}\n", "Size", "%.text",
+                           (opts.group_by == "namespace") ? "Namespace" : "Symbol");
+        out += "------------  -------  ----------------------------------------\n";
+
+        for (const auto& entry : report.top_symbols) {
+            std::string_view tag;
+            if (opts.group_by == "symbol") {
+                if (opts.max_symbol_size.has_value() && entry.size > *opts.max_symbol_size) {
+                    tag = " [MAX]";
+                } else if (opts.warn_symbol_size.has_value() &&
+                           entry.size > *opts.warn_symbol_size) {
+                    tag = " [WARN]";
+                }
+            }
+            out += std::format("{:>12}  {:>6.2f}%  {}{}\n", format_byte_size_short(entry.size),
+                               entry.pct_text, entry.name, tag);
+        }
+
+        for (const auto& note : report.notes) {
+            out += note;
+            out.push_back('\n');
+        }
     }
 
     if (opts.warn_symbol_size.has_value() && report.warn_exceeded_count > 0) {
@@ -992,6 +1089,13 @@ std::string format_bloat_json(const BloatReport& report, const BloatOptions& opt
         syms_arr.emplace_back(std::move(item));
     }
     root.emplace("top_symbols", argo::json::JsonValue{std::move(syms_arr)});
+
+    argo::json::JsonValue::Array notes_arr;
+    notes_arr.reserve(report.notes.size());
+    for (const auto& note : report.notes) {
+        notes_arr.emplace_back(note);
+    }
+    root.emplace("notes", argo::json::JsonValue{std::move(notes_arr)});
 
     return argo::json::serialize_json(argo::json::JsonValue{std::move(root)}, /*pretty=*/true) +
            "\n";

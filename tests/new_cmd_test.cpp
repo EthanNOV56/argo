@@ -1,6 +1,7 @@
 import std;
 import argo.test;
 import argo.fs;
+import argo.manifest;
 import argo.process;
 import argo.process.posix;
 import argo.cmd.scaffold;
@@ -69,11 +70,42 @@ int main() {
             ctx.expect(toml->contains("name = \"demo\""), "Argo.toml contains package name");
             ctx.expect(toml->contains("edition = \"23\""), "Argo.toml contains edition 23");
             ctx.expect(toml->contains("[profile.dev]"), "Argo.toml defines [profile.dev]");
+            ctx.expect(toml->contains("[target.'cfg(all(unix, clang))'.profile.dev]"),
+                       "Argo.toml gates Clang/libc++ dev hardening under cfg(all(unix, clang))");
             ctx.expect(toml->contains("-ftrivial-auto-var-init=zero"),
-                       "Argo.toml enables zero auto-var init in dev");
+                       "Argo.toml enables zero auto-var init in Unix Clang dev");
             ctx.expect(toml->contains("-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE"),
-                       "Argo.toml enables extensive libc++ hardening in dev");
-            ctx.expect(toml->contains("-Wdangling"), "Argo.toml enables -Wdangling in dev");
+                       "Argo.toml enables extensive libc++ hardening in Unix Clang dev");
+            ctx.expect(toml->contains("-Wdangling"),
+                       "Argo.toml enables -Wdangling in Unix Clang dev");
+
+            const auto parsed = argo::manifest::parse_manifest(*toml);
+            ctx.expect(parsed.has_value(),
+                       "scaffolded Argo.toml parses cleanly with parse_manifest");
+            if (parsed) {
+                ctx.expect(parsed->warnings.empty(), "scaffolded Argo.toml has 0 warnings");
+                ctx.expect_eq(parsed->dev_profile.opt_level, 0, "dev opt_level == 0");
+                ctx.expect(parsed->dev_profile.debug, "dev debug == true");
+                ctx.expect(parsed->dev_profile.flags.empty(),
+                           "unconditional [profile.dev] has no Clang-only flags");
+                ctx.expect_eq(parsed->target_overrides.size(), std::size_t{1},
+                              "scaffolded Argo.toml has 1 target override");
+
+                const auto unix_clang = argo::manifest::apply_target_overrides(
+                    *parsed, argo::manifest::TargetContext{"linux", "x86_64", "clang"});
+                ctx.expect_eq(unix_clang.dev_profile.flags.size(), std::size_t{3},
+                              "linux+clang applies all 3 dev hardening flags");
+
+                const auto win_msvc = argo::manifest::apply_target_overrides(
+                    *parsed, argo::manifest::TargetContext{"windows", "x86_64", "msvc"});
+                ctx.expect(win_msvc.dev_profile.flags.empty(),
+                           "windows+msvc does not receive Unix Clang/libc++ dev flags");
+
+                const auto win_clang = argo::manifest::apply_target_overrides(
+                    *parsed, argo::manifest::TargetContext{"windows", "x86_64", "clang"});
+                ctx.expect(win_clang.dev_profile.flags.empty(),
+                           "windows+clang does not receive Unix libc++ dev flags");
+            }
         }
         if (const auto main_src = argo::fs::read_text_file(proj / "src" / "main.cpp")) {
             ctx.expect(main_src->contains("import std;"), "main.cpp imports std");

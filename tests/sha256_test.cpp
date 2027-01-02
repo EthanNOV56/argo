@@ -100,8 +100,49 @@ int main() {
                 ctx.expect_eq(*big_hash, argo::sha256::sha256_hex(big_data),
                               "sha256_file matches in-memory sha256_hex");
 
-                // Cross-check against host `sha256sum` reference oracle.
+                // Cross-check against host OS SHA-256 reference oracle.
                 argo::process::PosixProcessRunner runner;
+#ifdef _WIN32
+                const auto oracle = runner.run(argo::process::CommandSpec{
+                    {"certutil", "-hashfile", big_path.string(), "SHA256"},
+                    std::nullopt,
+                    /*capture_output=*/true});
+                ctx.expect(oracle.has_value() && oracle->exit_code == 0,
+                           "host certutil -hashfile SHA256 reference oracle runs");
+                if (oracle && oracle->exit_code == 0) {
+                    // Extract the 64-hex-character digest line from certutil output.
+                    std::string oracle_hex;
+                    std::string_view rem(oracle->output);
+                    while (!rem.empty()) {
+                        const auto nl = rem.find('\n');
+                        const auto line =
+                            (nl == std::string_view::npos) ? rem : rem.substr(0, nl);
+                        rem = (nl == std::string_view::npos) ? std::string_view{}
+                                                             : rem.substr(nl + 1);
+                        std::string hex;
+                        bool all_hex = true;
+                        for (const char ch : line) {
+                            if (ch == ' ' || ch == '\t' || ch == '\r') {
+                                continue;
+                            }
+                            if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+                                hex.push_back(ch);
+                            } else if (ch >= 'A' && ch <= 'F') {
+                                hex.push_back(static_cast<char>(ch - 'A' + 'a'));
+                            } else {
+                                all_hex = false;
+                                break;
+                            }
+                        }
+                        if (all_hex && hex.size() == 64) {
+                            oracle_hex = std::move(hex);
+                            break;
+                        }
+                    }
+                    ctx.expect_eq(*big_hash, oracle_hex,
+                                  "sha256_file matches host certutil SHA256 oracle");
+                }
+#else
                 const auto oracle = runner.run(argo::process::CommandSpec{
                     {"sha256sum", big_path.string()}, std::nullopt, /*capture_output=*/true});
                 ctx.expect(oracle.has_value() && oracle->exit_code == 0,
@@ -111,6 +152,7 @@ int main() {
                     ctx.expect_eq(*big_hash, oracle_hex,
                                   "sha256_file matches host sha256sum oracle");
                 }
+#endif
             }
 
             // Error cases: missing file and directory
