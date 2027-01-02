@@ -2016,16 +2016,11 @@ struct Dispatcher {
     }
 
     [[nodiscard]] Result<int> operator()(const argo::cli::IrimCommand& cmd) const {
-        const auto ws = argo::build::load_workspace(cwd);
-        if (!ws) {
-            return std::unexpected(ws.error());
+        const auto ws_root = argo::build::find_workspace_root(cwd);
+        if (!ws_root) {
+            return std::unexpected(ws_root.error());
         }
-        const auto members =
-            argo::build::select_workspace_members(*ws, cwd, global.packages, global.workspace);
-        if (!members) {
-            return std::unexpected(members.error());
-        }
-        const auto cfg = load_config(ws->root_dir);
+        const auto cfg = load_config(*ws_root);
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
@@ -2033,7 +2028,19 @@ struct Dispatcher {
         if (!tc) {
             return std::unexpected(tc.error());
         }
-        const std::string tc_name((*tc)->toolchain_id());
+        const std::string_view active_tc_id = (*tc)->toolchain_id();
+        const std::string tc_name(active_tc_id);
+        const auto target_ctx = argo::manifest::host_target_context(active_tc_id);
+        const auto ws = argo::build::load_workspace(cwd, target_ctx);
+        if (!ws) {
+            return std::unexpected(ws.error());
+        }
+        emit_workspace_warnings(*ws);
+        const auto members =
+            argo::build::select_workspace_members(*ws, cwd, global.packages, global.workspace);
+        if (!members) {
+            return std::unexpected(members.error());
+        }
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
 
         const auto mode = cmd.asan_only   ? argo::build::IrimMode::StrictAsanUbsan
@@ -2045,7 +2052,6 @@ struct Dispatcher {
 #else
         constexpr bool kIsWindows = false;
 #endif
-        const std::string_view active_tc_id = (*tc)->toolchain_id();
         for (const auto& note : argo::build::irim_skip_notes(mode, active_tc_id, kIsWindows)) {
             reporter.warning(note);
         }
@@ -2059,7 +2065,8 @@ struct Dispatcher {
         int total_failed = 0;
         for (const auto* member : *members) {
             const auto base_opts = argo::build::resolve_compile_options(
-                member->manifest, argo::toolchain::BuildProfile::Debug, member->root_dir);
+                member->manifest, argo::toolchain::BuildProfile::Debug, member->root_dir,
+                active_tc_id, (*tc)->uses_msvc_flags());
             const auto passes =
                 argo::build::build_irim_passes(base_opts, mode, active_tc_id, kIsWindows);
             if (passes.empty()) {

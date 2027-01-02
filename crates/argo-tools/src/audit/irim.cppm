@@ -170,10 +170,60 @@ make_windows_msvc_asan_pass(const argo::toolchain::CompileOptions& base) {
     };
 }
 
+[[nodiscard]] bool is_windows_debug_crt_flag(std::string_view flag) noexcept {
+    return flag == "/MDd" || flag == "-MDd" || flag == "/MTd" || flag == "-MTd" ||
+           flag == "-fms-runtime-lib=dll_dbg" || flag == "-fms-runtime-lib=static_dbg";
+}
+
+[[nodiscard]] bool has_define_key(const argo::toolchain::CompileOptions& opts,
+                                  std::string_view key) noexcept {
+    for (const auto& def : opts.defines) {
+        if (def == key || (def.starts_with(key) && def[key.size()] == '=')) {
+            return true;
+        }
+    }
+    for (const auto& fl : opts.flags) {
+        if (fl.size() > 2 && (fl.starts_with("-D") || fl.starts_with("/D"))) {
+            const std::string_view body = std::string_view(fl).substr(2);
+            if (body == key || (body.starts_with(key) && body[key.size()] == '=')) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] IrimPassConfig
 make_windows_clang_asan_ubsan_pass(const argo::toolchain::CompileOptions& base,
                                    bool is_clang_cl) {
     auto opts = sanitize_base_options(base);
+    // LLVM/Clang AddressSanitizer on Windows does not support debug CRT runtimes
+    // (`/MDd` / `/MTd` / `-fms-runtime-lib=dll_dbg` / `static_dbg`); strip debug CRT
+    // flags and pin the corresponding release CRT uniformly across std.ixx, user TUs,
+    // and link invocations.
+    std::erase_if(opts.flags, [](const std::string& f) { return is_windows_debug_crt_flag(f); });
+    const bool is_static_crt = (opts.crt == "static");
+    if (!is_static_crt) {
+        opts.crt = "dynamic";
+    }
+    if (is_clang_cl) {
+        if (!argo::toolchain::detail::has_explicit_msvc_crt_flag(opts.flags)) {
+            opts.flags.emplace_back(is_static_crt ? "/MT" : "/MD");
+        }
+    } else {
+        if (!argo::toolchain::detail::has_explicit_clang_ms_runtime_flag(opts.flags)) {
+            opts.flags.emplace_back(is_static_crt ? "-fms-runtime-lib=static"
+                                                  : "-fms-runtime-lib=dll");
+        }
+    }
+    // MSVC STL 14.50+ emits `#pragma comment(lib, "stl_asan")` under Clang ASan unless
+    // `_DISABLE_STL_ANNOTATION` is defined, which fails when Visual Studio's optional
+    // MSVC AddressSanitizer component (`stl_asan.lib`) is not installed.
+    if (!has_define_key(opts, "_DISABLE_STL_ANNOTATION") &&
+        !has_define_key(opts, "_ENABLE_STL_ANNOTATION_ON_UNSUPPORTED_PLATFORMS")) {
+        opts.defines.emplace_back("_DISABLE_STL_ANNOTATION");
+    }
+
     opts.flags.emplace_back("-fsanitize=address,undefined,float-divide-by-zero,"
                             "implicit-conversion");
     opts.flags.emplace_back("-fno-sanitize-recover=all");

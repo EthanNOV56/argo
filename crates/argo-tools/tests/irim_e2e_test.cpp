@@ -6,9 +6,11 @@ import argo.build.ops;
 import argo.build.test;
 import argo.build.workspace;
 import argo.fs;
+import argo.manifest;
 import argo.process;
 import argo.process.native;
 import argo.toolchain;
+import argo.toolchain.clang_cl;
 import argo.toolchain.test_support;
 
 using argo::test::discover_test_toolchain;
@@ -257,6 +259,167 @@ int main() {
         ctx.expect_eq(run2_compile_or_ar_cmds, std::size_t{0},
                       "repeat irim run executes ZERO compiler/linker/archive commands "
                       "across workspace members");
+    }
+
+    // Issue #14: Windows `argo irim` with `[workspace.lints.cxx]` (MSVC lint translation
+    // without GNU flag leaks + live clang-cl & Windows clang ASan+UBSan execution)
+    {
+        const auto ws14 = tmp->path() / "irim_issue14_ws";
+        const auto foo_dir = ws14 / "crates" / "foo";
+        ctx.expect(argo::fs::create_directories(foo_dir / "src").has_value(),
+                   "mkdir issue14 foo/src");
+        ctx.expect(argo::fs::create_directories(foo_dir / "tests").has_value(),
+                   "mkdir issue14 foo/tests");
+
+        ctx.expect(argo::fs::write_text_file(
+                       ws14 / "Argo.toml",
+                       "[workspace]\n"
+                       "members = [\"crates/foo\"]\n\n"
+                       "[workspace.lints.cxx]\n"
+                       "all = \"warn\"\n"
+                       "extra = \"warn\"\n"
+                       "shadow = \"warn\"\n")
+                       .has_value(),
+                   "write issue14 workspace Argo.toml");
+        ctx.expect(argo::fs::write_text_file(
+                       foo_dir / "Argo.toml",
+                       "[package]\n"
+                       "name = \"foo\"\n"
+                       "version = \"0.1.0\"\n"
+                       "edition = \"23\"\n\n"
+                       "[lints]\n"
+                       "workspace = true\n")
+                       .has_value(),
+                   "write issue14 foo Argo.toml");
+        ctx.expect(argo::fs::write_text_file(
+                       foo_dir / "src" / "foo.cppm",
+                       "export module foo;\n"
+                       "import std;\n"
+                       "export int foo_sum(std::span<const int> xs) {\n"
+                       "    int sum = 0;\n"
+                       "    for (int v : xs) { sum += v; }\n"
+                       "    return sum;\n"
+                       "}\n")
+                       .has_value(),
+                   "write issue14 foo.cppm");
+        ctx.expect(argo::fs::write_text_file(
+                       foo_dir / "tests" / "test_foo.cpp",
+                       "import std;\n"
+                       "import foo;\n"
+                       "int main() {\n"
+                       "    std::vector<int> xs{10, 20, 12};\n"
+                       "    return foo_sum(xs) == 42 ? 0 : 1;\n"
+                       "}\n")
+                       .has_value(),
+                   "write issue14 test_foo.cpp");
+
+        // 1. MSVC lint resolution + irim pass must emit MSVC flags and ZERO GNU flags
+        const auto loaded_msvc = argo::build::load_workspace(
+            ws14, argo::manifest::host_target_context("msvc"));
+        ctx.expect(loaded_msvc.has_value() && loaded_msvc->members.size() == 1,
+                   "load issue14 workspace for MSVC");
+        if (loaded_msvc && loaded_msvc->members.size() == 1) {
+            const auto& member = loaded_msvc->members.front();
+            const auto msvc_base = argo::build::resolve_compile_options(
+                member.manifest, BuildProfile::Debug, member.root_dir, "msvc",
+                /*uses_msvc_flags=*/true);
+            const auto msvc_passes = argo::build::build_irim_passes(
+                msvc_base, argo::build::IrimMode::StrictAsanUbsan, "msvc", /*is_windows=*/true);
+            ctx.expect_eq(msvc_passes.size(), std::size_t{1}, "MSVC irim pass emitted");
+            if (msvc_passes.size() == 1) {
+                const auto& fl = msvc_passes[0].opts.flags;
+                const bool leaked_gnu = std::ranges::any_of(fl, [](const std::string& f) {
+                    return f == "-Wall" || f == "-Wextra" || f == "-Wshadow";
+                });
+                ctx.expect(!leaked_gnu,
+                           "MSVC irim pass never leaks GNU -Wall/-Wextra/-Wshadow flags");
+                ctx.expect(std::ranges::find(fl, "/fsanitize=address") != fl.end(),
+                           "MSVC irim pass emits /fsanitize=address");
+            }
+        }
+
+#ifdef _WIN32
+        // 2. Live Windows clang-cl ASan+UBSan irim pass (compile + driver link + execute)
+        if (auto ccl_cfg = argo::toolchain::discover_clang_cl_config(real_runner)) {
+            ccl_cfg->use_global_std_cache = false;
+            const argo::toolchain::ClangClToolchain ccl_tc(*ccl_cfg);
+            const auto loaded_ccl = argo::build::load_workspace(
+                ws14, argo::manifest::host_target_context("clang-cl"));
+            ctx.expect(loaded_ccl.has_value() && loaded_ccl->members.size() == 1,
+                       "load issue14 workspace for clang-cl");
+            if (loaded_ccl && loaded_ccl->members.size() == 1) {
+                const auto& member = loaded_ccl->members.front();
+                const auto base_opts = argo::build::resolve_compile_options(
+                    member.manifest, BuildProfile::Debug, member.root_dir, ccl_tc.toolchain_id(),
+                    ccl_tc.uses_msvc_flags());
+                const auto passes = argo::build::build_irim_passes(
+                    base_opts, argo::build::IrimMode::StrictAsanUbsan, ccl_tc.toolchain_id(),
+                    /*is_windows=*/true);
+                ctx.expect_eq(passes.size(), std::size_t{1}, "clang-cl irim emits 1 pass");
+                if (passes.size() == 1) {
+                    argo::build::BuildExecOptions exec;
+                    exec.target_root_override = ws14 / "target-clang-cl";
+                    exec.lockfile_dir = ws14;
+                    exec.write_lockfile = false;
+                    exec.toolchain_name = "clang-cl";
+                    exec.profile_subdir_override = passes[0].target_subdir;
+                    exec.compile_opts_override = passes[0].opts;
+                    exec.env_overrides = std::map<std::string, std::string>(
+                        passes[0].env.begin(), passes[0].env.end());
+                    const auto sum = argo::build::test_project(
+                        member.root_dir, BuildProfile::Debug, "", ccl_tc, real_runner, 2, exec);
+                    ctx.expect(sum.has_value(),
+                               sum ? "live clang-cl irim test_project succeeded"
+                                   : ("live clang-cl irim test_project failed: " + sum.error()));
+                    if (sum) {
+                        ctx.expect_eq(sum->passed, 1, "live clang-cl irim test passed");
+                        ctx.expect_eq(sum->failed, 0, "live clang-cl irim 0 failures");
+                    }
+                }
+            }
+        }
+
+        // 3. Live Windows clang (clang++.exe MSVC ABI) ASan+UBSan irim pass
+        if (auto win_clang_cfg = argo::toolchain::discover_clang_config()) {
+            win_clang_cfg->use_global_std_cache = false;
+            const argo::toolchain::ClangToolchain win_clang_tc(*win_clang_cfg);
+            const auto loaded_cl = argo::build::load_workspace(
+                ws14, argo::manifest::host_target_context("clang"));
+            ctx.expect(loaded_cl.has_value() && loaded_cl->members.size() == 1,
+                       "load issue14 workspace for Windows clang");
+            if (loaded_cl && loaded_cl->members.size() == 1) {
+                const auto& member = loaded_cl->members.front();
+                const auto base_opts = argo::build::resolve_compile_options(
+                    member.manifest, BuildProfile::Debug, member.root_dir,
+                    win_clang_tc.toolchain_id(), win_clang_tc.uses_msvc_flags());
+                const auto passes = argo::build::build_irim_passes(
+                    base_opts, argo::build::IrimMode::StrictAsanUbsan, win_clang_tc.toolchain_id(),
+                    /*is_windows=*/true);
+                ctx.expect_eq(passes.size(), std::size_t{1}, "Win clang irim emits 1 pass");
+                if (passes.size() == 1) {
+                    argo::build::BuildExecOptions exec;
+                    exec.target_root_override = ws14 / "target-clang";
+                    exec.lockfile_dir = ws14;
+                    exec.write_lockfile = false;
+                    exec.toolchain_name = "clang";
+                    exec.profile_subdir_override = passes[0].target_subdir;
+                    exec.compile_opts_override = passes[0].opts;
+                    exec.env_overrides = std::map<std::string, std::string>(
+                        passes[0].env.begin(), passes[0].env.end());
+                    const auto sum = argo::build::test_project(
+                        member.root_dir, BuildProfile::Debug, "", win_clang_tc, real_runner, 2,
+                        exec);
+                    ctx.expect(sum.has_value(),
+                               sum ? "live Win clang irim test_project succeeded"
+                                   : ("live Win clang irim test_project failed: " + sum.error()));
+                    if (sum) {
+                        ctx.expect_eq(sum->passed, 1, "live Win clang irim test passed");
+                        ctx.expect_eq(sum->failed, 0, "live Win clang irim 0 failures");
+                    }
+                }
+            }
+        }
+#endif
     }
 
     return ctx.summary();

@@ -839,6 +839,9 @@ bool is_msvc_bmi_compat_define(std::string_view def) noexcept {
         "_HAS_EXCEPTIONS",
         "_CRT_SECURE_NO_WARNINGS",
         "_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+        "_DISABLE_STL_ANNOTATION",
+        "_DISABLE_STRING_ANNOTATION",
+        "_DISABLE_VECTOR_ANNOTATION",
     });
     for (const auto prefix : kDefinePrefixes) {
         if (def == prefix || (def.starts_with(prefix) && def[prefix.size()] == '=')) {
@@ -881,6 +884,9 @@ bool is_msvc_bmi_compat_flag(std::string_view flag) noexcept {
         "D_HAS_EXCEPTIONS",
         "D_CRT_SECURE_NO_WARNINGS",
         "D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+        "D_DISABLE_STL_ANNOTATION",
+        "D_DISABLE_STRING_ANNOTATION",
+        "D_DISABLE_VECTOR_ANNOTATION",
     });
     for (const auto prefix : kPrefixes) {
         if (body.starts_with(prefix)) {
@@ -1007,6 +1013,7 @@ bool is_pcm_compat_flag(std::string_view flag) noexcept {
         "-mamx-",
         // Sanitizer, Windows CRT & stdlib hardening flags
         "-fsanitize=",
+        "-ftrivial-auto-var-init=",
         "-fms-runtime-lib=",
         "-D_LIBCPP_HARDENING_MODE",
         "-D_LIBCPP_ENABLE_",
@@ -3130,11 +3137,28 @@ ClangToolchain::link_executable(std::span<const std::filesystem::path> objects,
     if (config_.msvc_abi && !detail::has_explicit_clang_ms_runtime_flag(opts.flags)) {
         args.emplace_back(detail::clang_ms_runtime_flag(opts));
     }
+    bool has_sanitizer = false;
+    std::string_view effective_ms_rt =
+        config_.msvc_abi ? detail::clang_ms_runtime_flag(opts) : std::string_view{};
     for (const auto& flag : opts.flags) {
-        if (flag.starts_with("-fsanitize=") ||
-            (config_.msvc_abi && flag.starts_with("-fms-runtime-lib="))) {
+        if (flag.starts_with("-fsanitize=")) {
+            has_sanitizer = true;
+            args.push_back(flag);
+        } else if (config_.msvc_abi && flag.starts_with("-fms-runtime-lib=")) {
+            effective_ms_rt = flag;
             args.push_back(flag);
         }
+    }
+    // Under Windows MSVC ABI, `clang++` selects `clang_rt.asan_static_runtime_thunk` and
+    // `-defaultlib:libcmt` unless `-D_DLL` is passed at link time; match dynamic CRT objects
+    // so ASan links the dynamic runtime thunk without duplicate `calloc` symbols in `ucrt.lib`.
+    if (config_.msvc_abi && has_sanitizer &&
+        (effective_ms_rt == "-fms-runtime-lib=dll" ||
+         effective_ms_rt == "-fms-runtime-lib=dll_dbg")) {
+        args.emplace_back("-D_DLL");
+        args.emplace_back(effective_ms_rt == "-fms-runtime-lib=dll_dbg"
+                              ? "-Wl,/NODEFAULTLIB:libcmtd"
+                              : "-Wl,/NODEFAULTLIB:libcmt");
     }
     args.reserve(args.size() + objects.size() + opts.link_dirs.size() + opts.link_flags.size() +
                  opts.links.size() + 2);
@@ -3190,11 +3214,25 @@ ClangToolchain::link_shared_lib(std::span<const std::filesystem::path> objects,
     if (config_.msvc_abi && !detail::has_explicit_clang_ms_runtime_flag(opts.flags)) {
         args.emplace_back(detail::clang_ms_runtime_flag(opts));
     }
+    bool has_sanitizer = false;
+    std::string_view effective_ms_rt =
+        config_.msvc_abi ? detail::clang_ms_runtime_flag(opts) : std::string_view{};
     for (const auto& flag : opts.flags) {
-        if (flag.starts_with("-fsanitize=") ||
-            (config_.msvc_abi && flag.starts_with("-fms-runtime-lib="))) {
+        if (flag.starts_with("-fsanitize=")) {
+            has_sanitizer = true;
+            args.push_back(flag);
+        } else if (config_.msvc_abi && flag.starts_with("-fms-runtime-lib=")) {
+            effective_ms_rt = flag;
             args.push_back(flag);
         }
+    }
+    if (config_.msvc_abi && has_sanitizer &&
+        (effective_ms_rt == "-fms-runtime-lib=dll" ||
+         effective_ms_rt == "-fms-runtime-lib=dll_dbg")) {
+        args.emplace_back("-D_DLL");
+        args.emplace_back(effective_ms_rt == "-fms-runtime-lib=dll_dbg"
+                              ? "-Wl,/NODEFAULTLIB:libcmtd"
+                              : "-Wl,/NODEFAULTLIB:libcmt");
     }
     args.reserve(args.size() + objects.size() + opts.link_dirs.size() + opts.link_flags.size() +
                  opts.links.size() + 2);

@@ -197,14 +197,26 @@ int main() {
                    "Windows MSVC TSan note explains TSan is unsupported");
     }
 
-    // 6. Windows Clang: ASan+UBSan without leak sanitizer or libc++ hardening
+    // 6. Windows Clang: ASan+UBSan without leak sanitizer or libc++ hardening,
+    //    forcing release CRT (`-fms-runtime-lib=dll` / `static`) and `_DISABLE_STL_ANNOTATION`
     {
-        const auto passes = build_irim_passes(base, IrimMode::Both, "clang", true);
+        auto win_clang_base = base;
+        win_clang_base.profile = BuildProfile::Debug;
+        win_clang_base.flags.push_back("-fms-runtime-lib=dll_dbg");
+        const auto passes = build_irim_passes(win_clang_base, IrimMode::Both, "clang", true);
         ctx.expect_eq(passes.size(), std::size_t{1}, "Windows Clang Both emits 1 pass");
         if (passes.size() == 1) {
             const auto& p = passes[0];
             ctx.expect_eq(p.name, std::string("asan-ubsan"), "Win Clang pass name == asan-ubsan");
             ctx.expect_eq(p.target_subdir, std::string("irim-asan"), "Win Clang subdir == irim-asan");
+            ctx.expect_eq(p.opts.crt, std::string("dynamic"),
+                          "Win Clang pins dynamic release CRT");
+            ctx.expect(has_flag(p.opts.flags, "-fms-runtime-lib=dll"),
+                       "Win Clang injects -fms-runtime-lib=dll");
+            ctx.expect(!has_flag(p.opts.flags, "-fms-runtime-lib=dll_dbg"),
+                       "Win Clang strips -fms-runtime-lib=dll_dbg");
+            ctx.expect(has_flag(p.opts.defines, "_DISABLE_STL_ANNOTATION"),
+                       "Win Clang defines _DISABLE_STL_ANNOTATION");
             ctx.expect(has_flag(p.opts.flags, "-fsanitize=address,undefined,float-divide-by-zero,"
                                               "implicit-conversion"),
                        "Win Clang injects ASan+UBSan without leak");
@@ -218,6 +230,23 @@ int main() {
             ctx.expect(!any_leak_or_libcpp,
                        "Win Clang omits -fsanitize=leak and _LIBCPP_HARDENING_MODE");
         }
+        auto win_clang_static = base;
+        win_clang_static.profile = BuildProfile::Debug;
+        win_clang_static.crt = "static";
+        win_clang_static.flags.push_back("-fms-runtime-lib=static_dbg");
+        const auto static_passes =
+            build_irim_passes(win_clang_static, IrimMode::StrictAsanUbsan, "clang", true);
+        ctx.expect_eq(static_passes.size(), std::size_t{1}, "Win Clang static CRT emits 1 pass");
+        if (static_passes.size() == 1) {
+            const auto& p = static_passes[0];
+            ctx.expect_eq(p.opts.crt, std::string("static"),
+                          "Win Clang preserves static CRT selection");
+            ctx.expect(has_flag(p.opts.flags, "-fms-runtime-lib=static"),
+                       "Win Clang static CRT emits -fms-runtime-lib=static");
+            ctx.expect(!has_flag(p.opts.flags, "-fms-runtime-lib=static_dbg"),
+                       "Win Clang static CRT strips -fms-runtime-lib=static_dbg");
+        }
+
         const auto notes = argo::build::irim_skip_notes(IrimMode::Both, "clang", true);
         ctx.expect(!notes.empty() && notes[0].find("LSan") != std::string::npos &&
                        notes[0].find("TSan") != std::string::npos,
@@ -227,14 +256,23 @@ int main() {
         ctx.expect(clang_tsan.empty(), "Windows Clang TSan returns empty pass list");
     }
 
-    // 7. Windows Clang-cl: ASan+UBSan using `/Oy-` instead of `-fno-omit-frame-pointer`
+    // 7. Windows Clang-cl: ASan+UBSan using `/Oy-`, release CRT `/MD` (never `/MDd`),
+    //    and `_DISABLE_STL_ANNOTATION`
     {
         auto cl_base = base;
+        cl_base.profile = BuildProfile::Debug;
         cl_base.flags.push_back("/RTC1");
+        cl_base.flags.push_back("/MDd");
         const auto passes = build_irim_passes(cl_base, IrimMode::StrictAsanUbsan, "clang-cl", true);
         ctx.expect_eq(passes.size(), std::size_t{1}, "Windows Clang-cl emits 1 pass");
         if (passes.size() == 1) {
             const auto& p = passes[0];
+            ctx.expect_eq(p.opts.crt, std::string("dynamic"),
+                          "Win Clang-cl pins dynamic release CRT");
+            ctx.expect(has_flag(p.opts.flags, "/MD"), "Win Clang-cl injects /MD");
+            ctx.expect(!has_flag(p.opts.flags, "/MDd"), "Win Clang-cl strips /MDd");
+            ctx.expect(has_flag(p.opts.defines, "_DISABLE_STL_ANNOTATION"),
+                       "Win Clang-cl defines _DISABLE_STL_ANNOTATION");
             ctx.expect(has_flag(p.opts.flags, "/Oy-"), "Win Clang-cl uses /Oy-");
             ctx.expect(!has_flag(p.opts.flags, "-fno-omit-frame-pointer"),
                        "Win Clang-cl omits GNU -fno-omit-frame-pointer");
@@ -247,6 +285,23 @@ int main() {
             ctx.expect(!any_leak_or_libcpp,
                        "Win Clang-cl omits -fsanitize=leak and _LIBCPP_HARDENING_MODE");
         }
+
+        auto cl_static = base;
+        cl_static.profile = BuildProfile::Debug;
+        cl_static.crt = "static";
+        cl_static.flags.push_back("/MTd");
+        const auto cl_static_passes =
+            build_irim_passes(cl_static, IrimMode::StrictAsanUbsan, "clang-cl", true);
+        ctx.expect_eq(cl_static_passes.size(), std::size_t{1},
+                      "Win Clang-cl static CRT emits 1 pass");
+        if (cl_static_passes.size() == 1) {
+            const auto& p = cl_static_passes[0];
+            ctx.expect_eq(p.opts.crt, std::string("static"),
+                          "Win Clang-cl preserves static CRT selection");
+            ctx.expect(has_flag(p.opts.flags, "/MT"), "Win Clang-cl static CRT injects /MT");
+            ctx.expect(!has_flag(p.opts.flags, "/MTd"), "Win Clang-cl static CRT strips /MTd");
+        }
+
         const auto notes =
             argo::build::irim_skip_notes(IrimMode::StrictAsanUbsan, "clang-cl", true);
         ctx.expect(!notes.empty() && notes[0].find("LSan") != std::string::npos,

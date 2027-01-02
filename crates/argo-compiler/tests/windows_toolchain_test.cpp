@@ -387,6 +387,128 @@ int main() {
                        has_arg(ccl_mod, "/clang:-x") &&
                        has_arg(ccl_mod, "/clang:c++-module"),
                    "clang-cl module_compile_args passes /clang:--precompile and c++-module");
+
+        // Issue #14: Sanitizer linking and BMI/CRT compatibility on clang-cl & Windows clang
+        {
+            ctx.expect(argo::toolchain::detail::is_pcm_compat_flag("-ftrivial-auto-var-init=pattern"),
+                       "-ftrivial-auto-var-init=pattern recognized as PCM compat flag");
+            ctx.expect(argo::toolchain::detail::is_msvc_bmi_compat_define("_DISABLE_STL_ANNOTATION"),
+                       "_DISABLE_STL_ANNOTATION recognized as MSVC BMI compat define");
+
+            auto san_ccl_opts = debug_opts;
+            san_ccl_opts.flags = {
+                "/MD",
+                "-fsanitize=address,undefined",
+                "-ftrivial-auto-var-init=pattern",
+            };
+            san_ccl_opts.defines = {"_DISABLE_STL_ANNOTATION"};
+            san_ccl_opts.link_dirs = {"extra_lib_dir"};
+            san_ccl_opts.links = {"ws2_32"};
+            ctx.expect(ccl_tc.std_fingerprint(san_ccl_opts) != ccl_tc.std_fingerprint(debug_opts),
+                       "clang-cl ASan + /MD + _DISABLE_STL_ANNOTATION invalidates std_fingerprint");
+
+            FakeProcessRunner ccl_san_fake;
+            ctx.expect(ccl_tc
+                           .ensure_std_module(tmp->path() / "ccl_san_std", san_ccl_opts,
+                                              ccl_san_fake)
+                           .has_value(),
+                       "mock clang-cl ensure_std_module with ASan succeeds");
+            ctx.expect(ccl_tc
+                           .link_executable(wobjs, tmp->path() / "ccl_san" / "app.exe",
+                                            san_ccl_opts, ccl_san_fake)
+                           .has_value(),
+                       "mock clang-cl sanitizer link_executable succeeds");
+            ctx.expect(ccl_tc
+                           .link_shared_lib(wobjs, tmp->path() / "ccl_san" / "mod.dll",
+                                            san_ccl_opts, ccl_san_fake)
+                           .has_value(),
+                       "mock clang-cl sanitizer link_shared_lib succeeds");
+            ctx.expect(ccl_tc
+                           .link_executable(wobjs, tmp->path() / "ccl_plain" / "app.exe",
+                                            debug_opts, ccl_san_fake)
+                           .has_value(),
+                       "mock clang-cl non-sanitizer link_executable succeeds");
+
+            ctx.expect_eq(ccl_san_fake.recorded.size(), std::size_t{4},
+                          "4 mock clang-cl sanitizer commands recorded");
+            if (ccl_san_fake.recorded.size() == 4) {
+                const auto& std_cmd = ccl_san_fake.recorded[0].args;
+                ctx.expect(has_arg(std_cmd, "/MD") && !has_arg(std_cmd, "/MDd"),
+                           "clang-cl std.ixx uses /MD without /MDd");
+                ctx.expect(has_arg(std_cmd, "-fsanitize=address,undefined") &&
+                               has_arg(std_cmd, "-ftrivial-auto-var-init=pattern") &&
+                               has_arg(std_cmd, "/D_DISABLE_STL_ANNOTATION"),
+                           "clang-cl std.ixx forwards sanitizer, trivial-auto-var-init, and "
+                           "_DISABLE_STL_ANNOTATION");
+
+                const auto& san_exe = ccl_san_fake.recorded[1].args;
+                ctx.expect_eq(san_exe[0], std::string(R"(C:\LLVM\bin\clang-cl.exe)"),
+                              "clang-cl sanitizer link_executable delegates through clang-cl.exe");
+                ctx.expect(has_arg(san_exe, "-fuse-ld=lld") && has_arg(san_exe, "/MD") &&
+                               !has_arg(san_exe, "/MDd") &&
+                               has_arg(san_exe, "-fsanitize=address,undefined") &&
+                               has_arg(san_exe, "/link") && has_arg(san_exe, "/DEBUG") &&
+                               has_arg(san_exe, "/LIBPATH:extra_lib_dir") &&
+                               has_arg(san_exe, "ws2_32.lib"),
+                           "clang-cl sanitizer link_executable forwards driver + /link flags");
+
+                const auto& san_dll = ccl_san_fake.recorded[2].args;
+                ctx.expect_eq(san_dll[0], std::string(R"(C:\LLVM\bin\clang-cl.exe)"),
+                              "clang-cl sanitizer link_shared_lib delegates through clang-cl.exe");
+                ctx.expect(has_arg(san_dll, "/LD") && has_arg(san_dll, "-fuse-ld=lld") &&
+                               has_arg(san_dll, "/MD") &&
+                               has_arg(san_dll, "-fsanitize=address,undefined") &&
+                               has_arg(san_dll, "/link") && has_arg_prefix(san_dll, "/IMPLIB:"),
+                           "clang-cl sanitizer link_shared_lib forwards /LD, -fuse-ld=lld, /IMPLIB:");
+
+                const auto& plain_exe = ccl_san_fake.recorded[3].args;
+                ctx.expect_eq(plain_exe[0], std::string(R"(C:\LLVM\bin\lld-link.exe)"),
+                              "clang-cl non-sanitizer link_executable keeps direct lld-link.exe");
+            }
+
+            // Windows Clang (clang++.exe MSVC ABI) sanitizer dynamic CRT linking
+            auto san_wcl_opts = debug_opts;
+            san_wcl_opts.flags = {
+                "-fms-runtime-lib=dll",
+                "-fsanitize=address,undefined",
+                "-ftrivial-auto-var-init=pattern",
+            };
+            san_wcl_opts.defines = {"_DISABLE_STL_ANNOTATION"};
+            auto san_wcl_static_opts = debug_opts;
+            san_wcl_static_opts.flags = {
+                "-fms-runtime-lib=static",
+                "-fsanitize=address,undefined",
+            };
+            FakeProcessRunner wcl_san_fake;
+            ctx.expect(win_clang.link_executable(wobjs, "out/san.exe", san_wcl_opts, wcl_san_fake)
+                           .has_value(),
+                       "Win Clang dynamic CRT sanitizer link_executable succeeds");
+            ctx.expect(win_clang.link_shared_lib(wobjs, "out/san.dll", san_wcl_opts, wcl_san_fake)
+                           .has_value(),
+                       "Win Clang dynamic CRT sanitizer link_shared_lib succeeds");
+            ctx.expect(
+                win_clang.link_executable(wobjs, "out/san_st.exe", san_wcl_static_opts, wcl_san_fake)
+                    .has_value(),
+                "Win Clang static CRT sanitizer link_executable succeeds");
+            ctx.expect_eq(wcl_san_fake.recorded.size(), std::size_t{3},
+                          "3 Win Clang sanitizer link commands recorded");
+            if (wcl_san_fake.recorded.size() == 3) {
+                for (std::size_t idx = 0; idx < 2; ++idx) {
+                    const auto& cmd = wcl_san_fake.recorded[idx].args;
+                    ctx.expect(has_arg(cmd, "-fms-runtime-lib=dll") &&
+                                   has_arg(cmd, "-D_DLL") &&
+                                   has_arg(cmd, "-Wl,/NODEFAULTLIB:libcmt"),
+                               std::format("Win Clang sanitizer dynamic CRT cmd[{}] passes "
+                                           "-D_DLL and -Wl,/NODEFAULTLIB:libcmt",
+                                           idx));
+                }
+                const auto& st_cmd = wcl_san_fake.recorded[2].args;
+                ctx.expect(has_arg(st_cmd, "-fms-runtime-lib=static") &&
+                               !has_arg(st_cmd, "-D_DLL") &&
+                               !has_arg(st_cmd, "-Wl,/NODEFAULTLIB:libcmt"),
+                           "Win Clang sanitizer static CRT omits -D_DLL and /NODEFAULTLIB:libcmt");
+            }
+        }
     }
 
     // 19. UTF-8 @rsp response-file spilling + vs_env parser & snapshot cache unit tests

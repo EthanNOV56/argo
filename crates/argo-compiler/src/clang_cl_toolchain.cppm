@@ -206,6 +206,29 @@ ensure_parent_dir(const std::filesystem::path& file_path) {
     return false;
 }
 
+[[nodiscard]] bool has_sanitizer_flag(const CompileOptions& opts) noexcept {
+    return std::ranges::any_of(opts.flags, [](const std::string& f) {
+        return f.starts_with("-fsanitize=") || f.starts_with("/fsanitize=");
+    });
+}
+
+[[nodiscard]] bool is_msvc_crt_flag(std::string_view f) noexcept {
+    return f == "/MD" || f == "/MDd" || f == "/MT" || f == "/MTd" || f == "-MD" || f == "-MDd" ||
+           f == "-MT" || f == "-MTd";
+}
+
+[[nodiscard]] bool is_lld_linker(std::string_view linker) noexcept {
+    const auto sep = linker.find_last_of("/\\");
+    const std::string_view fname =
+        (sep == std::string_view::npos) ? linker : linker.substr(sep + 1);
+    std::string low;
+    low.reserve(fname.size());
+    for (const char c : fname) {
+        low.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    }
+    return low == "lld-link" || low == "lld-link.exe" || low == "lld";
+}
+
 [[nodiscard]] std::string_view clang_cl_opt_flag(int opt_level) noexcept {
     if (opt_level <= 0) {
         return "/Od";
@@ -800,6 +823,46 @@ ClangClToolchain::link_executable(std::span<const std::filesystem::path> objects
         return std::unexpected(mk.error());
     }
 
+    if (has_sanitizer_flag(opts)) {
+        // Delegate through the `clang-cl` driver when sanitizers are enabled so LLVM
+        // automatically adds `<llvm>/lib/clang/<ver>/lib/windows`, the matching ASan/UBSan
+        // runtime archives, `-wholearchive:` thunks, and `-include:__asan_seh_interceptor`.
+        std::vector<std::string> args = {
+            config_.compiler,
+            "/nologo",
+        };
+        if (!opts.target_triple.empty()) {
+            args.push_back("--target=" + opts.target_triple);
+        }
+        if (is_lld_linker(config_.linker)) {
+            args.emplace_back("-fuse-ld=lld");
+        }
+        if (!detail::has_explicit_msvc_crt_flag(opts.flags)) {
+            args.emplace_back(detail::msvc_crt_flag(opts));
+        }
+        for (const auto& flag : opts.flags) {
+            if (flag.starts_with("-fsanitize=") || flag.starts_with("/fsanitize=") ||
+                is_msvc_crt_flag(flag)) {
+                args.push_back(flag);
+            }
+        }
+        args.push_back("/Fe" + output_exe.string());
+        args.reserve(args.size() + objects.size() + opts.link_dirs.size() + opts.link_flags.size() +
+                     opts.links.size() + 2);
+        for (const auto& obj : objects) {
+            args.push_back(obj.string());
+        }
+        args.emplace_back("/link");
+        if (opts.debug) {
+            args.emplace_back("/DEBUG");
+        }
+        detail::append_msvc_link_dirs_and_libs(args, opts);
+
+        return detail::run_checked(runner, std::move(args), "link executable",
+                                   config_.env_overrides, /*allow_rsp_spill=*/true,
+                                   detail::ResponseFileSyntax::Windows, 1);
+    }
+
     std::vector<std::string> args = {
         config_.linker,
         "/nologo",
@@ -833,6 +896,45 @@ ClangClToolchain::link_shared_lib(std::span<const std::filesystem::path> objects
 
     auto import_lib = output_so;
     import_lib.replace_extension(".lib");
+
+    if (has_sanitizer_flag(opts)) {
+        std::vector<std::string> args = {
+            config_.compiler,
+            "/nologo",
+            "/LD",
+        };
+        if (!opts.target_triple.empty()) {
+            args.push_back("--target=" + opts.target_triple);
+        }
+        if (is_lld_linker(config_.linker)) {
+            args.emplace_back("-fuse-ld=lld");
+        }
+        if (!detail::has_explicit_msvc_crt_flag(opts.flags)) {
+            args.emplace_back(detail::msvc_crt_flag(opts));
+        }
+        for (const auto& flag : opts.flags) {
+            if (flag.starts_with("-fsanitize=") || flag.starts_with("/fsanitize=") ||
+                is_msvc_crt_flag(flag)) {
+                args.push_back(flag);
+            }
+        }
+        args.push_back("/Fe" + output_so.string());
+        args.reserve(args.size() + objects.size() + opts.link_dirs.size() + opts.link_flags.size() +
+                     opts.links.size() + 3);
+        for (const auto& obj : objects) {
+            args.push_back(obj.string());
+        }
+        args.emplace_back("/link");
+        args.push_back("/IMPLIB:" + import_lib.string());
+        if (opts.debug) {
+            args.emplace_back("/DEBUG");
+        }
+        detail::append_msvc_link_dirs_and_libs(args, opts);
+
+        return detail::run_checked(runner, std::move(args), "link shared library",
+                                   config_.env_overrides, /*allow_rsp_spill=*/true,
+                                   detail::ResponseFileSyntax::Windows, 1);
+    }
 
     std::vector<std::string> args = {
         config_.linker,
