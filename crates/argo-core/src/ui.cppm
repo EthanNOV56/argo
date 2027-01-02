@@ -1,6 +1,18 @@
 module;
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <stdio.h>
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 export module argo.ui;
 
@@ -35,7 +47,13 @@ enum class Style {
     Bold,
 };
 
-// Returns true iff stderr (fd 2) is connected to a TTY.
+// One-time process console initialization (on Windows: switches console code
+// pages to UTF-8 and enables Virtual Terminal ANSI escape processing).
+// Safe to call multiple times; a no-op on non-Windows platforms.
+void init_console() noexcept;
+
+// Returns true iff stderr (fd 2) is connected to a TTY (and on Windows,
+// enables Virtual Terminal processing when stderr is a console handle).
 [[nodiscard]] bool is_stderr_tty() noexcept;
 
 // Pure color resolution helper for deterministic unit testing.
@@ -154,8 +172,52 @@ constexpr std::string_view kAnsiReset = "\x1b[0m";
 
 } // namespace
 
+void init_console() noexcept {
+#ifdef _WIN32
+    static std::once_flag once;
+    std::call_once(once, []() noexcept {
+        (void)::SetConsoleOutputCP(CP_UTF8);
+        (void)::SetConsoleCP(CP_UTF8);
+        auto enable_vt = [](DWORD std_id) noexcept {
+            const HANDLE h = ::GetStdHandle(std_id);
+            if (h == nullptr || h == INVALID_HANDLE_VALUE) {
+                return;
+            }
+            DWORD mode = 0;
+            if (::GetConsoleMode(h, &mode) != 0 && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) {
+                (void)::SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        };
+        enable_vt(STD_ERROR_HANDLE);
+        enable_vt(STD_OUTPUT_HANDLE);
+    });
+#endif
+}
+
 bool is_stderr_tty() noexcept {
+#ifdef _WIN32
+    if (::_isatty(::_fileno(stderr)) == 0) {
+        return false;
+    }
+    // `_isatty` also returns non-zero for `NUL`/character devices; verifying
+    // `GetConsoleMode` ensures stderr is an actual console and enables VT ANSI escapes.
+    const HANDLE h = ::GetStdHandle(STD_ERROR_HANDLE);
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD mode = 0;
+    if (::GetConsoleMode(h, &mode) == 0) {
+        return false;
+    }
+    if ((mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) {
+        if (::SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0) {
+            return false;
+        }
+    }
+    return true;
+#else
     return ::isatty(STDERR_FILENO) != 0;
+#endif
 }
 
 bool should_use_color(ColorMode mode, bool is_tty, bool no_color_set) noexcept {

@@ -59,9 +59,15 @@ struct CasStats {
 };
 
 // Parses a Clang/GCC `-MMD -MF` Makefile depfile into unique dependency paths,
-// handling `\\\n` / `\\\r\n` line continuations and escaped spaces (`\ `).
+// handling `\\\n` / `\\\r\n` line continuations, escaped spaces (`\ `), and
+// Windows drive-letter prefixes (`C:\...`, `C:/...`).
 [[nodiscard]] std::vector<std::filesystem::path>
 parse_makefile_depfile(std::string_view depfile_text);
+
+// Parses an MSVC `/sourceDependencies` JSON depfile (`{"Data":{"Includes":[...]}}`)
+// into unique dependency paths. Returns an error on malformed JSON or invalid schema.
+[[nodiscard]] std::expected<std::vector<std::filesystem::path>, std::string>
+parse_msvc_depfile_json(std::string_view json_text);
 
 // Thread-safe per-build SHA-256 memo keyed by (path, mtime_ns, size) so
 // immutable inputs (`std.pcm`, shared BMIs, system headers) are hashed at most
@@ -198,7 +204,7 @@ struct TempFileGuard {
 }
 
 [[nodiscard]] bool is_bmi_role(std::string_view role) noexcept {
-    return role == "bmi" || role == "pcm" || role == "gcm";
+    return role == "bmi" || role == "pcm" || role == "gcm" || role == "ifc";
 }
 
 [[nodiscard]] bool is_temp_filename(std::string_view name) noexcept {
@@ -309,7 +315,12 @@ parse_meta_artifacts(std::string_view json_text) {
     return out;
 }
 
-// Finds the first unescaped `:` separating Make rule target(s) from prerequisites.
+[[nodiscard]] bool is_ascii_letter(char ch) noexcept {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+}
+
+// Finds the first unescaped `:` separating Make rule target(s) from prerequisites,
+// ignoring Windows drive-letter colons (e.g. `C:\...` or `C:/...`).
 [[nodiscard]] std::size_t find_unescaped_colon(std::string_view line) noexcept {
     std::size_t i = 0;
     while (i < line.size()) {
@@ -318,6 +329,15 @@ parse_meta_artifacts(std::string_view json_text) {
             continue;
         }
         if (line[i] == ':') {
+            const bool preceded_by_drive_letter =
+                i >= 1 && is_ascii_letter(line[i - 1]) &&
+                (i == 1 || line[i - 2] == ' ' || line[i - 2] == '\t');
+            const bool followed_by_sep =
+                (i + 1 < line.size()) && (line[i + 1] == '\\' || line[i + 1] == '/');
+            if (preceded_by_drive_letter && followed_by_sep) {
+                ++i;
+                continue;
+            }
             return i;
         }
         ++i;
@@ -412,6 +432,52 @@ std::vector<std::filesystem::path> parse_makefile_depfile(std::string_view depfi
         pos = nl + 1;
     }
 
+    return deps;
+}
+
+std::expected<std::vector<std::filesystem::path>, std::string>
+parse_msvc_depfile_json(std::string_view json_text) {
+    // Strip optional UTF-8 BOM if emitted by MSVC tooling.
+    if (json_text.size() >= 3 && static_cast<unsigned char>(json_text[0]) == 0xEF &&
+        static_cast<unsigned char>(json_text[1]) == 0xBB &&
+        static_cast<unsigned char>(json_text[2]) == 0xBF) {
+        json_text.remove_prefix(3);
+    }
+
+    auto parsed = argo::json::parse_json(json_text);
+    if (!parsed) {
+        return std::unexpected(std::format("invalid MSVC depfile JSON: {}", parsed.error()));
+    }
+    if (!parsed->is_object()) {
+        return std::unexpected("invalid MSVC depfile JSON: root must be an object");
+    }
+
+    const auto* data_v = parsed->find("Data");
+    if (data_v == nullptr || !data_v->is_object()) {
+        return std::unexpected("invalid MSVC depfile JSON: missing 'Data' object");
+    }
+
+    const auto* includes_v = data_v->find("Includes");
+    if (includes_v == nullptr || includes_v->is_null()) {
+        return std::vector<std::filesystem::path>{};
+    }
+    if (!includes_v->is_array()) {
+        return std::unexpected("invalid MSVC depfile JSON: 'Data.Includes' must be an array");
+    }
+
+    std::vector<std::filesystem::path> deps;
+    std::set<std::string> seen;
+    deps.reserve(includes_v->as_array()->size());
+    for (const auto& elem : *includes_v->as_array()) {
+        const auto* str = elem.as_string();
+        if (str == nullptr) {
+            return std::unexpected(
+                "invalid MSVC depfile JSON: 'Data.Includes' elements must be strings");
+        }
+        if (!str->empty() && seen.insert(*str).second) {
+            deps.emplace_back(*str);
+        }
+    }
     return deps;
 }
 

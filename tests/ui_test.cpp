@@ -142,5 +142,14 @@ int main() {
                    "Verbose prints detail lines");
     }
 
+    // 6. Console init & TTY detection smoke check (idempotent across platforms)
+    {
+        argo::ui::init_console();
+        argo::ui::init_console();
+        const bool tty = argo::ui::is_stderr_tty();
+        (void)tty;
+        ctx.expect(true, "init_console and is_stderr_tty execute cleanly");
+    }
+
     return ctx.summary();
 }

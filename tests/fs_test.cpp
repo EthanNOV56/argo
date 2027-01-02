@@ -1,3 +1,13 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 import std;
 import argo.test;
 import argo.fs;
@@ -183,6 +193,126 @@ int main() {
         const auto write_no_parent = argo::fs::write_text_file(root / "no_dir" / "f.txt", "x");
         ctx.expect(!write_no_parent.has_value(),
                    "write_text_file fails when parent directory does not exist");
+    }
+
+    // 10. write_text_file_atomic & commit_file_if_changed (Early-Cutoff mtime preservation)
+    {
+        const auto atomic_file = root / "atomic.txt";
+        ctx.expect(argo::fs::write_text_file_atomic(atomic_file, "v1").has_value(),
+                   "write_text_file_atomic creates new file");
+        ctx.expect_eq(argo::fs::read_text_file(atomic_file).value_or(""), std::string("v1"),
+                      "atomic file content matches v1");
+        ctx.expect(argo::fs::write_text_file_atomic(atomic_file, "v2-longer").has_value(),
+                   "write_text_file_atomic overwrites existing file");
+        ctx.expect_eq(argo::fs::read_text_file(atomic_file).value_or(""), std::string("v2-longer"),
+                      "atomic file content matches v2-longer");
+
+        const auto dst = root / "mod.ifc";
+        const auto tmp = root / "mod.ifc.tmp";
+        ctx.expect(argo::fs::write_text_file(tmp, "BMI-BYTES-1").has_value(), "write tmp 1");
+        const auto c1 = argo::fs::commit_file_if_changed(tmp, dst);
+        ctx.expect(c1.has_value() && *c1, "initial commit reports changed=true");
+        ctx.expect_eq(argo::fs::read_text_file(dst).value_or(""), std::string("BMI-BYTES-1"),
+                      "committed bytes match");
+
+        std::error_code ec;
+        const auto old_t =
+            std::filesystem::file_time_type::clock::now() - std::chrono::seconds(60);
+        std::filesystem::last_write_time(dst, old_t, ec);
+        const auto before_mtime = argo::fs::last_write_time(dst);
+
+        ctx.expect(argo::fs::write_text_file(tmp, "BMI-BYTES-1").has_value(), "write identical tmp");
+        const auto c2 = argo::fs::commit_file_if_changed(tmp, dst);
+        ctx.expect(c2.has_value() && !*c2, "identical commit reports changed=false");
+        const auto after_mtime = argo::fs::last_write_time(dst);
+        ctx.expect(before_mtime.has_value() && after_mtime.has_value() &&
+                       *before_mtime == *after_mtime,
+                   "identical commit preserves dst mtime");
+        ctx.expect(!argo::fs::exists(tmp).value_or(true), "identical commit removes tmp file");
+    }
+
+    // 11. install_executable (normal install, overwrite, and Windows locked-target `.old` dance)
+    {
+        const auto src_v1 = root / "bin_src_v1.bin";
+        const auto src_v2 = root / "bin_src_v2.bin";
+        const auto dst_bin = root / "bin" / "demo_tool.exe";
+        ctx.expect(argo::fs::write_text_file(src_v1, "BINARY-V1").has_value(), "write src_v1");
+        ctx.expect(argo::fs::write_text_file(src_v2, "BINARY-V2").has_value(), "write src_v2");
+
+        ctx.expect(argo::fs::install_executable(src_v1, dst_bin).has_value(),
+                   "install_executable creates parent dir and installs v1");
+        ctx.expect_eq(argo::fs::read_text_file(dst_bin).value_or(""), std::string("BINARY-V1"),
+                      "installed v1 content matches");
+
+#ifdef _WIN32
+        // Simulate a running `.exe` by opening dst_bin with READ + DELETE share (no WRITE share):
+        // direct overwrite fails with ERROR_SHARING_VIOLATION, while rename-to-.old succeeds!
+        HANDLE locked_handle = ::CreateFileW(
+            dst_bin.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        ctx.expect(locked_handle != INVALID_HANDLE_VALUE, "opened dst_bin with read+delete lock");
+        if (locked_handle != INVALID_HANDLE_VALUE) {
+            const auto upgrade = argo::fs::install_executable(src_v2, dst_bin);
+            ctx.expect(upgrade.has_value(),
+                       "install_executable replaces locked target via .old rename dance");
+            ::CloseHandle(locked_handle);
+            // Clean up any leftover .old now that handle is closed.
+            auto old_path = dst_bin;
+            old_path += ".old";
+            std::error_code rm_ec;
+            std::filesystem::remove(old_path, rm_ec);
+        }
+#else
+        ctx.expect(argo::fs::install_executable(src_v2, dst_bin).has_value(),
+                   "install_executable replaces existing binary");
+#endif
+        ctx.expect_eq(argo::fs::read_text_file(dst_bin).value_or(""), std::string("BINARY-V2"),
+                      "upgraded binary content matches v2");
+    }
+
+    // 12. TargetDirLock (same-thread reentrancy, move semantics, cross-thread exclusion)
+    {
+        const auto lock_dir = root / "TargetLockDir";
+        auto lock1 = argo::fs::acquire_target_lock(lock_dir);
+        ctx.expect(lock1.has_value() && lock1->is_locked(), "acquired initial TargetDirLock");
+
+        // Same-thread reentrant acquisition (including different case on Windows).
+#ifdef _WIN32
+        const auto alt_case_dir = root / "targetlockdir";
+        auto lock2 = argo::fs::acquire_target_lock(alt_case_dir);
+#else
+        auto lock2 = argo::fs::acquire_target_lock(lock_dir);
+#endif
+        ctx.expect(lock2.has_value() && lock2->is_locked(),
+                   "same-thread nested TargetDirLock acquisition is reentrant");
+
+        // Move semantics transfer ownership without prematurely unlocking.
+        argo::fs::TargetDirLock moved_lock = std::move(*lock2);
+        ctx.expect(moved_lock.is_locked() && !lock2->is_locked(),
+                   "TargetDirLock move transfers lock state");
+
+        // Another thread must block until all same-thread nested locks release.
+        std::atomic<bool> worker_acquired{false};
+        std::thread waiter([&]() {
+            auto wlock = argo::fs::acquire_target_lock(lock_dir);
+            if (wlock && wlock->is_locked()) {
+                worker_acquired.store(true, std::memory_order_release);
+            }
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        ctx.expect(!worker_acquired.load(std::memory_order_acquire),
+                   "concurrent thread waits while TargetDirLock is held");
+
+        moved_lock.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        ctx.expect(!worker_acquired.load(std::memory_order_acquire),
+                   "lock remains held until outer reentrant guard unlocks");
+
+        lock1->unlock();
+        waiter.join();
+        ctx.expect(worker_acquired.load(std::memory_order_acquire),
+                   "concurrent thread acquires TargetDirLock once released");
     }
 
     return ctx.summary();

@@ -63,18 +63,18 @@ class FileWatcher {
 };
 
 // Recursive Linux `inotify` watcher backed by `poll()` and a self-pipe.
-class InotifyWatcher final : public FileWatcher {
+class NativeFileWatcher final : public FileWatcher {
   public:
-    [[nodiscard]] static std::expected<InotifyWatcher, std::string>
+    [[nodiscard]] static std::expected<NativeFileWatcher, std::string>
     create(std::span<const std::filesystem::path> roots, WatchOptions opts = {});
 
-    ~InotifyWatcher() noexcept override;
+    ~NativeFileWatcher() noexcept override;
 
-    InotifyWatcher(const InotifyWatcher&) = delete;
-    InotifyWatcher& operator=(const InotifyWatcher&) = delete;
+    NativeFileWatcher(const NativeFileWatcher&) = delete;
+    NativeFileWatcher& operator=(const NativeFileWatcher&) = delete;
 
-    InotifyWatcher(InotifyWatcher&& other) noexcept;
-    InotifyWatcher& operator=(InotifyWatcher&& other) noexcept;
+    NativeFileWatcher(NativeFileWatcher&& other) noexcept;
+    NativeFileWatcher& operator=(NativeFileWatcher&& other) noexcept;
 
     [[nodiscard]] std::expected<std::vector<std::filesystem::path>, std::string>
     wait_for_batch() override;
@@ -84,8 +84,8 @@ class InotifyWatcher final : public FileWatcher {
     [[nodiscard]] std::size_t watched_dir_count() const noexcept;
 
   private:
-    InotifyWatcher(int inotify_fd, int wake_read_fd, int wake_write_fd,
-                   std::vector<std::filesystem::path> roots, WatchOptions opts) noexcept;
+    NativeFileWatcher(int inotify_fd, int wake_read_fd, int wake_write_fd,
+                      std::vector<std::filesystem::path> roots, WatchOptions opts) noexcept;
 
     void close_fds() noexcept;
 #if defined(__linux__) && !defined(ARGO_FORCE_POLL_WATCH)
@@ -120,6 +120,9 @@ class InotifyWatcher final : public FileWatcher {
     std::size_t watched_dirs_ = 0;
 #endif
 };
+
+// Backward-compatible alias until upper crates migrate to `NativeFileWatcher`.
+using InotifyWatcher = NativeFileWatcher;
 
 // Deterministic scripted watcher for unit tests without kernel I/O.
 class FakeFileWatcher final : public FileWatcher {
@@ -289,16 +292,17 @@ bool is_ignored_path(const std::filesystem::path& path, const WatchOptions& opts
     return false;
 }
 
-InotifyWatcher::InotifyWatcher(int inotify_fd, int wake_read_fd, int wake_write_fd,
-                               std::vector<std::filesystem::path> roots, WatchOptions opts) noexcept
+NativeFileWatcher::NativeFileWatcher(int inotify_fd, int wake_read_fd, int wake_write_fd,
+                                     std::vector<std::filesystem::path> roots,
+                                     WatchOptions opts) noexcept
     : inotify_fd_(inotify_fd), wake_read_fd_(wake_read_fd), wake_write_fd_(wake_write_fd),
       roots_(std::move(roots)), opts_(std::move(opts)) {}
 
-InotifyWatcher::~InotifyWatcher() noexcept {
+NativeFileWatcher::~NativeFileWatcher() noexcept {
     close_fds();
 }
 
-InotifyWatcher::InotifyWatcher(InotifyWatcher&& other) noexcept
+NativeFileWatcher::NativeFileWatcher(NativeFileWatcher&& other) noexcept
     : inotify_fd_(std::exchange(other.inotify_fd_, -1)),
       wake_read_fd_(std::exchange(other.wake_read_fd_, -1)),
       wake_write_fd_(std::exchange(other.wake_write_fd_, -1)), roots_(std::move(other.roots_)),
@@ -313,7 +317,7 @@ InotifyWatcher::InotifyWatcher(InotifyWatcher&& other) noexcept
 {
 }
 
-InotifyWatcher& InotifyWatcher::operator=(InotifyWatcher&& other) noexcept {
+NativeFileWatcher& NativeFileWatcher::operator=(NativeFileWatcher&& other) noexcept {
     if (this != &other) {
         close_fds();
         inotify_fd_ = std::exchange(other.inotify_fd_, -1);
@@ -333,7 +337,7 @@ InotifyWatcher& InotifyWatcher::operator=(InotifyWatcher&& other) noexcept {
     return *this;
 }
 
-void InotifyWatcher::close_fds() noexcept {
+void NativeFileWatcher::close_fds() noexcept {
     if (inotify_fd_ >= 0) {
         ::close(inotify_fd_);
         inotify_fd_ = -1;
@@ -348,8 +352,8 @@ void InotifyWatcher::close_fds() noexcept {
     }
 }
 
-std::expected<InotifyWatcher, std::string>
-InotifyWatcher::create(std::span<const std::filesystem::path> roots, WatchOptions opts) {
+std::expected<NativeFileWatcher, std::string>
+NativeFileWatcher::create(std::span<const std::filesystem::path> roots, WatchOptions opts) {
     if (roots.empty()) {
         return std::unexpected("watch requires at least one root path");
     }
@@ -400,8 +404,8 @@ InotifyWatcher::create(std::span<const std::filesystem::path> roots, WatchOption
         normalized_roots.push_back(std::move(norm));
     }
 
-    InotifyWatcher watcher(inotify_fd, wake_fds[0], wake_fds[1], std::move(normalized_roots),
-                           std::move(opts));
+    NativeFileWatcher watcher(inotify_fd, wake_fds[0], wake_fds[1], std::move(normalized_roots),
+                              std::move(opts));
 #if defined(__linux__) && !defined(ARGO_FORCE_POLL_WATCH)
     std::set<std::filesystem::path> dummy_batch;
     for (const auto& root : watcher.roots_) {
@@ -416,7 +420,7 @@ InotifyWatcher::create(std::span<const std::filesystem::path> roots, WatchOption
     return watcher;
 }
 
-std::size_t InotifyWatcher::watched_dir_count() const noexcept {
+std::size_t NativeFileWatcher::watched_dir_count() const noexcept {
 #if defined(__linux__) && !defined(ARGO_FORCE_POLL_WATCH)
     return wd_to_dir_.size();
 #else
@@ -424,7 +428,7 @@ std::size_t InotifyWatcher::watched_dir_count() const noexcept {
 #endif
 }
 
-void InotifyWatcher::request_stop() noexcept {
+void NativeFileWatcher::request_stop() noexcept {
     if (wake_write_fd_ >= 0) {
         const char byte = 1;
         const ssize_t rc = ::write(wake_write_fd_, &byte, 1);
@@ -434,7 +438,7 @@ void InotifyWatcher::request_stop() noexcept {
 
 #if defined(__linux__) && !defined(ARGO_FORCE_POLL_WATCH)
 
-void InotifyWatcher::remove_watch_wd(int wd) noexcept {
+void NativeFileWatcher::remove_watch_wd(int wd) noexcept {
     const auto it = wd_to_dir_.find(wd);
     if (it != wd_to_dir_.end()) {
         dir_to_wd_.erase(it->second);
@@ -442,8 +446,8 @@ void InotifyWatcher::remove_watch_wd(int wd) noexcept {
     }
 }
 
-void InotifyWatcher::rename_watched_subtree(const std::filesystem::path& old_prefix,
-                                            const std::filesystem::path& new_prefix) {
+void NativeFileWatcher::rename_watched_subtree(const std::filesystem::path& old_prefix,
+                                               const std::filesystem::path& new_prefix) {
     std::vector<std::pair<int, std::filesystem::path>> updates;
     for (const auto& [wd, dir] : wd_to_dir_) {
         if (path_has_prefix(dir, old_prefix)) {
@@ -466,8 +470,8 @@ void InotifyWatcher::rename_watched_subtree(const std::filesystem::path& old_pre
 }
 
 std::expected<void, std::string>
-InotifyWatcher::add_watch_tree(const std::filesystem::path& dir, bool emit_existing_files,
-                               std::set<std::filesystem::path>& batch) {
+NativeFileWatcher::add_watch_tree(const std::filesystem::path& dir, bool emit_existing_files,
+                                  std::set<std::filesystem::path>& batch) {
     std::vector<std::filesystem::path> stack;
     stack.push_back(dir);
 
@@ -546,7 +550,7 @@ InotifyWatcher::add_watch_tree(const std::filesystem::path& dir, bool emit_exist
 }
 
 std::expected<bool, std::string>
-InotifyWatcher::drain_inotify_events(std::set<std::filesystem::path>& batch) {
+NativeFileWatcher::drain_inotify_events(std::set<std::filesystem::path>& batch) {
     alignas(inotify_event) std::array<char, 16384> buf{};
     bool saw_relevant = false;
 
@@ -661,7 +665,7 @@ InotifyWatcher::drain_inotify_events(std::set<std::filesystem::path>& batch) {
     return saw_relevant;
 }
 
-std::expected<std::vector<std::filesystem::path>, std::string> InotifyWatcher::wait_for_batch() {
+std::expected<std::vector<std::filesystem::path>, std::string> NativeFileWatcher::wait_for_batch() {
     using Clock = std::chrono::steady_clock;
 
     std::set<std::filesystem::path> batch;
@@ -749,8 +753,8 @@ std::expected<std::vector<std::filesystem::path>, std::string> InotifyWatcher::w
 
 #else
 
-std::map<std::filesystem::path, InotifyWatcher::FileStamp>
-InotifyWatcher::scan_snapshot(std::size_t& dir_count) const {
+std::map<std::filesystem::path, NativeFileWatcher::FileStamp>
+NativeFileWatcher::scan_snapshot(std::size_t& dir_count) const {
     std::map<std::filesystem::path, FileStamp> snap;
     dir_count = 0;
 
@@ -802,7 +806,7 @@ InotifyWatcher::scan_snapshot(std::size_t& dir_count) const {
     return snap;
 }
 
-std::expected<std::vector<std::filesystem::path>, std::string> InotifyWatcher::wait_for_batch() {
+std::expected<std::vector<std::filesystem::path>, std::string> NativeFileWatcher::wait_for_batch() {
     using Clock = std::chrono::steady_clock;
 
     std::set<std::filesystem::path> batch;
@@ -915,7 +919,7 @@ void FakeFileWatcher::request_stop() noexcept {
 
 std::expected<std::vector<std::filesystem::path>, std::string>
 wait_for_changes(std::span<const std::filesystem::path> roots, const WatchOptions& opts) {
-    auto watcher = InotifyWatcher::create(roots, opts);
+    auto watcher = NativeFileWatcher::create(roots, opts);
     if (!watcher) {
         return std::unexpected(std::move(watcher.error()));
     }

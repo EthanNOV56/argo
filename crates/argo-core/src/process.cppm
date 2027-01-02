@@ -21,6 +21,14 @@ export namespace argo::process {
 // Quotes every argument with `shell_quote` and joins them with single spaces.
 [[nodiscard]] std::string join_shell_command(std::span<const std::string> args);
 
+// Quotes a single argument according to Windows `CommandLineToArgvW` / CRT argv rules.
+// Bare tokens without whitespace or quotes stay unquoted; embedded quotes and
+// trailing/preceding backslashes are escaped deterministically.
+[[nodiscard]] std::string win32_quote_arg(std::string_view arg);
+
+// Quotes every argument with `win32_quote_arg` and joins them with single spaces.
+[[nodiscard]] std::string join_win32_command(std::span<const std::string> args);
+
 // Parses a Linux-style CPU affinity list (e.g. "0", "0,2", "0-3", "0,2-5,7")
 // into a sorted, deduplicated vector of non-negative CPU indices.
 // Rejects empty or malformed specifications (e.g. "", "abc", "3-1", "-1").
@@ -42,8 +50,8 @@ struct CommandSpec {
     // for backward compatibility).
     bool capture_stderr_separately = false;
     // Optional Linux-style CPU affinity list (e.g. "0", "0,2", "0-3").
-    // When set, `PosixProcessRunner` pins the spawned child process to the
-    // requested CPU(s) on Linux via `sched_setaffinity`.
+    // When set, `NativeProcessRunner` pins the spawned child process to the
+    // requested CPU(s) via `sched_setaffinity` (Linux) or `SetProcessAffinityMask` (Windows).
     std::optional<std::string> cpu_affinity = std::nullopt;
 };
 
@@ -110,6 +118,49 @@ std::string shell_quote(std::string_view arg) {
 
 std::string join_shell_command(std::span<const std::string> args) {
     return args | std::views::transform(shell_quote) | std::views::join_with(' ') |
+           std::ranges::to<std::string>();
+}
+
+std::string win32_quote_arg(std::string_view arg) {
+    if (arg.empty()) {
+        return R"("")";
+    }
+    const bool needs_quotes = arg.find_first_of(" \t\n\v\"") != std::string_view::npos;
+    if (!needs_quotes) {
+        return std::string(arg);
+    }
+
+    std::string out;
+    out.reserve(arg.size() + 2);
+    out.push_back('"');
+    for (std::size_t i = 0; i < arg.size();) {
+        std::size_t num_backslashes = 0;
+        while (i < arg.size() && arg[i] == '\\') {
+            ++num_backslashes;
+            ++i;
+        }
+        if (i == arg.size()) {
+            // Double trailing backslashes so they do not escape the closing quote.
+            out.append(num_backslashes * 2, '\\');
+            break;
+        }
+        if (arg[i] == '"') {
+            // Double backslashes and escape the embedded quote itself.
+            out.append(num_backslashes * 2 + 1, '\\');
+            out.push_back('"');
+            ++i;
+        } else {
+            out.append(num_backslashes, '\\');
+            out.push_back(arg[i]);
+            ++i;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string join_win32_command(std::span<const std::string> args) {
+    return args | std::views::transform(win32_quote_arg) | std::views::join_with(' ') |
            std::ranges::to<std::string>();
 }
 
@@ -205,6 +256,31 @@ std::expected<ProcessResult, std::string> StdSystemRunner::run(const CommandSpec
         return std::unexpected("cannot execute empty command");
     }
 
+#ifdef _WIN32
+    std::string cmd_line;
+    if (spec.working_dir) {
+        cmd_line += std::format("cd /d {} && ", win32_quote_arg(spec.working_dir->string()));
+    }
+    for (const auto& [key, val] : spec.env_overrides) {
+        cmd_line += std::format("set \"{}={}\" && ", key, val);
+    }
+    cmd_line += join_win32_command(spec.args);
+
+    // `std::system` passes the command line to `cmd.exe /c ...`, which strips the
+    // outermost quotes when the string both starts and ends with `"`. Wrap the
+    // command in an extra pair of quotes if it starts with `"` so quoted executable
+    // paths and arguments are preserved intact.
+    if (!cmd_line.empty() && cmd_line.front() == '"') {
+        cmd_line = std::format("\"{}\"", cmd_line);
+    }
+
+    const int raw_status = std::system(cmd_line.c_str());
+    if (raw_status == -1) {
+        return std::unexpected(std::format("failed to launch command: {}", cmd_line));
+    }
+    // On Windows, CRT `std::system()` returns the child exit code directly.
+    return ProcessResult{raw_status, {}};
+#else
     std::string cmd_line;
     if (spec.working_dir) {
         cmd_line = std::format("cd {} && ", shell_quote(spec.working_dir->string()));
@@ -229,6 +305,7 @@ std::expected<ProcessResult, std::string> StdSystemRunner::run(const CommandSpec
     const int signal = raw_status & 0x7f;
     const int exit_code = (signal == 0) ? ((raw_status >> 8) & 0xff) : (128 + signal);
     return ProcessResult{exit_code, {}};
+#endif
 }
 
 } // namespace argo::process

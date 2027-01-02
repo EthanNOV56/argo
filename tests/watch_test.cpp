@@ -31,6 +31,10 @@ int main() {
                    "ignores *.tmp.*");
         ctx.expect(argo::watch::is_ignored_path("src/main.cpp.swp", defaults), "ignores *.swp");
         ctx.expect(argo::watch::is_ignored_path("src/main.cpp~", defaults), "ignores *~");
+#ifdef _WIN32
+        ctx.expect(argo::watch::is_ignored_path(R"(target\debug\app.exe)", defaults),
+                   "ignores backslash target path");
+#endif
         ctx.expect(!argo::watch::is_ignored_path("src/main.cpp", defaults),
                    "does not ignore src/main.cpp");
 
@@ -92,8 +96,8 @@ int main() {
             opts.timeout_ms = 3000;
 
             const std::array<std::filesystem::path, 1> roots = {tmp->path()};
-            auto watcher = argo::watch::InotifyWatcher::create(roots, opts);
-            ctx.expect(watcher.has_value(), "InotifyWatcher::create succeeded");
+            auto watcher = argo::watch::NativeFileWatcher::create(roots, opts);
+            ctx.expect(watcher.has_value(), "NativeFileWatcher::create succeeded");
             if (watcher) {
                 // target/ should have been pruned; only root + src should be watched.
                 ctx.expect_eq(watcher->watched_dir_count(), std::size_t{2},

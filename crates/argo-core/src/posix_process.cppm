@@ -18,13 +18,13 @@ module;
 extern "C" char** environ;
 #endif
 
-export module argo.process.posix;
+export module argo.process.native;
 
 import std;
 import argo.process;
 
 // ---------------------------------------------------------------------------
-// Public API (`argo.process.posix`)
+// Public API (`argo.process.native` — POSIX implementation)
 // Direct OS process runner using `posix_spawnp` + `pipe2(O_CLOEXEC)` + `poll`:
 // - Bypasses `/bin/sh -c` completely (faster & immune to shell injection).
 // - Applies `CommandSpec::env_overrides` via an isolated per-call `envp`
@@ -36,7 +36,7 @@ import argo.process;
 
 export namespace argo::process {
 
-class PosixProcessRunner final : public ProcessRunner {
+class NativeProcessRunner final : public ProcessRunner {
   public:
     [[nodiscard]] std::expected<ProcessResult, std::string> run(const CommandSpec& spec) override;
 };
@@ -208,7 +208,7 @@ void drain_nonblocking_pipe(FdGuard& guard, pollfd& pfd, std::string& target, in
 
 } // namespace
 
-std::expected<ProcessResult, std::string> PosixProcessRunner::run(const CommandSpec& spec) {
+std::expected<ProcessResult, std::string> NativeProcessRunner::run(const CommandSpec& spec) {
     if (spec.args.empty()) {
         return std::unexpected("cannot execute empty command");
     }

@@ -1,10 +1,20 @@
 module;
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/file.h>
 #include <unistd.h>
+#endif
 
 export module argo.fs;
 
@@ -144,6 +154,97 @@ acquire_target_lock(const std::filesystem::path& target_dir);
 // ---------------------------------------------------------------------------
 
 namespace argo::fs {
+
+namespace {
+
+[[nodiscard]] std::error_code rename_replace(const std::filesystem::path& src,
+                                             const std::filesystem::path& dst) noexcept {
+#ifdef _WIN32
+    constexpr int kMaxAttempts = 10;
+    DWORD last_err = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        if (::MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0) {
+            return {};
+        }
+        last_err = ::GetLastError();
+        if (last_err != ERROR_SHARING_VIOLATION && last_err != ERROR_ACCESS_DENIED &&
+            last_err != ERROR_LOCK_VIOLATION) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10 * (attempt + 1)));
+    }
+    return std::error_code(static_cast<int>(last_err), std::system_category());
+#else
+    std::error_code ec;
+    std::filesystem::rename(src, dst, ec);
+    return ec;
+#endif
+}
+
+#ifdef _WIN32
+[[nodiscard]] std::string wide_to_utf8(std::wstring_view ws) {
+    if (ws.empty()) {
+        return {};
+    }
+    const int needed = ::WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()),
+                                             nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    const int written = ::WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()),
+                                              out.data(), needed, nullptr, nullptr);
+    if (written <= 0) {
+        return {};
+    }
+    return out;
+}
+
+[[nodiscard]] std::string normalize_lock_key_win32(const std::filesystem::path& lock_path) {
+    const std::wstring raw = lock_path.wstring();
+    if (raw.empty()) {
+        return {};
+    }
+    const int needed = ::LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, raw.data(),
+                                       static_cast<int>(raw.size()), nullptr, 0, nullptr, nullptr,
+                                       0);
+    if (needed <= 0) {
+        return wide_to_utf8(raw);
+    }
+    std::wstring lowered(static_cast<std::size_t>(needed), L'\0');
+    if (::LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, raw.data(),
+                        static_cast<int>(raw.size()), lowered.data(), needed, nullptr, nullptr,
+                        0) <= 0) {
+        return wide_to_utf8(raw);
+    }
+    return wide_to_utf8(lowered);
+}
+
+[[nodiscard]] std::string format_win32_error(DWORD code) {
+    LPWSTR msg_buf = nullptr;
+    const DWORD flags =
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS;
+    const DWORD len = ::FormatMessageW(flags, nullptr, code, 0, reinterpret_cast<LPWSTR>(&msg_buf),
+                                       0, nullptr);
+    std::string text;
+    if (len > 0 && msg_buf != nullptr) {
+        std::wstring_view ws(msg_buf, len);
+        while (!ws.empty() && (ws.back() == L'\r' || ws.back() == L'\n' || ws.back() == L' ')) {
+            ws.remove_suffix(1);
+        }
+        text = wide_to_utf8(ws);
+    }
+    if (msg_buf != nullptr) {
+        ::LocalFree(msg_buf);
+    }
+    if (text.empty()) {
+        return std::format("Win32 error {}", code);
+    }
+    return std::format("{} (error {})", text, code);
+}
+#endif
+
+} // namespace
 
 std::expected<bool, std::string> exists(const std::filesystem::path& path) {
     std::error_code ec;
@@ -304,8 +405,7 @@ std::expected<void, std::string> write_text_file_atomic(const std::filesystem::p
     if (auto w = argo::fs::write_text_file(tmp_path, content); !w) {
         return std::unexpected(w.error());
     }
-    std::error_code ec;
-    std::filesystem::rename(tmp_path, path, ec);
+    const std::error_code ec = rename_replace(tmp_path, path);
     if (ec) {
         std::error_code rm_ec;
         std::filesystem::remove(tmp_path, rm_ec);
@@ -366,12 +466,12 @@ std::expected<bool, std::string> commit_file_if_changed(const std::filesystem::p
         std::filesystem::remove(tmp_path, ec);
         return false;
     }
-    std::filesystem::rename(tmp_path, dst_path, ec);
-    if (ec) {
+    const std::error_code ren_ec = rename_replace(tmp_path, dst_path);
+    if (ren_ec) {
         std::error_code rm_ec;
         std::filesystem::remove(tmp_path, rm_ec);
         return std::unexpected(
-            std::format("failed to commit '{}': {}", dst_path.string(), ec.message()));
+            std::format("failed to commit '{}': {}", dst_path.string(), ren_ec.message()));
     }
     return true;
 }
@@ -393,6 +493,62 @@ std::expected<void, std::string> install_executable(const std::filesystem::path&
                                            dst.string(), ec.message()));
     }
 
+#ifdef _WIN32
+    auto old_dst = dst;
+    old_dst += ".old";
+    // Best-effort cleanup of any stale `.old` binary left by a prior self-upgrade.
+    {
+        std::error_code clean_ec;
+        std::filesystem::remove(old_dst, clean_ec);
+    }
+
+    // Try direct replacement first; if `dst` is currently executing, Windows blocks
+    // direct overwrite with ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION, but allows
+    // renaming the running image aside to `.old` before moving the new binary into place.
+    if (::MoveFileExW(tmp_dst.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING) != 0) {
+        return {};
+    }
+    const DWORD first_err = ::GetLastError();
+    if (first_err == ERROR_ACCESS_DENIED || first_err == ERROR_SHARING_VIOLATION) {
+        std::filesystem::path backup_dst = old_dst;
+        if (::MoveFileExW(dst.c_str(), backup_dst.c_str(), MOVEFILE_REPLACE_EXISTING) == 0) {
+            static std::atomic<std::uint64_t> old_seq{0};
+            backup_dst = dst;
+            backup_dst += std::format(".old.{}", old_seq.fetch_add(1, std::memory_order_relaxed));
+            if (::MoveFileExW(dst.c_str(), backup_dst.c_str(), MOVEFILE_REPLACE_EXISTING) == 0) {
+                const DWORD move_err = ::GetLastError();
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_dst, rm_ec);
+                return std::unexpected(
+                    std::format("failed to stage running executable '{}' aside: {}", dst.string(),
+                                format_win32_error(move_err)));
+            }
+        }
+        const std::error_code swap_ec = rename_replace(tmp_dst, dst);
+        if (swap_ec) {
+            // Roll back original executable if moving the replacement in failed.
+            (void)::MoveFileExW(backup_dst.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_dst, rm_ec);
+            return std::unexpected(
+                std::format("failed to install '{}': {}", dst.string(), swap_ec.message()));
+        }
+        // Best-effort removal of backup `.old` (expected to stay if still executing).
+        std::error_code rm_old_ec;
+        std::filesystem::remove(backup_dst, rm_old_ec);
+        return {};
+    }
+
+    // Retry transient sharing violations if not a running-exe swap case.
+    const std::error_code retry_ec = rename_replace(tmp_dst, dst);
+    if (retry_ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_dst, rm_ec);
+        return std::unexpected(
+            std::format("failed to install '{}': {}", dst.string(), retry_ec.message()));
+    }
+    return {};
+#else
     constexpr auto kExecPerms =
         std::filesystem::perms::owner_all | std::filesystem::perms::group_read |
         std::filesystem::perms::group_exec | std::filesystem::perms::others_read |
@@ -412,12 +568,17 @@ std::expected<void, std::string> install_executable(const std::filesystem::path&
             std::format("failed to install '{}': {}", dst.string(), ec.message()));
     }
     return {};
+#endif
 }
 
 namespace {
 
 struct TargetLockEntry {
+#ifdef _WIN32
+    HANDLE handle = INVALID_HANDLE_VALUE;
+#else
     int fd = -1;
+#endif
     std::thread::id owner = {};
     std::size_t refcount = 0;
 };
@@ -439,7 +600,11 @@ void TargetDirLock::unlock() noexcept {
     if (key_.empty()) {
         return;
     }
+#ifdef _WIN32
+    HANDLE handle_to_close = INVALID_HANDLE_VALUE;
+#else
     int fd_to_close = -1;
+#endif
     auto& reg = target_lock_registry();
     {
         std::scoped_lock lock(reg.mtx);
@@ -447,16 +612,28 @@ void TargetDirLock::unlock() noexcept {
             if (it->second.refcount > 1) {
                 --it->second.refcount;
             } else {
+#ifdef _WIN32
+                handle_to_close = it->second.handle;
+#else
                 fd_to_close = it->second.fd;
+#endif
                 reg.entries.erase(it);
                 reg.cv.notify_all();
             }
         }
     }
+#ifdef _WIN32
+    if (handle_to_close != INVALID_HANDLE_VALUE && handle_to_close != nullptr) {
+        OVERLAPPED ov{};
+        (void)::UnlockFileEx(handle_to_close, 0, MAXDWORD, MAXDWORD, &ov);
+        (void)::CloseHandle(handle_to_close);
+    }
+#else
     if (fd_to_close >= 0) {
         (void)::flock(fd_to_close, LOCK_UN);
         (void)::close(fd_to_close);
     }
+#endif
     key_.clear();
 }
 
@@ -472,7 +649,11 @@ acquire_target_lock(const std::filesystem::path& target_dir) {
         canon_dir = target_dir.lexically_normal();
     }
     const auto lock_path = canon_dir / ".argo-lock";
+#ifdef _WIN32
+    const std::string key = normalize_lock_key_win32(lock_path);
+#else
     const std::string key = lock_path.string();
+#endif
     const auto self_tid = std::this_thread::get_id();
 
     auto& reg = target_lock_registry();
@@ -486,7 +667,12 @@ acquire_target_lock(const std::filesystem::path& target_dir) {
             ++it->second.refcount;
             return TargetDirLock(key);
         }
+#ifdef _WIN32
+        reg.entries.emplace(
+            key, TargetLockEntry{.handle = INVALID_HANDLE_VALUE, .owner = self_tid, .refcount = 1});
+#else
         reg.entries.emplace(key, TargetLockEntry{.fd = -1, .owner = self_tid, .refcount = 1});
+#endif
     }
 
     auto rollback_entry = [&]() {
@@ -495,6 +681,42 @@ acquire_target_lock(const std::filesystem::path& target_dir) {
         reg.cv.notify_all();
     };
 
+#ifdef _WIN32
+    const HANDLE h = ::CreateFileW(
+        lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = ::GetLastError();
+        rollback_entry();
+        return std::unexpected(std::format("failed to open target lockfile '{}': {}",
+                                           lock_path.string(), format_win32_error(err)));
+    }
+
+    OVERLAPPED ov{};
+    BOOL locked = ::LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD,
+                               MAXDWORD, &ov);
+    if (locked == 0) {
+        const DWORD first_err = ::GetLastError();
+        if (first_err == ERROR_LOCK_VIOLATION) {
+            ov = OVERLAPPED{};
+            locked = ::LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &ov);
+        }
+    }
+    if (locked == 0) {
+        const DWORD err = ::GetLastError();
+        (void)::CloseHandle(h);
+        rollback_entry();
+        return std::unexpected(std::format("failed to lock target lockfile '{}': {}",
+                                           lock_path.string(), format_win32_error(err)));
+    }
+
+    {
+        std::scoped_lock lock(reg.mtx);
+        reg.entries.at(key).handle = h;
+    }
+    return TargetDirLock(key);
+#else
     const int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
     if (fd < 0) {
         const int err = errno;
@@ -527,6 +749,7 @@ acquire_target_lock(const std::filesystem::path& target_dir) {
         reg.entries.at(key).fd = fd;
     }
     return TargetDirLock(key);
+#endif
 }
 
 } // namespace argo::fs

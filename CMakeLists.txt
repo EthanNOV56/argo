@@ -1,14 +1,21 @@
-cmake_minimum_required(VERSION 4.2)
+cmake_minimum_required(VERSION 4.1)
 
 # Must be set BEFORE project() so CMake compiles the `std` module BMI
-# with the exact same -std=c++23 flags as our own targets.
-set(CMAKE_EXPERIMENTAL_CXX_IMPORT_STD "d0edc3af-4c50-42ea-a356-e2862fe7a444")
+# with the exact same C++23 flags as our own targets.
+if(NOT DEFINED CMAKE_EXPERIMENTAL_CXX_IMPORT_STD)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.3.0")
+        set(CMAKE_EXPERIMENTAL_CXX_IMPORT_STD "451f2fe2-a8a2-47c3-bc32-94786d8fc91b")
+    else()
+        # CMake 4.1.x - 4.2.x (verified against VS 18 bundled CMake 4.1.1)
+        set(CMAKE_EXPERIMENTAL_CXX_IMPORT_STD "d0edc3af-4c50-42ea-a356-e2862fe7a444")
+    endif()
+endif()
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_MODULE_STD 1)
 
-if(NOT DEFINED CMAKE_CXX_STDLIB_MODULES_JSON)
+if(NOT WIN32 AND NOT DEFINED CMAKE_CXX_STDLIB_MODULES_JSON)
     foreach(_argo_mod_json
         "/usr/lib/llvm-22/lib/libc++.modules.json"
         "/usr/lib/llvm-21/lib/libc++.modules.json"
@@ -31,24 +38,106 @@ project(argo VERSION 0.1.0 LANGUAGES CXX)
 
 option(ARGO_BUILD_FUZZERS "Build libFuzzer fuzz targets with -fsanitize=fuzzer,address,undefined" OFF)
 option(ARGO_STATIC_LIBCXX "Statically link libc++ and libc++abi into the argo executable" OFF)
-set(ARGO_SANITIZER "" CACHE STRING "Optional sanitizer override: tsan or msan (disables default Debug ASan+UBSan)")
+set(ARGO_SANITIZER "" CACHE STRING "Optional sanitizer override: asan, tsan, or msan (disables default Debug ASan+UBSan on non-Windows)")
 
 set(_argo_default_asan OFF)
-if(NOT ARGO_BUILD_FUZZERS AND ARGO_SANITIZER STREQUAL "")
+if(NOT WIN32 AND NOT ARGO_BUILD_FUZZERS AND ARGO_SANITIZER STREQUAL "")
     set(_argo_default_asan ON)
+endif()
+
+# Distinguish MSVC CLI frontend (`cl.exe` / `clang-cl.exe`) from GNU-style
+# Clang on Windows (`clang++.exe` sets `MSVC=TRUE` via `CMAKE_CXX_SIMULATE_ID`
+# even though `CMAKE_CXX_COMPILER_FRONTEND_VARIANT` is `GNU`).
+set(_argo_msvc_frontend OFF)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set(_argo_msvc_frontend ON)
+endif()
+
+# MSVC /fsanitize=address is incompatible with /RTC1 (CMake's default Debug flag).
+if(_argo_msvc_frontend AND ARGO_SANITIZER STREQUAL "asan")
+    foreach(_flag_var CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELWITHDEBINFO)
+        if(DEFINED ${_flag_var})
+            string(REGEX REPLACE "[/-]RTC[1csu]+" "" ${_flag_var} "${${_flag_var}}")
+        endif()
+    endforeach()
+endif()
+
+# Apply UTF-8 and CRT warning suppression to CMAKE_CXX_FLAGS on MSVC frontend so
+# CMake's synthesized `__cmake_cxx23` (`std.ixx`) target compiles with the exact
+# same environment as Argo targets (avoiding C5050 and C4996 on `std::getenv`).
+if(_argo_msvc_frontend)
+    if(NOT CMAKE_CXX_FLAGS MATCHES "(^| )[/-]utf-8( |$)")
+        string(APPEND CMAKE_CXX_FLAGS " /utf-8")
+    endif()
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+    if(ARGO_SANITIZER STREQUAL "asan" AND NOT CMAKE_CXX_FLAGS MATCHES "(^| )[/-]fsanitize=address( |$)")
+        string(APPEND CMAKE_CXX_FLAGS " /fsanitize=address")
+    endif()
+endif()
+
+# CMake 4.1's built-in `Clang-CXX-CXXImportStd.cmake` only supports libc++/libstdc++.
+# On Windows with Clang (MSVC ABI / MSVC STL), synthesize a fallback `std` module
+# target from MSVC's `std.ixx` when CMake does not report C++23 `import std;` support.
+set(_argo_win_clang_std_fallback OFF)
+if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT ("23" IN_LIST CMAKE_CXX_COMPILER_IMPORT_STD))
+    set(CMAKE_CXX_MODULE_STD 0)
+    find_file(_argo_msvc_std_ixx
+        NAMES std.ixx
+        HINTS "$ENV{VCToolsInstallDir}/modules"
+        PATHS "$ENV{INCLUDE}"
+        PATH_SUFFIXES "../modules"
+        REQUIRED
+    )
+    get_filename_component(_argo_msvc_std_dir "${_argo_msvc_std_ixx}" DIRECTORY)
+    add_library(argo_msvc_std_module STATIC)
+    target_sources(argo_msvc_std_module
+        PUBLIC FILE_SET CXX_MODULES
+        BASE_DIRS "${_argo_msvc_std_dir}"
+        FILES "${_argo_msvc_std_ixx}"
+    )
+    set_target_properties(argo_msvc_std_module PROPERTIES CXX_MODULE_STD 0)
+    target_compile_features(argo_msvc_std_module PUBLIC cxx_std_23)
+    target_compile_definitions(argo_msvc_std_module PRIVATE _CRT_SECURE_NO_WARNINGS)
+    if(_argo_msvc_frontend)
+        target_compile_options(argo_msvc_std_module PRIVATE
+            /Wno-reserved-module-identifier /Wno-include-angled-in-module-purview
+        )
+    else()
+        target_compile_options(argo_msvc_std_module PRIVATE
+            -Wno-reserved-module-identifier -Wno-include-angled-in-module-purview
+            -Wno-deprecated-declarations
+        )
+    endif()
+    set(_argo_win_clang_std_fallback ON)
 endif()
 
 # Shared compiler & linker flags (INTERFACE library = no compiled code of its own)
 add_library(argo_options INTERFACE)
-target_compile_options(argo_options INTERFACE
-    -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror=return-type -Wdeprecated-copy-dtor
-    $<$<AND:$<CONFIG:Debug>,$<BOOL:${_argo_default_asan}>>:-fsanitize=address,undefined -fno-omit-frame-pointer>
-    $<$<BOOL:${ARGO_BUILD_FUZZERS}>:-fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer>
-)
-target_link_options(argo_options INTERFACE
-    $<$<AND:$<CONFIG:Debug>,$<BOOL:${_argo_default_asan}>>:-fsanitize=address,undefined>
-    $<$<BOOL:${ARGO_BUILD_FUZZERS}>:-fsanitize=address,undefined>
-)
+if(_argo_win_clang_std_fallback)
+    target_link_libraries(argo_options INTERFACE argo_msvc_std_module)
+endif()
+if(_argo_msvc_frontend)
+    target_compile_options(argo_options INTERFACE
+        /W4 /permissive- /utf-8 /EHsc /bigobj
+        /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /DWIN32_LEAN_AND_MEAN
+    )
+    if(ARGO_SANITIZER STREQUAL "asan")
+        target_link_options(argo_options INTERFACE /INCREMENTAL:NO)
+    endif()
+else()
+    target_compile_options(argo_options INTERFACE
+        -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror=return-type -Wdeprecated-copy-dtor
+        $<$<BOOL:${WIN32}>:-D_CRT_SECURE_NO_WARNINGS -DNOMINMAX -DWIN32_LEAN_AND_MEAN>
+        $<$<AND:$<CONFIG:Debug>,$<BOOL:${_argo_default_asan}>>:-fsanitize=address,undefined -fno-omit-frame-pointer>
+        $<$<AND:$<BOOL:${WIN32}>,$<STREQUAL:${ARGO_SANITIZER},asan>>:-fsanitize=address -fno-omit-frame-pointer>
+        $<$<BOOL:${ARGO_BUILD_FUZZERS}>:-fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer>
+    )
+    target_link_options(argo_options INTERFACE
+        $<$<AND:$<CONFIG:Debug>,$<BOOL:${_argo_default_asan}>>:-fsanitize=address,undefined>
+        $<$<AND:$<BOOL:${WIN32}>,$<STREQUAL:${ARGO_SANITIZER},asan>>:-fsanitize=address>
+        $<$<BOOL:${ARGO_BUILD_FUZZERS}>:-fsanitize=address,undefined>
+    )
+endif()
 
 # ---------------------------------------------------------------------------
 # Layered 8-crate C++23 module libraries (mirrors the strict acyclic Argo
@@ -56,6 +145,18 @@ target_link_options(argo_options INTERFACE
 # ---------------------------------------------------------------------------
 
 # Layer 0: argo-core (domain-agnostic OS, DAG, pool, CAS, SHA-256, JSON, UI)
+if(WIN32)
+    set(ARGO_CORE_PLATFORM_MODULES
+        crates/argo-core/src/win32_process.cppm
+        crates/argo-core/src/win32_watch.cppm
+    )
+else()
+    set(ARGO_CORE_PLATFORM_MODULES
+        crates/argo-core/src/posix_process.cppm
+        crates/argo-core/src/posix_watch.cppm
+    )
+endif()
+
 add_library(argo_mod_core STATIC)
 target_sources(argo_mod_core
     PUBLIC FILE_SET CXX_MODULES FILES
@@ -63,8 +164,8 @@ target_sources(argo_mod_core
         crates/argo-core/src/graph.cppm
         crates/argo-core/src/pool.cppm
         crates/argo-core/src/process.cppm
-        crates/argo-core/src/posix_process.cppm
-        crates/argo-core/src/posix_watch.cppm
+        ${ARGO_CORE_PLATFORM_MODULES}
+        crates/argo-core/src/process_posix_compat.cppm
         crates/argo-core/src/cas.cppm
         crates/argo-core/src/sha256.cppm
         crates/argo-core/src/json.cppm

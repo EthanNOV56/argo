@@ -13,6 +13,7 @@ using argo::cas::CasDepInput;
 using argo::cas::CasStore;
 using argo::cas::compute_cas_key;
 using argo::cas::parse_makefile_depfile;
+using argo::cas::parse_msvc_depfile_json;
 
 void test_makefile_depfile_parser(argo::test::Context& ctx) {
     // 1. Line continuations (\n and \r\n), escaped spaces, escaped #, :, $$
@@ -41,6 +42,83 @@ void test_makefile_depfile_parser(argo::test::Context& ctx) {
     ctx.expect(parse_makefile_depfile("").empty(), "empty depfile yields empty deps");
     ctx.expect(parse_makefile_depfile("# only comment\nno_colon_here\n").empty(),
                "depfile without colon yields empty deps");
+
+    // 3. Windows drive-letter paths (both backslash and forward-slash) on LHS & RHS
+    const std::string win_depfile =
+        "C:\\proj\\target\\main.obj: C:\\proj\\src\\main.cpp \\\r\n"
+        "  C:\\Program\\ Files\\SDK\\inc\\win.h \\\r\n"
+        "  D:/libs/foo/bar.hpp\r\n"
+        "C:/proj/target/other.obj D:\\proj\\target\\two.obj: C:/proj/src/other.cpp\n";
+    const auto win_parsed = parse_makefile_depfile(win_depfile);
+    const std::vector<std::string> win_expected = {
+        R"(C:\proj\src\main.cpp)",
+        R"(C:\Program Files\SDK\inc\win.h)",
+        "D:/libs/foo/bar.hpp",
+        "C:/proj/src/other.cpp",
+    };
+    ctx.expect_eq(win_parsed.size(), win_expected.size(),
+                  "Windows drive-letter depfile parsed count");
+    for (std::size_t i = 0; i < std::min(win_parsed.size(), win_expected.size()); ++i) {
+        ctx.expect_eq(win_parsed[i].string(), win_expected[i],
+                      "Windows drive-letter depfile entry matches");
+    }
+
+    // Single-letter Unix target still works cleanly (`a: b.h`)
+    const auto single_letter = parse_makefile_depfile("a: b.h c.h\n");
+    ctx.expect_eq(single_letter.size(), std::size_t{2},
+                  "single-letter target name followed by colon+space still parses");
+}
+
+void test_msvc_depfile_json_parser(argo::test::Context& ctx) {
+    // 1. Standard MSVC `/sourceDependencies` JSON with duplicates & escaped backslashes
+    const std::string msvc_json =
+        "\xEF\xBB\xBF"
+        R"({
+            "Version": "1.2",
+            "Data": {
+                "Source": "c:\\proj\\src\\main.cpp",
+                "ProvidedModule": "",
+                "Includes": [
+                    "c:\\proj\\include\\alpha.h",
+                    "c:\\program files\\sdk\\win.h",
+                    "c:\\proj\\include\\alpha.h"
+                ],
+                "ImportedModules": [],
+                "ImportedHeaderUnits": []
+            }
+        })";
+
+    const auto parsed = parse_msvc_depfile_json(msvc_json);
+    ctx.expect(parsed.has_value(), "parse_msvc_depfile_json parses valid MSVC JSON with BOM");
+    if (parsed) {
+        ctx.expect_eq(parsed->size(), std::size_t{2},
+                      "MSVC JSON depfile deduplicates repeated includes");
+        if (parsed->size() == 2) {
+            ctx.expect_eq((*parsed)[0].string(), std::string(R"(c:\proj\include\alpha.h)"),
+                          "MSVC JSON include[0]");
+            ctx.expect_eq((*parsed)[1].string(), std::string(R"(c:\program files\sdk\win.h)"),
+                          "MSVC JSON include[1]");
+        }
+    }
+
+    // 2. Valid empty Includes array and omitted Includes key
+    const auto empty_arr = parse_msvc_depfile_json(R"({"Version":"1.2","Data":{"Includes":[]}})");
+    ctx.expect(empty_arr.has_value() && empty_arr->empty(),
+               "MSVC JSON with empty Includes array succeeds");
+
+    const auto omitted = parse_msvc_depfile_json(R"({"Version":"1.2","Data":{}})");
+    ctx.expect(omitted.has_value() && omitted->empty(),
+               "MSVC JSON with omitted Includes key succeeds");
+
+    // 3. Invalid JSON and schema errors return std::unexpected
+    ctx.expect(!parse_msvc_depfile_json("{truncated").has_value(),
+               "truncated MSVC JSON returns error");
+    ctx.expect(!parse_msvc_depfile_json(R"({"Version":"1.2"})").has_value(),
+               "missing Data object returns error");
+    ctx.expect(!parse_msvc_depfile_json(R"({"Data":{"Includes":"not-an-array"}})").has_value(),
+               "non-array Includes returns error");
+    ctx.expect(!parse_msvc_depfile_json(R"({"Data":{"Includes":[123]}})") .has_value(),
+               "non-string element in Includes returns error");
 }
 
 void test_deterministic_action_key_sensitivity(argo::test::Context& ctx) {
@@ -197,6 +275,21 @@ void test_store_restore_and_corruption_resilience(argo::test::Context& ctx) {
     ctx.expect(recorded_mtime.has_value() && after_mtime.has_value() &&
                    *after_mtime == *recorded_mtime,
                "restoring byte-identical BMI preserves mtime (Early-Cutoff)");
+
+    // Also verify MSVC `.ifc` role receives Early-Cutoff BMI mtime preservation.
+    const auto ifc_path = out_dir / "demo.ifc";
+    ctx.expect(argo::fs::write_text_file(ifc_path, "FAKE-MSVC-IFC-PAYLOAD").has_value(),
+               "write ifc");
+    const std::string ifc_key = argo::sha256::sha256_hex("action-key-ifc");
+    const std::array<CasArtifact, 1> ifc_arts = {CasArtifact{"ifc", ifc_path}};
+    ctx.expect(store.store(ifc_key, ifc_arts).has_value(), "store ifc artifact");
+    std::filesystem::last_write_time(ifc_path, old_mtime, ec);
+    const auto ifc_before = argo::fs::last_write_time(ifc_path);
+    const auto ifc_hit = store.try_restore(ifc_key, ifc_arts);
+    const auto ifc_after = argo::fs::last_write_time(ifc_path);
+    ctx.expect(ifc_hit.has_value() && *ifc_hit && ifc_before.has_value() &&
+                   ifc_after.has_value() && *ifc_before == *ifc_after,
+               "restoring byte-identical MSVC 'ifc' role preserves mtime (Early-Cutoff)");
 
     // 3. Adversarial: corrupted blob on disk -> graceful miss (false, NOT error)
     // and existing output file MUST remain untouched!
@@ -427,6 +520,7 @@ void test_concurrent_store_restore_and_eviction(argo::test::Context& ctx) {
 int main() {
     argo::test::Context ctx;
     test_makefile_depfile_parser(ctx);
+    test_msvc_depfile_json_parser(ctx);
     test_deterministic_action_key_sensitivity(ctx);
     test_store_restore_and_corruption_resilience(ctx);
     test_lru_eviction_80_percent_watermark(ctx);
