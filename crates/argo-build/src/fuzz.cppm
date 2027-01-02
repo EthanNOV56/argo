@@ -166,12 +166,21 @@ build_fuzz_compile_options(const argo::toolchain::CompileOptions& base,
     append_unique(opts.flags, "-fno-omit-frame-pointer");
     append_unique(opts.link_flags, "-fsanitize=fuzzer,address,undefined");
 
-#ifndef __APPLE__
+    if (stdlib_name == "msvc-stl") {
+        // LLVM's Windows `clang_rt.fuzzer-x86_64.lib` is built with the static
+        // release CRT (`MT_StaticRelease` -> `-fms-runtime-lib=static` / `/MT`),
+        // and MSVC STL's `std.ixx` references `stl_asan.lib` under ASan which is
+        // not shipped in standalone LLVM runtimes.
+        opts.profile = argo::toolchain::BuildProfile::Release;
+        opts.crt = "static";
+        append_unique(opts.link_flags, "-Wl,/nodefaultlib:stl_asan");
+        return opts;
+    }
+
+#if !defined(__APPLE__) && !defined(_WIN32)
     if (stdlib_name == "libc++") {
         append_unique(opts.link_flags, "-Wl,-lstdc++");
     }
-#else
-    (void)stdlib_name;
 #endif
     return opts;
 }
@@ -180,15 +189,23 @@ std::expected<FuzzRunResult, std::string>
 fuzz_project(const std::filesystem::path& project_dir, std::string_view target_name,
              const FuzzOptions& fopts, const argo::toolchain::Toolchain& toolchain,
              argo::process::ProcessRunner& runner, std::size_t jobs, const BuildExecOptions& exec) {
+    if (toolchain.toolchain_id() == "msvc" || toolchain.toolchain_id() == "clang-cl") {
+        return std::unexpected(std::format(
+            "argo fuzz requires the GNU-driver Clang/LLVM toolchain with libFuzzer (not supported "
+            "by '{}'; pass '--toolchain clang')",
+            toolchain.toolchain_id()));
+    }
     if (toolchain.module_extension() != ".pcm") {
         return std::unexpected(
             "argo fuzz requires the Clang toolchain (libFuzzer is not supported by GCC)");
     }
 
-    const auto manifest = argo::manifest::load_manifest(project_dir);
+    auto manifest = argo::manifest::load_manifest(project_dir);
     if (!manifest) {
         return std::unexpected(manifest.error());
     }
+    argo::manifest::resolve_target_overrides(
+        *manifest, argo::manifest::host_target_context(toolchain.toolchain_id()));
 
     const auto targets = discover_fuzz_targets(project_dir);
     if (!targets) {
@@ -216,7 +233,8 @@ fuzz_project(const std::filesystem::path& project_dir, std::string_view target_n
     const auto base_opts =
         exec.compile_opts_override
             ? *exec.compile_opts_override
-            : resolve_compile_options(*manifest, argo::toolchain::BuildProfile::Debug, project_dir);
+            : resolve_compile_options(*manifest, argo::toolchain::BuildProfile::Debug, project_dir,
+                                      toolchain.toolchain_id(), toolchain.uses_msvc_flags());
 
     BuildExecOptions fuzz_exec = exec;
     fuzz_exec.include_binaries = false;
@@ -284,8 +302,10 @@ fuzz_project(const std::filesystem::path& project_dir, std::string_view target_n
         return std::unexpected(r.error());
     }
 
-    const auto obj_path = fuzz_obj_dir / (selected->name + ".o");
-    const auto exe_path = fuzz_pkg_dir / selected->name;
+    const auto obj_path =
+        fuzz_obj_dir / (selected->name + std::string(toolchain.object_extension()));
+    const auto exe_path =
+        fuzz_pkg_dir / (selected->name + std::string(toolchain.exe_extension()));
     const auto fuzz_compile_opts = with_target_include_dirs(built->effective_opts, project_dir);
 
     const std::string harness_fp = toolchain.fingerprint(fuzz_compile_opts);
@@ -299,8 +319,9 @@ fuzz_project(const std::filesystem::path& project_dir, std::string_view target_n
     const bool harness_flags_changed =
         dir_flags_changed || (!prev_target_fp || *prev_target_fp != harness_fp);
 
-    const auto depfile = depfile_path_for(obj_path);
-    const auto hdr_check = inspect_header_deps(depfile, selected->source_path);
+    const auto dep_fmt = toolchain.depfile_format();
+    const auto depfile = depfile_path_for(obj_path, dep_fmt);
+    const auto hdr_check = inspect_header_deps(depfile, selected->source_path, dep_fmt);
     if (hdr_check.status == HeaderDepStatus::Valid) {
         compile_inputs.insert(compile_inputs.end(), hdr_check.headers.begin(),
                               hdr_check.headers.end());
@@ -388,12 +409,11 @@ fuzz_project(const std::filesystem::path& project_dir, std::string_view target_n
 
     target_lock->unlock();
 
-    std::vector<std::filesystem::path> extra_dirs;
-    if (built->cdylib_path) {
-        extra_dirs.push_back(built->cdylib_path->parent_path());
-    }
+    const auto extra_dirs = collect_runtime_extra_dirs(
+        toolchain, built->effective_opts, built->profile_dir, built->cdylib_path);
     const auto run_env = inject_runtime_library_paths(
-        exec.env_overrides, built->effective_opts.link_dirs, extra_dirs);
+        exec.env_overrides, built->effective_opts.link_dirs, extra_dirs,
+        toolchain.runtime_lib_env_var());
 
     std::string artifact_prefix = artifact_dir.string();
     if (!artifact_prefix.ends_with('/') && !artifact_prefix.ends_with('\\')) {

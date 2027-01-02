@@ -210,6 +210,8 @@ plan_targets(const std::filesystem::path& project_dir, std::span<const Discovere
         edition.empty() ? std::to_string(ed_yr) : std::string(edition);
     const std::string_view kind_label = (kind == TargetKind::Test) ? "test" : "bench";
     const auto src_dir = project_dir / "src";
+    const std::string_view obj_ext = toolchain.object_extension();
+    const std::string exe_ext(toolchain.exe_extension());
 
     std::vector<PlannedTarget> planned;
     for (const auto& target : targets) {
@@ -321,9 +323,9 @@ plan_targets(const std::filesystem::path& project_dir, std::span<const Discovere
                 }
                 inputs = collect_input_paths(src, deps->imports, pcm_by_mod);
             }
-            const auto obj_path = use_private_obj_dir
-                                      ? (obj_dir / make_obj_filename(src_dir, src))
-                                      : (shared_obj_dir / (target.name + ".o"));
+            const auto obj_path =
+                use_private_obj_dir ? (obj_dir / make_obj_filename(src_dir, src, obj_ext))
+                                    : (shared_obj_dir / (target.name + std::string(obj_ext)));
             units.push_back(PlannedUnit{
                 .source_path = src,
                 .obj_path = obj_path,
@@ -333,9 +335,9 @@ plan_targets(const std::filesystem::path& project_dir, std::span<const Discovere
         }
 
         for (const auto& c_src : c_files) {
-            const auto obj_path = use_private_obj_dir
-                                      ? (obj_dir / make_obj_filename(src_dir, c_src))
-                                      : (shared_obj_dir / (target.name + ".o"));
+            const auto obj_path =
+                use_private_obj_dir ? (obj_dir / make_obj_filename(src_dir, c_src, obj_ext))
+                                    : (shared_obj_dir / (target.name + std::string(obj_ext)));
             units.push_back(PlannedUnit{
                 .source_path = c_src,
                 .obj_path = obj_path,
@@ -347,7 +349,7 @@ plan_targets(const std::filesystem::path& project_dir, std::span<const Discovere
         planned.push_back(PlannedTarget{
             .name = target.name,
             .obj_dir = obj_dir,
-            .exe_path = targets_dir / target.name,
+            .exe_path = targets_dir / (target.name + exe_ext),
             .opts = std::move(target_opts),
             .units = std::move(units),
             .uses_shared_obj_dir = !use_private_obj_dir,
@@ -424,9 +426,10 @@ plan_targets(const std::filesystem::path& project_dir, std::span<const Discovere
                     const bool unit_flags_changed =
                         dir_changed || (!prev_unit_fp || *prev_unit_fp != target_fp);
 
-                    const auto depfile = depfile_path_for(unit.obj_path);
+                    const auto dep_fmt = tc_ptr->depfile_format();
+                    const auto depfile = depfile_path_for(unit.obj_path, dep_fmt);
                     auto inputs = unit.inputs;
-                    const auto hdr_check = inspect_header_deps(depfile, unit.source_path);
+                    const auto hdr_check = inspect_header_deps(depfile, unit.source_path, dep_fmt);
                     if (hdr_check.status == HeaderDepStatus::Valid) {
                         inputs.insert(inputs.end(), hdr_check.headers.begin(),
                                       hdr_check.headers.end());
@@ -610,10 +613,12 @@ build_targets_internal(const std::filesystem::path& project_dir,
                        std::string_view filter, const argo::toolchain::Toolchain& toolchain,
                        argo::process::ProcessRunner& runner, std::size_t jobs,
                        const BuildExecOptions& exec) {
-    const auto manifest = argo::manifest::load_manifest(project_dir);
+    auto manifest = argo::manifest::load_manifest(project_dir);
     if (!manifest) {
         return std::unexpected(manifest.error());
     }
+    argo::manifest::resolve_target_overrides(
+        *manifest, argo::manifest::host_target_context(toolchain.toolchain_id()));
 
     const std::filesystem::path target_root =
         exec.target_root_override.empty() ? (project_dir / "target") : exec.target_root_override;
@@ -691,12 +696,11 @@ build_targets_internal(const std::filesystem::path& project_dir,
         return std::unexpected(r.error());
     }
 
-    std::vector<std::filesystem::path> extra_dirs;
-    if (built->cdylib_path) {
-        extra_dirs.push_back(built->cdylib_path->parent_path());
-    }
-    auto run_env = inject_runtime_library_paths(exec.env_overrides, built->effective_opts.link_dirs,
-                                                extra_dirs);
+    const auto extra_dirs = collect_runtime_extra_dirs(
+        toolchain, built->effective_opts, built->profile_dir, built->cdylib_path);
+    auto run_env = inject_runtime_library_paths(
+        exec.env_overrides, built->effective_opts.link_dirs, extra_dirs,
+        toolchain.runtime_lib_env_var());
     return BuiltTargets{std::move(*planned), std::move(run_env)};
 }
 

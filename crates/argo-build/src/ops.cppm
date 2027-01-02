@@ -95,9 +95,12 @@ struct BuildOutput {
     // Native CAS cache hit/miss counts for this build (0 when CAS is disabled).
     std::size_t cas_hits = 0;
     std::size_t cas_misses = 0;
-    // True iff `lib<name>.a` / `lib<name>.so` were actually rebuilt in this invocation.
+    // True iff `lib<name>.a`/`<name>.lib` or `lib<name>.so`/`<name>.dll` were actually rebuilt.
     bool staticlib_rebuilt = false;
     bool cdylib_rebuilt = false;
+    // Built Windows DLL import library (`<name>.lib`) when `[lib] crate-type` includes `cdylib`
+    // and the toolchain emits a separate import library (empty on POSIX).
+    std::optional<std::filesystem::path> cdylib_import_lib_path = std::nullopt;
 };
 
 struct InstallRequest {
@@ -119,14 +122,24 @@ struct InstallRequest {
 // Returns the target subdirectory name ("debug" or "release") for a profile.
 [[nodiscard]] std::string_view profile_dir_name(argo::toolchain::BuildProfile profile) noexcept;
 
-// Prepends `link_dirs` (stripping any leading `-L`) and `extra_dirs` onto the
-// platform dynamic loader search path (`LD_LIBRARY_PATH` on Linux,
-// `DYLD_LIBRARY_PATH` on macOS) in a copy of `base_env`, preserving any
-// existing entries from `base_env` or the process environment.
+// Prepends `link_dirs` (stripping any leading `-L` or `/LIBPATH:`) and `extra_dirs`
+// onto the platform dynamic loader search path (`PATH` joined by `;` on Windows,
+// `LD_LIBRARY_PATH` on Linux, `DYLD_LIBRARY_PATH` on macOS, or `env_var_override`
+// when non-empty) in a copy of `base_env`, preserving existing entries.
 [[nodiscard]] std::map<std::string, std::string>
 inject_runtime_library_paths(const std::map<std::string, std::string>& base_env,
                              std::span<const std::string> link_dirs,
-                             std::span<const std::filesystem::path> extra_dirs = {});
+                             std::span<const std::filesystem::path> extra_dirs = {},
+                             std::string_view env_var_override = {});
+
+// Collects runtime DLL/shared-library search directories for executing built binaries
+// (`cdylib_path` parent, plus `<profile_dir>`, `<profile_dir>/deps`, and sanitizer
+// runtime DLL directories when targeting Windows `PATH`).
+[[nodiscard]] std::vector<std::filesystem::path>
+collect_runtime_extra_dirs(const argo::toolchain::Toolchain& toolchain,
+                           const argo::toolchain::CompileOptions& opts,
+                           const std::filesystem::path& profile_dir,
+                           const std::optional<std::filesystem::path>& cdylib_path = std::nullopt);
 
 // Resolves `CompileOptions` for `profile` using the manifest's `[build]` and `[profile.*]`
 // settings. Relative `include_dirs`, `link_dirs`, and direct library paths in `links` are
@@ -134,7 +147,9 @@ inject_runtime_library_paths(const std::map<std::string, std::string>& base_env,
 [[nodiscard]] argo::toolchain::CompileOptions
 resolve_compile_options(const argo::manifest::Manifest& manifest,
                         argo::toolchain::BuildProfile profile,
-                        const std::filesystem::path& project_dir = {}) noexcept;
+                        const std::filesystem::path& project_dir = {},
+                        std::string_view toolchain_id = {},
+                        bool uses_msvc_flags = false) noexcept;
 
 // Extended build entry point supporting resolver, pkg-config, build.cpp,
 // target triples, wrappers, examples, and `argo irim` overrides.
@@ -318,7 +333,9 @@ void upsert_define_str(std::vector<std::string>& vec, std::string val) {
            lf == "-static-libstdc++" || lf == "-pie" || lf == "-no-pie" ||
            lf == "-Wl,--gc-sections" || lf == "-Wl,--export-dynamic" ||
            lf == "-Wl,--enable-new-dtags" || lf == "-Wl,--disable-new-dtags" ||
-           lf.starts_with("-Wl,-rpath,") || lf.starts_with("-Wl,-z,");
+           lf.starts_with("-Wl,-rpath,") || lf.starts_with("-Wl,-z,") || lf == "/DEBUG" ||
+           lf == "/LTCG" || lf == "/INCREMENTAL:NO" || lf == "-Wl,/DEBUG" || lf == "-Wl,/LTCG" ||
+           lf == "-Wl,/INCREMENTAL:NO";
 }
 
 void append_link_flag(std::vector<std::string>& vec, const std::string& lf) {
@@ -327,6 +344,46 @@ void append_link_flag(std::vector<std::string>& vec, const std::string& lf) {
     } else {
         vec.push_back(lf);
     }
+}
+
+[[nodiscard]] std::string to_ascii_lower_ops(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (const char ch : sv) {
+        out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
+    }
+    return out;
+}
+
+[[nodiscard]] bool ends_with_ci_ops(std::string_view sv, std::string_view suffix) noexcept {
+    if (sv.size() < suffix.size()) {
+        return false;
+    }
+    const std::size_t off = sv.size() - suffix.size();
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        char a = sv[off + i];
+        char b = suffix[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::string_view strip_link_dir_prefix(std::string_view raw) noexcept {
+    if (raw.starts_with("-L")) {
+        raw.remove_prefix(2);
+    } else if (raw.size() >= 9 && (raw[0] == '/' || raw[0] == '-') &&
+               to_ascii_lower_ops(raw.substr(1, 8)) == "libpath:") {
+        raw.remove_prefix(9);
+    }
+    return raw;
 }
 
 [[nodiscard]] std::string resolve_relative_path_str(std::string_view raw,
@@ -340,23 +397,19 @@ void append_link_flag(std::vector<std::string>& vec, const std::string& lf) {
 
 [[nodiscard]] std::string resolve_link_dir_str(std::string_view raw,
                                                const std::filesystem::path& base_dir) {
-    if (raw.starts_with("-L")) {
-        raw.remove_prefix(2);
-    }
+    raw = strip_link_dir_prefix(raw);
     return resolve_relative_path_str(raw, base_dir);
 }
 
 [[nodiscard]] bool is_shared_lib_filename(std::string_view s) noexcept {
-    return s.ends_with(".so") || s.contains(".so.") || s.ends_with(".dylib");
+    return s.ends_with(".so") || s.contains(".so.") || s.ends_with(".dylib") ||
+           ends_with_ci_ops(s, ".dll");
 }
 
 void append_rpath_flags_for_link_dirs(std::span<const std::string> link_dirs,
                                       std::vector<std::string>& link_flags) {
     for (const auto& raw_dir : link_dirs) {
-        std::string_view sv(raw_dir);
-        if (sv.starts_with("-L")) {
-            sv.remove_prefix(2);
-        }
+        const std::string_view sv = strip_link_dir_prefix(raw_dir);
         if (sv.empty()) {
             continue;
         }
@@ -381,13 +434,14 @@ void append_resolved_link_entry_to(std::string_view raw_lib, const std::filesyst
         target.remove_prefix(kDylib.size());
     }
 
-    if (!target.empty() && !target.starts_with('-') && !target.starts_with(':') &&
-        target.contains('/')) {
+    const bool has_sep = target.contains('/') || target.contains('\\');
+    if (!target.empty() && !target.starts_with('-') && !target.starts_with(':') && has_sep) {
         std::filesystem::path resolved(target);
         if (!base_dir.empty() && resolved.is_relative()) {
             resolved = (base_dir / resolved).lexically_normal();
         }
-        if (is_shared_lib_filename(resolved.filename().string())) {
+        const std::string fname = resolved.filename().string();
+        if (is_shared_lib_filename(fname) || ends_with_ci_ops(fname, ".lib")) {
             const auto parent = resolved.parent_path();
             if (!parent.empty()) {
                 push_unique_str(link_dirs, parent.string());
@@ -405,8 +459,27 @@ void append_resolved_link_entry(std::string_view raw_lib, const std::filesystem:
     append_resolved_link_entry_to(raw_lib, base_dir, opts.link_dirs, opts.links);
 }
 
+[[nodiscard]] std::vector<std::string>
+translate_lints_for_toolchain(const argo::manifest::LintsConfig& lints,
+                              std::string_view toolchain_id, bool uses_msvc_flags) {
+    if (toolchain_id == "clang-cl") {
+        auto flags = argo::manifest::lints_to_cxx_flags(lints, argo::manifest::LintBackend::GnuClang);
+        for (auto& fl : flags) {
+            if (fl == "-Wall") {
+                fl = "/clang:-Wall";
+            }
+        }
+        return flags;
+    }
+    const auto backend = uses_msvc_flags ? argo::manifest::LintBackend::Msvc
+                                         : argo::manifest::LintBackend::GnuClang;
+    return argo::manifest::lints_to_cxx_flags(lints, backend);
+}
+
 [[nodiscard]] std::optional<std::pair<std::filesystem::path, argo::manifest::WorkspaceConfig>>
-find_enclosing_workspace(const std::filesystem::path& start_dir) {
+find_enclosing_workspace(
+    const std::filesystem::path& start_dir,
+    const std::optional<argo::manifest::TargetContext>& target_ctx = std::nullopt) {
     std::error_code ec;
     auto cur = std::filesystem::weakly_canonical(start_dir, ec);
     if (ec) {
@@ -416,7 +489,10 @@ find_enclosing_workspace(const std::filesystem::path& start_dir) {
         const auto candidate = cur / "Argo.toml";
         const auto ex = argo::fs::exists(candidate);
         if (ex && *ex) {
-            if (const auto m = argo::manifest::load_manifest(cur); m && m->workspace.has_value()) {
+            if (auto m = argo::manifest::load_manifest(cur); m && m->workspace.has_value()) {
+                if (target_ctx.has_value()) {
+                    argo::manifest::resolve_target_overrides(*m, *target_ctx);
+                }
                 return std::pair{cur, *m->workspace};
             }
         }
@@ -459,20 +535,24 @@ find_enclosing_workspace(const std::filesystem::path& start_dir) {
 
 [[nodiscard]] std::expected<ResolvedBuildGraph, std::string>
 resolve_graph_for_build(const std::filesystem::path& project_dir, const BuildExecOptions& exec,
+                        const argo::manifest::TargetContext& target_ctx,
                         argo::process::ProcessRunner& runner) {
     bool use_unified = exec.use_resolver || exec.locked || exec.frozen || exec.include_dev ||
                        !exec.feature_selection.requested_features.empty() ||
                        exec.feature_selection.all_features ||
                        exec.feature_selection.no_default_features;
     if (!use_unified) {
-        const auto root_manifest = argo::manifest::load_manifest(project_dir);
-        if (root_manifest && manifest_needs_resolver(*root_manifest)) {
-            use_unified = true;
+        auto root_manifest = argo::manifest::load_manifest(project_dir);
+        if (root_manifest) {
+            argo::manifest::resolve_target_overrides(*root_manifest, target_ctx);
+            if (manifest_needs_resolver(*root_manifest)) {
+                use_unified = true;
+            }
         }
     }
 
     if (!use_unified) {
-        auto graph = resolve_package_graph(project_dir);
+        auto graph = resolve_package_graph(project_dir, target_ctx);
         if (!graph) {
             return std::unexpected(graph.error());
         }
@@ -499,6 +579,7 @@ resolve_graph_for_build(const std::filesystem::path& project_dir, const BuildExe
     std::vector<ResolvedPackage> out;
     out.reserve(resolved->packages.size());
     for (auto& pkg : resolved->packages) {
+        argo::manifest::resolve_target_overrides(pkg.manifest, target_ctx);
         out.push_back(ResolvedPackage{
             std::move(pkg.name),
             std::move(pkg.root_dir),
@@ -506,6 +587,153 @@ resolve_graph_for_build(const std::filesystem::path& project_dir, const BuildExe
             std::move(pkg.dep_names),
         });
     }
+
+    // Also materialize any active target-gated local path dependencies that
+    // `[target.'cfg(...)'.dependencies]` (or `dev-dependencies`) introduced.
+    if (!out.empty()) {
+        const auto enc_ws = find_enclosing_workspace(out.back().root_dir, target_ctx);
+        std::map<std::string, std::size_t, std::less<>> idx_by_name;
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            idx_by_name.emplace(out[i].name, i);
+        }
+
+        const std::string root_name = out.back().name;
+        bool added_any = false;
+        std::deque<std::size_t> scan_queue;
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            scan_queue.push_back(i);
+        }
+
+        while (!scan_queue.empty()) {
+            const std::size_t cur_idx = scan_queue.front();
+            scan_queue.pop_front();
+            if (enc_ws.has_value()) {
+                const bool needs_ws_dep =
+                    std::ranges::any_of(out[cur_idx].manifest.dependencies,
+                                        [](const argo::manifest::Dependency& d) {
+                                            return d.kind ==
+                                                   argo::manifest::DependencyKind::Workspace;
+                                        }) ||
+                    std::ranges::any_of(out[cur_idx].manifest.dev_dependencies,
+                                        [](const argo::manifest::Dependency& d) {
+                                            return d.kind ==
+                                                   argo::manifest::DependencyKind::Workspace;
+                                        });
+                if (needs_ws_dep) {
+                    if (auto inh = argo::manifest::resolve_workspace_inheritance(
+                            out[cur_idx].manifest, enc_ws->second, enc_ws->first);
+                        !inh) {
+                        return std::unexpected(inh.error());
+                    }
+                }
+            }
+
+            const bool is_root_pkg = (out[cur_idx].name == root_name);
+            auto process_dep_list = [&](const std::vector<argo::manifest::Dependency>& deps)
+                -> std::expected<void, std::string> {
+                for (const auto& dep : deps) {
+                    if (dep.optional || dep.kind != argo::manifest::DependencyKind::Path ||
+                        dep.path.empty()) {
+                        continue;
+                    }
+                    const std::string dep_pkg_name =
+                        dep.package_name.empty() ? dep.name : dep.package_name;
+                    if (!idx_by_name.contains(dep_pkg_name)) {
+                        std::error_code ec;
+                        const auto raw_dep = dep.path.is_absolute()
+                                                 ? dep.path
+                                                 : (out[cur_idx].root_dir / dep.path);
+                        const auto dep_dir = std::filesystem::weakly_canonical(raw_dep, ec);
+                        const auto resolved_dir = ec ? raw_dep.lexically_normal() : dep_dir;
+                        auto dep_m = argo::manifest::load_manifest(resolved_dir);
+                        if (!dep_m) {
+                            return std::unexpected(std::format(
+                                "failed to load target dependency '{}' at '{}': {}", dep_pkg_name,
+                                resolved_dir.string(), dep_m.error()));
+                        }
+                        argo::manifest::resolve_target_overrides(*dep_m, target_ctx);
+                        if (enc_ws.has_value()) {
+                            if (auto inh = argo::manifest::resolve_workspace_inheritance(
+                                    *dep_m, enc_ws->second, enc_ws->first);
+                                !inh) {
+                                return std::unexpected(inh.error());
+                            }
+                        }
+                        const std::size_t new_idx = out.size();
+                        idx_by_name.emplace(dep_m->package.name, new_idx);
+                        out.push_back(ResolvedPackage{
+                            dep_m->package.name,
+                            resolved_dir,
+                            std::move(*dep_m),
+                            {},
+                        });
+                        scan_queue.push_back(new_idx);
+                        added_any = true;
+                    }
+                    if (std::ranges::find(out[cur_idx].dep_names, dep_pkg_name) ==
+                        out[cur_idx].dep_names.end()) {
+                        out[cur_idx].dep_names.push_back(dep_pkg_name);
+                        added_any = true;
+                    }
+                }
+                return {};
+            };
+
+            if (auto r = process_dep_list(out[cur_idx].manifest.dependencies); !r) {
+                return std::unexpected(r.error());
+            }
+            if (is_root_pkg && exec.include_dev) {
+                if (auto r = process_dep_list(out[cur_idx].manifest.dev_dependencies); !r) {
+                    return std::unexpected(r.error());
+                }
+            }
+        }
+
+        if (added_any) {
+            std::vector<ResolvedPackage> deps_only;
+            std::optional<ResolvedPackage> root_holder;
+            for (auto& p : out) {
+                if (p.name == root_name) {
+                    root_holder = std::move(p);
+                } else {
+                    deps_only.push_back(std::move(p));
+                }
+            }
+            // Keep dependencies topologically ordered before root_holder.
+            std::map<std::string, ResolvedPackage, std::less<>> dep_map;
+            for (auto& d : deps_only) {
+                const std::string k = d.name;
+                dep_map.emplace(k, std::move(d));
+            }
+            std::vector<ResolvedPackage> reordered;
+            reordered.reserve(dep_map.size() + 1);
+            std::set<std::string, std::less<>> visited;
+            auto dfs = [&](auto&& self, const std::string& name) -> void {
+                if (!visited.insert(name).second) {
+                    return;
+                }
+                if (const auto it = dep_map.find(name); it != dep_map.end()) {
+                    for (const auto& dn : it->second.dep_names) {
+                        if (dn != root_name) {
+                            self(self, dn);
+                        }
+                    }
+                    reordered.push_back(std::move(it->second));
+                }
+            };
+            if (root_holder) {
+                for (const auto& dn : root_holder->dep_names) {
+                    dfs(dfs, dn);
+                }
+                for (const auto& [k, _] : dep_map) {
+                    dfs(dfs, k);
+                }
+                reordered.push_back(std::move(*root_holder));
+                out = std::move(reordered);
+            }
+        }
+    }
+
     return ResolvedBuildGraph{std::move(out), std::move(resolved->features)};
 }
 
@@ -535,6 +763,18 @@ struct PackageBuildExport {
     return p.lexically_normal();
 }
 
+[[nodiscard]] std::string normalized_path_key_ops(const std::filesystem::path& p) {
+    std::string out = p.generic_string();
+#ifdef _WIN32
+    for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+#endif
+    return out;
+}
+
 [[nodiscard]] bool is_path_within_dir(const std::filesystem::path& base,
                                       const std::filesystem::path& candidate) noexcept {
     if (base.empty() || candidate.empty()) {
@@ -543,9 +783,19 @@ struct PackageBuildExport {
     auto bit = base.begin();
     auto cit = candidate.begin();
     for (; bit != base.end(); ++bit, ++cit) {
-        if (cit == candidate.end() || *bit != *cit) {
+        if (cit == candidate.end()) {
             return false;
         }
+#ifdef _WIN32
+        if (to_ascii_lower_ops(bit->generic_string()) !=
+            to_ascii_lower_ops(cit->generic_string())) {
+            return false;
+        }
+#else
+        if (*bit != *cit) {
+            return false;
+        }
+#endif
     }
     return true;
 }
@@ -553,19 +803,41 @@ struct PackageBuildExport {
 [[nodiscard]] std::string
 format_build_script_cxxflags(const argo::toolchain::Toolchain& toolchain,
                              const argo::toolchain::CompileOptions& base_opts) {
-    std::vector<std::string> parts = {argo::toolchain::cxx_std_flag(base_opts)};
-    if (toolchain.stdlib_name() == "libc++") {
-        parts.emplace_back("-stdlib=libc++");
-    }
-    if (!base_opts.target_triple.empty()) {
-        parts.push_back("--target=" + base_opts.target_triple);
-    }
-    parts.push_back(std::format("-O{}", base_opts.opt_level));
-    if (base_opts.debug) {
-        parts.emplace_back("-g");
-    }
-    if (base_opts.pic) {
-        parts.emplace_back("-fPIC");
+    std::vector<std::string> parts;
+    if (toolchain.uses_msvc_flags()) {
+        const std::string_view std_s = base_opts.cxx_standard;
+        if (std_s == "c++11" || std_s == "c++14") {
+            parts.emplace_back("/std:c++14");
+        } else if (std_s == "c++17") {
+            parts.emplace_back("/std:c++17");
+        } else if (std_s == "c++20") {
+            parts.emplace_back("/std:c++20");
+        } else {
+            parts.emplace_back("/std:c++latest");
+        }
+        parts.emplace_back("/utf-8");
+        parts.emplace_back("/EHsc");
+        parts.emplace_back(base_opts.opt_level <= 0 ? "/Od"
+                                                    : (base_opts.opt_level == 1 ? "/O1" : "/O2"));
+        if (base_opts.debug) {
+            parts.emplace_back("/Z7");
+        }
+        parts.emplace_back(argo::toolchain::detail::msvc_crt_flag(base_opts));
+    } else {
+        parts.push_back(argo::toolchain::cxx_std_flag(base_opts));
+        if (toolchain.stdlib_name() == "libc++") {
+            parts.emplace_back("-stdlib=libc++");
+        }
+        if (!base_opts.target_triple.empty()) {
+            parts.push_back("--target=" + base_opts.target_triple);
+        }
+        parts.push_back(std::format("-O{}", base_opts.opt_level));
+        if (base_opts.debug) {
+            parts.emplace_back("-g");
+        }
+        if (base_opts.pic && toolchain.stdlib_name() != "msvc-stl") {
+            parts.emplace_back("-fPIC");
+        }
     }
     for (const auto& fl : base_opts.flags) {
         if (!fl.empty()) {
@@ -576,17 +848,30 @@ format_build_script_cxxflags(const argo::toolchain::Toolchain& toolchain,
 }
 
 [[nodiscard]] std::string
-format_build_script_cflags(const argo::toolchain::CompileOptions& base_opts) {
-    std::vector<std::string> parts = {"-std=c17"};
-    if (!base_opts.target_triple.empty()) {
-        parts.push_back("--target=" + base_opts.target_triple);
-    }
-    parts.push_back(std::format("-O{}", base_opts.opt_level));
-    if (base_opts.debug) {
-        parts.emplace_back("-g");
-    }
-    if (base_opts.pic) {
-        parts.emplace_back("-fPIC");
+format_build_script_cflags(const argo::toolchain::Toolchain& toolchain,
+                           const argo::toolchain::CompileOptions& base_opts) {
+    std::vector<std::string> parts;
+    if (toolchain.uses_msvc_flags()) {
+        parts.emplace_back("/std:c17");
+        parts.emplace_back("/utf-8");
+        parts.emplace_back(base_opts.opt_level <= 0 ? "/Od"
+                                                    : (base_opts.opt_level == 1 ? "/O1" : "/O2"));
+        if (base_opts.debug) {
+            parts.emplace_back("/Z7");
+        }
+        parts.emplace_back(argo::toolchain::detail::msvc_crt_flag(base_opts));
+    } else {
+        parts.emplace_back("-std=c17");
+        if (!base_opts.target_triple.empty()) {
+            parts.push_back("--target=" + base_opts.target_triple);
+        }
+        parts.push_back(std::format("-O{}", base_opts.opt_level));
+        if (base_opts.debug) {
+            parts.emplace_back("-g");
+        }
+        if (base_opts.pic && toolchain.stdlib_name() != "msvc-stl") {
+            parts.emplace_back("-fPIC");
+        }
     }
     return argo::process::join_shell_command(parts);
 }
@@ -715,8 +1000,10 @@ run_package_build_script(const ResolvedPackage& pkg,
     const std::string pkg_hash = argo::sha256::sha256_hex(pkg.root_dir.string()).substr(0, 8);
     const auto build_dir = profile_dir / "build" / std::format("{}-{}", pkg.name, pkg_hash);
     const auto out_dir = build_dir / "out";
-    const auto script_obj = build_dir / "build_script.o";
-    const auto script_bin = build_dir / "build_script";
+    const auto script_obj =
+        build_dir / (std::string("build_script") + std::string(host_tc.object_extension()));
+    const auto script_bin =
+        build_dir / (std::string("build_script") + std::string(host_tc.exe_extension()));
     const auto cache_path = build_dir / ".build_script.cache";
 
     if (auto r = argo::fs::create_directories(out_dir); !r) {
@@ -756,9 +1043,11 @@ run_package_build_script(const ResolvedPackage& pkg,
                             b_resolved.error()));
         }
         if (b_resolved->packages.size() > 1) {
+            const auto host_target_ctx = argo::manifest::host_target_context(host_tc.toolchain_id());
             std::vector<ResolvedPackage> b_graph;
             b_graph.reserve(b_resolved->packages.size());
             for (auto& bp : b_resolved->packages) {
+                argo::manifest::resolve_target_overrides(bp.manifest, host_target_ctx);
                 b_graph.push_back(ResolvedPackage{std::move(bp.name), std::move(bp.root_dir),
                                                   std::move(bp.manifest), std::move(bp.dep_names)});
             }
@@ -828,12 +1117,15 @@ run_package_build_script(const ResolvedPackage& pkg,
         .cxx_compiler = toolchain.cxx_compiler(),
         .c_compiler = toolchain.c_compiler(),
         .cxxflags = format_build_script_cxxflags(toolchain, script_target_opts),
-        .cflags = format_build_script_cflags(base_opts),
+        .cflags = format_build_script_cflags(toolchain, base_opts),
         .stdlib = std::string(toolchain.stdlib_name()),
         .jobs = jobs,
     };
 
-    std::map<std::string, std::string> script_env = exec.env_overrides;
+    std::map<std::string, std::string> script_env = toolchain.env_overrides();
+    for (const auto& [k, v] : exec.env_overrides) {
+        script_env.insert_or_assign(k, v);
+    }
     if (const auto fit = features.per_pkg_enabled.find(pkg.name);
         fit != features.per_pkg_enabled.end()) {
         for (const auto& feat : fit->second) {
@@ -876,40 +1168,6 @@ run_package_build_script(const ResolvedPackage& pkg,
 }
 
 [[nodiscard]] std::string
-compute_single_pkg_defines_fingerprint(const argo::toolchain::CompileOptions& po) {
-    std::string raw;
-    raw += "STD:";
-    raw += normalized_std_name(po.cxx_standard);
-    raw.push_back('\n');
-    for (const auto& d : po.defines) {
-        raw += "D:";
-        raw += d;
-        raw.push_back('\n');
-    }
-    for (const auto& inc : po.include_dirs) {
-        raw += "I:";
-        raw += inc;
-        raw.push_back('\n');
-    }
-    for (const auto& sinc : po.system_include_dirs) {
-        raw += "S:";
-        raw += sinc;
-        raw.push_back('\n');
-    }
-    for (const auto& fl : po.flags) {
-        if (fl.starts_with("-D") || fl.starts_with("-U") || fl.starts_with("-I")) {
-            raw += "F:";
-            raw += fl;
-            raw.push_back('\n');
-        }
-    }
-    if (raw.empty()) {
-        return "-";
-    }
-    return argo::sha256::sha256_hex(raw).substr(0, 16);
-}
-
-[[nodiscard]] std::string
 compute_defines_fingerprint(std::span<const argo::toolchain::CompileOptions> pkg_opts) {
     std::string raw;
     for (std::size_t i = 0; i < pkg_opts.size(); ++i) {
@@ -933,7 +1191,8 @@ compute_defines_fingerprint(std::span<const argo::toolchain::CompileOptions> pkg
             raw.push_back('\n');
         }
         for (const auto& fl : pkg_opts[i].flags) {
-            if (fl.starts_with("-D") || fl.starts_with("-U") || fl.starts_with("-I")) {
+            if (fl.starts_with("-D") || fl.starts_with("-U") || fl.starts_with("-I") ||
+                fl.starts_with("/D") || fl.starts_with("/U") || fl.starts_with("/I")) {
                 raw += "F:";
                 raw += fl;
                 raw.push_back('\n');
@@ -951,7 +1210,8 @@ prepare_build_context(const std::filesystem::path& project_dir,
                       argo::toolchain::BuildProfile profile, const BuildExecOptions& exec,
                       const argo::toolchain::Toolchain& toolchain,
                       argo::process::ProcessRunner& runner, std::size_t jobs) {
-    auto resolved_bg = resolve_graph_for_build(project_dir, exec, runner);
+    const auto target_ctx = argo::manifest::host_target_context(toolchain.toolchain_id());
+    auto resolved_bg = resolve_graph_for_build(project_dir, exec, target_ctx, runner);
     if (!resolved_bg) {
         return std::unexpected(resolved_bg.error());
     }
@@ -972,7 +1232,7 @@ prepare_build_context(const std::filesystem::path& project_dir,
     argo::manifest::ProfileConfig eff_profile =
         (profile == argo::toolchain::BuildProfile::Release) ? root_pkg.manifest.release_profile
                                                             : root_pkg.manifest.dev_profile;
-    const auto enc_ws = find_enclosing_workspace(root_pkg.root_dir);
+    const auto enc_ws = find_enclosing_workspace(root_pkg.root_dir, target_ctx);
     if (enc_ws.has_value()) {
         if (profile == argo::toolchain::BuildProfile::Release &&
             enc_ws->second.release_profile.has_value()) {
@@ -980,6 +1240,78 @@ prepare_build_context(const std::filesystem::path& project_dir,
         } else if (profile == argo::toolchain::BuildProfile::Debug &&
                    enc_ws->second.dev_profile.has_value()) {
             eff_profile = *enc_ws->second.dev_profile;
+        }
+    }
+
+    // Validate workspace-wide CRT linkage consistency (`[profile.*].crt`) BEFORE
+    // inheritance overwrites member profiles, unless an override (e.g. `argo fuzz`)
+    // explicitly pins a uniform CRT mode.
+    const bool override_pins_crt =
+        exec.compile_opts_override.has_value() && !exec.compile_opts_override->crt.empty();
+    if (!override_pins_crt) {
+        const std::string_view prof_key =
+            (profile == argo::toolchain::BuildProfile::Release) ? "release" : "dev";
+        const std::string eff_crt = eff_profile.crt.empty() ? std::string("dynamic")
+                                                            : eff_profile.crt;
+        auto active_crt_of = [profile](const argo::manifest::Manifest& m) -> const std::string& {
+            return (profile == argo::toolchain::BuildProfile::Release) ? m.release_profile.crt
+                                                                       : m.dev_profile.crt;
+        };
+
+        std::optional<std::pair<std::string, std::string>> first_explicit_crt;
+        auto check_explicit_crt = [&](std::string_view owner_name,
+                                      const std::string& raw_crt)
+            -> std::expected<void, std::string> {
+            if (raw_crt.empty()) {
+                return {};
+            }
+            if (!first_explicit_crt.has_value()) {
+                first_explicit_crt = std::pair{std::string(owner_name), raw_crt};
+            } else if (first_explicit_crt->second != raw_crt) {
+                return std::unexpected(std::format(
+                    "conflicting [profile.{}].crt settings: '{}' specifies crt = \"{}\", "
+                    "but '{}' specifies crt = \"{}\"; all crates in a workspace must use the "
+                    "same CRT linkage",
+                    prof_key, first_explicit_crt->first, first_explicit_crt->second, owner_name,
+                    raw_crt));
+            }
+            if (raw_crt != eff_crt) {
+                return std::unexpected(std::format(
+                    "conflicting [profile.{}].crt settings: '{}' specifies crt = \"{}\", "
+                    "which conflicts with effective profile crt = \"{}\"; set [profile.{}].crt "
+                    "consistently at the workspace root",
+                    prof_key, owner_name, raw_crt, eff_crt, prof_key));
+            }
+            return {};
+        };
+
+        if (enc_ws.has_value()) {
+            const std::string ws_crt =
+                (profile == argo::toolchain::BuildProfile::Release &&
+                 enc_ws->second.release_profile.has_value())
+                    ? enc_ws->second.release_profile->crt
+                    : ((profile == argo::toolchain::BuildProfile::Debug &&
+                        enc_ws->second.dev_profile.has_value())
+                           ? enc_ws->second.dev_profile->crt
+                           : std::string{});
+            if (auto ok = check_explicit_crt("workspace root", ws_crt); !ok) {
+                return std::unexpected(ok.error());
+            }
+            if (const auto loaded_ws = load_workspace(enc_ws->first, target_ctx)) {
+                for (const auto& member : loaded_ws->members) {
+                    if (auto raw_m = argo::manifest::load_manifest(member.root_dir)) {
+                        argo::manifest::resolve_target_overrides(*raw_m, target_ctx);
+                        if (auto ok = check_explicit_crt(member.name, active_crt_of(*raw_m)); !ok) {
+                            return std::unexpected(ok.error());
+                        }
+                    }
+                }
+            }
+        }
+        for (const auto& pkg : pkg_graph) {
+            if (auto ok = check_explicit_crt(pkg.name, active_crt_of(pkg.manifest)); !ok) {
+                return std::unexpected(ok.error());
+            }
         }
     }
 
@@ -1000,8 +1332,8 @@ prepare_build_context(const std::filesystem::path& project_dir,
     }
 
     auto is_conflicting_san_flag = [](std::string_view flag) noexcept {
-        return flag.starts_with("-fsanitize=") || flag.starts_with("-fno-sanitize=") ||
-               flag.starts_with("-fsanitize-recover=") ||
+        return flag.starts_with("-fsanitize=") || flag.starts_with("/fsanitize=") ||
+               flag.starts_with("-fno-sanitize=") || flag.starts_with("-fsanitize-recover=") ||
                flag.starts_with("-fno-sanitize-recover") ||
                flag.starts_with("-fsanitize-address-") ||
                flag.starts_with("-fsanitize-thread-") ||
@@ -1020,9 +1352,11 @@ prepare_build_context(const std::filesystem::path& project_dir,
         // whether compiled as the root package or as a dependency of another workspace member.
         const auto& ov = *exec.compile_opts_override;
         const auto root_resolved =
-            resolve_compile_options(root_pkg.manifest, profile, root_pkg.root_dir);
-        override_has_sanitizer = std::ranges::any_of(
-            ov.flags, [](const std::string& fl) { return fl.starts_with("-fsanitize="); });
+            resolve_compile_options(root_pkg.manifest, profile, root_pkg.root_dir,
+                                    toolchain.toolchain_id(), toolchain.uses_msvc_flags());
+        override_has_sanitizer = std::ranges::any_of(ov.flags, [](const std::string& fl) {
+            return fl.starts_with("-fsanitize=") || fl.starts_with("/fsanitize=");
+        });
 
         base_opts.profile = ov.profile;
         base_opts.opt_level = ov.opt_level;
@@ -1033,6 +1367,7 @@ prepare_build_context(const std::filesystem::path& project_dir,
         base_opts.lto = ov.lto;
         base_opts.pgo_generate = ov.pgo_generate;
         base_opts.pgo_use = ov.pgo_use;
+        base_opts.crt = !ov.crt.empty() ? ov.crt : eff_profile.crt;
 
         for (const auto& fl : eff_profile.flags) {
             if (!override_has_sanitizer || !is_conflicting_san_flag(fl)) {
@@ -1087,6 +1422,7 @@ prepare_build_context(const std::filesystem::path& project_dir,
         base_opts.flags = eff_profile.flags;
         base_opts.link_flags = eff_profile.link_flags;
         base_opts.lto = eff_profile.lto;
+        base_opts.crt = eff_profile.crt;
         if (profile == argo::toolchain::BuildProfile::Release) {
             push_unique_str(base_opts.defines, "NDEBUG");
         }
@@ -1099,13 +1435,14 @@ prepare_build_context(const std::filesystem::path& project_dir,
     if (!exec.wrapper.empty()) {
         base_opts.wrapper = exec.wrapper;
     }
-    std::set<std::filesystem::path> workspace_member_roots;
+    std::set<std::string, std::less<>> workspace_member_roots;
     std::filesystem::path ws_root_canon;
     if (enc_ws.has_value()) {
         ws_root_canon = canonical_or_normal_dir(enc_ws->first);
-        if (const auto loaded_ws = load_workspace(enc_ws->first)) {
+        if (const auto loaded_ws = load_workspace(enc_ws->first, target_ctx)) {
             for (const auto& member : loaded_ws->members) {
-                workspace_member_roots.insert(canonical_or_normal_dir(member.root_dir));
+                workspace_member_roots.insert(
+                    normalized_path_key_ops(canonical_or_normal_dir(member.root_dir)));
                 if (!base_opts.pic && member.manifest.lib.has_crate_type("cdylib")) {
                     // Keep `-fPIC` consistent across all members in workspaces that contain a
                     // `cdylib` crate so shared dependency crates never ping-pong fingerprints
@@ -1149,6 +1486,7 @@ prepare_build_context(const std::filesystem::path& project_dir,
 
     // Step 1: Collect each package's own `[build]`, `[lints.cxx]`, auto `include/` convention,
     // `pkg_config`, `xrepo`, `build.cpp`, feature defines, and `rpath`.
+    const bool supports_rpath = (toolchain.runtime_lib_env_var() != "PATH");
     const std::size_t pkg_count = pkg_graph.size();
     std::vector<PackageBuildExport> own_builds(pkg_count);
     std::vector<std::uint8_t> is_intra_workspace_pkg(pkg_count, 0);
@@ -1157,9 +1495,10 @@ prepare_build_context(const std::filesystem::path& project_dir,
         const auto& pkg = pkg_graph[p];
         if (enc_ws.has_value() && !pkg.manifest.is_synthesized) {
             const auto pkg_root_canon = canonical_or_normal_dir(pkg.root_dir);
-            const bool in_ws = !workspace_member_roots.empty()
-                                   ? workspace_member_roots.contains(pkg_root_canon)
-                                   : is_path_within_dir(ws_root_canon, pkg_root_canon);
+            const bool in_ws =
+                !workspace_member_roots.empty()
+                    ? workspace_member_roots.contains(normalized_path_key_ops(pkg_root_canon))
+                    : is_path_within_dir(ws_root_canon, pkg_root_canon);
             is_intra_workspace_pkg[p] = in_ws ? 1U : 0U;
         }
 
@@ -1170,7 +1509,8 @@ prepare_build_context(const std::filesystem::path& project_dir,
         for (const auto& fl : pkg.manifest.build.flags) {
             push_unique_str(own.own_flags, fl);
         }
-        for (const auto& fl : argo::manifest::lints_to_cxx_flags(pkg.manifest.lints)) {
+        for (const auto& fl : translate_lints_for_toolchain(
+                 pkg.manifest.lints, toolchain.toolchain_id(), toolchain.uses_msvc_flags())) {
             push_unique_str(own.own_flags, fl);
         }
         for (const auto& inc : pkg.manifest.build.include_dirs) {
@@ -1220,7 +1560,7 @@ prepare_build_context(const std::filesystem::path& project_dir,
         if (auto xr = apply_package_xrepo(pkg, own, profile, exec, toolchain, runner); !xr) {
             return std::unexpected(xr.error());
         }
-        if (own.rpath) {
+        if (own.rpath && supports_rpath) {
             append_rpath_flags_for_link_dirs(own.link_dirs, own.link_flags);
         }
     }
@@ -1327,11 +1667,12 @@ prepare_build_context(const std::filesystem::path& project_dir,
         }
 
         if (profile == argo::toolchain::BuildProfile::Release &&
-            std::ranges::find(opts.flags, "-UNDEBUG") != opts.flags.end()) {
+            (std::ranges::find(opts.flags, "-UNDEBUG") != opts.flags.end() ||
+             std::ranges::find(opts.flags, "/UNDEBUG") != opts.flags.end())) {
             std::erase(opts.defines, "NDEBUG");
         }
 
-        if (own.rpath) {
+        if (own.rpath && supports_rpath) {
             append_rpath_flags_for_link_dirs(opts);
         }
         if (auto canon_pkg =
@@ -1368,25 +1709,47 @@ prepare_build_context(const std::filesystem::path& project_dir,
         if (*mode != argo::scanner::ScannerMode::Fast) {
             const auto& po = pkg_opts[p];
             pkg_dual_ctx.mode = *mode;
+            pkg_dual_ctx.compiler = toolchain.cxx_compiler();
             pkg_dual_ctx.cxx_standard = po.cxx_standard;
-            pkg_dual_ctx.defines_fingerprint = compute_single_pkg_defines_fingerprint(po);
+            pkg_dual_ctx.stdlib_name = std::string(toolchain.stdlib_name());
+            pkg_dual_ctx.env_overrides = toolchain.env_overrides();
+            pkg_dual_ctx.is_msvc_cl = (toolchain.toolchain_id() == "msvc");
+            pkg_dual_ctx.defines_fingerprint = defines_fp;
             pkg_dual_ctx.runner = &runner;
-            for (const auto& def : po.defines) {
-                push_unique_str(pkg_dual_ctx.extra_compile_flags, "-D" + def);
-            }
-            for (const auto& inc : po.include_dirs) {
-                push_unique_str(pkg_dual_ctx.extra_compile_flags, "-I" + inc);
-            }
-            std::set<std::string, std::less<>> seen_sys_incs;
-            for (const auto& sinc : po.system_include_dirs) {
-                if (seen_sys_incs.insert(sinc).second) {
-                    pkg_dual_ctx.extra_compile_flags.emplace_back("-isystem");
-                    pkg_dual_ctx.extra_compile_flags.push_back(sinc);
+            if (toolchain.uses_msvc_flags()) {
+                for (const auto& def : po.defines) {
+                    push_unique_str(pkg_dual_ctx.extra_compile_flags, "/D" + def);
                 }
-            }
-            for (const auto& fl : po.flags) {
-                if (fl.starts_with("-D") || fl.starts_with("-U") || fl.starts_with("-I")) {
-                    push_unique_str(pkg_dual_ctx.extra_compile_flags, fl);
+                for (const auto& inc : po.include_dirs) {
+                    push_unique_str(pkg_dual_ctx.extra_compile_flags, "/I" + inc);
+                }
+                for (const auto& sinc : po.system_include_dirs) {
+                    push_unique_str(pkg_dual_ctx.extra_compile_flags, "/I" + sinc);
+                }
+                for (const auto& fl : po.flags) {
+                    if (fl.starts_with("/D") || fl.starts_with("-D") || fl.starts_with("/U") ||
+                        fl.starts_with("-U") || fl.starts_with("/I") || fl.starts_with("-I")) {
+                        push_unique_str(pkg_dual_ctx.extra_compile_flags, fl);
+                    }
+                }
+            } else {
+                for (const auto& def : po.defines) {
+                    push_unique_str(pkg_dual_ctx.extra_compile_flags, "-D" + def);
+                }
+                for (const auto& inc : po.include_dirs) {
+                    push_unique_str(pkg_dual_ctx.extra_compile_flags, "-I" + inc);
+                }
+                std::set<std::string, std::less<>> seen_sys_incs;
+                for (const auto& sinc : po.system_include_dirs) {
+                    if (seen_sys_incs.insert(sinc).second) {
+                        pkg_dual_ctx.extra_compile_flags.emplace_back("-isystem");
+                        pkg_dual_ctx.extra_compile_flags.push_back(sinc);
+                    }
+                }
+                for (const auto& fl : po.flags) {
+                    if (fl.starts_with("-D") || fl.starts_with("-U") || fl.starts_with("-I")) {
+                        push_unique_str(pkg_dual_ctx.extra_compile_flags, fl);
+                    }
                 }
             }
             pkg_dual_ptr = &pkg_dual_ctx;
@@ -1609,6 +1972,7 @@ collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::p
     const auto& root_pkg = ctx.pkg_graph.back();
     const auto& root_dir = root_pkg.root_dir;
     const std::string_view bmi_ext = toolchain.module_extension();
+    const std::string_view obj_ext = toolchain.object_extension();
 
     auto build_ext_modules = [&](std::string_view std_name) {
         std::vector<argo::toolchain::ModuleMapping> out;
@@ -1658,7 +2022,8 @@ collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::p
             if (!is_root && src.source_path == pkg_src_dir / "main.cpp") {
                 continue;
             }
-            const auto obj_path = pkg_obj_dir / make_obj_filename(pkg_src_dir, src.source_path);
+            const auto obj_path =
+                pkg_obj_dir / make_obj_filename(pkg_src_dir, src.source_path, obj_ext);
             const auto mappings = collect_transitive_mappings(
                 src.imports, pkg_ext_modules, plan, local_mod_index, pkg_pcm_dir, bmi_ext);
             entries.push_back(argo::compdb::CompileCommand{
@@ -1669,7 +2034,7 @@ collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::p
         }
 
         for (const auto& c_src : plan.c_sources) {
-            const auto obj_path = pkg_obj_dir / make_obj_filename(pkg_src_dir, c_src);
+            const auto obj_path = pkg_obj_dir / make_obj_filename(pkg_src_dir, c_src, obj_ext);
             entries.push_back(argo::compdb::CompileCommand{
                 .directory = pkg.root_dir,
                 .file = c_src,
@@ -1704,9 +2069,10 @@ collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::p
         if (!seen_extra_files.insert(canonical_or_normal_dir(src_file)).second) {
             return;
         }
-        const auto obj_path = use_injective_name
-                                  ? (obj_dir / make_obj_filename(ctx.src_dir, src_file))
-                                  : (obj_dir / (src_file.stem().string() + ".o"));
+        const auto obj_path =
+            use_injective_name
+                ? (obj_dir / make_obj_filename(ctx.src_dir, src_file, obj_ext))
+                : (obj_dir / (src_file.stem().string() + std::string(obj_ext)));
         if (src_file.extension() == ".c") {
             entries.push_back(argo::compdb::CompileCommand{
                 .directory = root_dir,
@@ -1917,8 +2283,9 @@ build_example_targets(const PreparedBuildContext& ctx,
             }
             inputs = collect_input_paths(ex->source_path, deps->imports, pcm_by_mod);
         }
-        const auto obj_path = examples_obj_dir / (ex->name + ".o");
-        const auto exe_path = examples_dir / ex->name;
+        const auto obj_path =
+            examples_obj_dir / (ex->name + std::string(toolchain.object_extension()));
+        const auto exe_path = examples_dir / (ex->name + std::string(toolchain.exe_extension()));
 
         const bool need_compile = flags_changed || !argo::fs::is_up_to_date(obj_path, inputs);
         if (need_compile) {
@@ -1963,29 +2330,34 @@ std::string_view profile_dir_name(argo::toolchain::BuildProfile profile) noexcep
 std::map<std::string, std::string>
 inject_runtime_library_paths(const std::map<std::string, std::string>& base_env,
                              std::span<const std::string> link_dirs,
-                             std::span<const std::filesystem::path> extra_dirs) {
-#ifdef __APPLE__
-    constexpr std::string_view kLibPathEnv = "DYLD_LIBRARY_PATH";
+                             std::span<const std::filesystem::path> extra_dirs,
+                             std::string_view env_var_override) {
+#ifdef _WIN32
+    constexpr std::string_view kDefaultLibPathEnv = "PATH";
+#elif defined(__APPLE__)
+    constexpr std::string_view kDefaultLibPathEnv = "DYLD_LIBRARY_PATH";
 #else
-    constexpr std::string_view kLibPathEnv = "LD_LIBRARY_PATH";
+    constexpr std::string_view kDefaultLibPathEnv = "LD_LIBRARY_PATH";
 #endif
+    const std::string_view lib_path_env =
+        env_var_override.empty() ? kDefaultLibPathEnv : env_var_override;
+    const bool is_windows_path = (lib_path_env == "PATH");
+    const char sep = is_windows_path ? ';' : ':';
 
     std::vector<std::string> dirs;
-    auto push_dir = [&dirs](std::string_view sv) {
+    std::set<std::string, std::less<>> seen_dirs;
+    auto push_dir = [&dirs, &seen_dirs, is_windows_path](std::string_view sv) {
         if (sv.empty()) {
             return;
         }
-        if (std::ranges::find(dirs, sv) == dirs.end()) {
+        const std::string norm = is_windows_path ? to_ascii_lower_ops(sv) : std::string(sv);
+        if (seen_dirs.insert(norm).second) {
             dirs.emplace_back(sv);
         }
     };
 
     for (const auto& raw : link_dirs) {
-        std::string_view sv(raw);
-        if (sv.starts_with("-L")) {
-            sv.remove_prefix(2);
-        }
-        push_dir(sv);
+        push_dir(strip_link_dir_prefix(raw));
     }
     for (const auto& p : extra_dirs) {
         if (!p.empty()) {
@@ -1996,18 +2368,34 @@ inject_runtime_library_paths(const std::map<std::string, std::string>& base_env,
         return base_env;
     }
 
-    const std::string key(kLibPathEnv);
+    const std::string key(lib_path_env);
     std::string existing;
-    if (const auto it = base_env.find(key); it != base_env.end()) {
+    std::map<std::string, std::string> merged = base_env;
+    bool found_in_base = false;
+    if (const auto it = merged.find(key); it != merged.end()) {
         existing = it->second;
-    } else if (const char* env_val = std::getenv(key.c_str()); env_val != nullptr) {
-        existing = env_val;
+        found_in_base = true;
+    } else if (is_windows_path) {
+        const std::string key_low = to_ascii_lower_ops(key);
+        for (auto mit = merged.begin(); mit != merged.end(); ++mit) {
+            if (to_ascii_lower_ops(mit->first) == key_low) {
+                existing = mit->second;
+                found_in_base = true;
+                merged.erase(mit);
+                break;
+            }
+        }
+    }
+    if (!found_in_base) {
+        if (const char* env_val = std::getenv(key.c_str()); env_val != nullptr) {
+            existing = env_val;
+        }
     }
 
     if (!existing.empty()) {
         std::size_t pos = 0;
         while (pos <= existing.size()) {
-            const std::size_t next = existing.find(':', pos);
+            const std::size_t next = existing.find(sep, pos);
             const std::string_view part = (next == std::string::npos)
                                               ? std::string_view(existing).substr(pos)
                                               : std::string_view(existing).substr(pos, next - pos);
@@ -2022,14 +2410,59 @@ inject_runtime_library_paths(const std::map<std::string, std::string>& base_env,
     std::string joined;
     for (std::size_t i = 0; i < dirs.size(); ++i) {
         if (i > 0) {
-            joined.push_back(':');
+            joined.push_back(sep);
         }
         joined += dirs[i];
     }
 
-    std::map<std::string, std::string> merged = base_env;
     merged.insert_or_assign(key, std::move(joined));
     return merged;
+}
+
+std::vector<std::filesystem::path>
+collect_runtime_extra_dirs(const argo::toolchain::Toolchain& toolchain,
+                           const argo::toolchain::CompileOptions& opts,
+                           const std::filesystem::path& profile_dir,
+                           const std::optional<std::filesystem::path>& cdylib_path) {
+    std::vector<std::filesystem::path> extra_dirs;
+    if (cdylib_path && !cdylib_path->empty()) {
+        extra_dirs.push_back(cdylib_path->parent_path());
+    }
+    if (toolchain.runtime_lib_env_var() == "PATH") {
+        if (!profile_dir.empty()) {
+            extra_dirs.push_back(profile_dir);
+            extra_dirs.push_back(profile_dir / "deps");
+        }
+        const bool uses_san =
+            std::ranges::any_of(opts.flags, [](const std::string& f) {
+                return f.starts_with("-fsanitize=") || f.starts_with("/fsanitize=");
+            }) ||
+            std::ranges::any_of(opts.link_flags, [](const std::string& f) {
+                return f.starts_with("-fsanitize=") || f.starts_with("/fsanitize=");
+            });
+        if (uses_san) {
+            const std::filesystem::path comp_path(toolchain.cxx_compiler());
+            const auto comp_dir = comp_path.parent_path();
+            if (!comp_dir.empty()) {
+                extra_dirs.push_back(comp_dir);
+                const auto clang_lib_root = comp_dir.parent_path() / "lib" / "clang";
+                std::error_code ec;
+                if (std::filesystem::is_directory(clang_lib_root, ec) && !ec) {
+                    for (const auto& ent : std::filesystem::directory_iterator(clang_lib_root, ec)) {
+                        if (ec) {
+                            break;
+                        }
+                        std::error_code d_ec;
+                        const auto win_rt = ent.path() / "lib" / "windows";
+                        if (std::filesystem::is_directory(win_rt, d_ec) && !d_ec) {
+                            extra_dirs.push_back(win_rt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return extra_dirs;
 }
 
 argo::toolchain::CompileOptions
@@ -2080,62 +2513,81 @@ apply_target_compile_options(const argo::toolchain::CompileOptions& base,
 argo::toolchain::CompileOptions
 resolve_compile_options(const argo::manifest::Manifest& manifest,
                         argo::toolchain::BuildProfile profile,
-                        const std::filesystem::path& project_dir) noexcept {
-    const auto& prof = (profile == argo::toolchain::BuildProfile::Release)
-                           ? manifest.release_profile
-                           : manifest.dev_profile;
+                        const std::filesystem::path& project_dir, std::string_view toolchain_id,
+                        bool uses_msvc_flags) noexcept {
+    std::optional<argo::manifest::Manifest> resolved_copy;
+    const argo::manifest::Manifest* eff = &manifest;
+    if (!manifest.target_overrides.empty()) {
+        resolved_copy = argo::manifest::apply_target_overrides(
+            manifest, argo::manifest::host_target_context(toolchain_id));
+        eff = &*resolved_copy;
+    }
+
+    const auto& prof = (profile == argo::toolchain::BuildProfile::Release) ? eff->release_profile
+                                                                           : eff->dev_profile;
 
     argo::toolchain::CompileOptions opts = argo::toolchain::CompileOptions::for_profile(profile);
-    opts.cxx_standard = argo::manifest::edition_to_cxx_standard(manifest.package.edition);
+    opts.cxx_standard = argo::manifest::edition_to_cxx_standard(eff->package.edition);
     opts.opt_level = prof.opt_level;
     opts.debug = prof.debug;
-    opts.flags = manifest.build.flags;
+    opts.flags = eff->build.flags;
     for (const auto& fl : prof.flags) {
         push_unique_str(opts.flags, fl);
     }
-    for (const auto& fl : argo::manifest::lints_to_cxx_flags(manifest.lints)) {
+    for (const auto& fl :
+         translate_lints_for_toolchain(eff->lints, toolchain_id, uses_msvc_flags)) {
         push_unique_str(opts.flags, fl);
     }
-    for (const auto& lf : manifest.build.link_flags) {
+    for (const auto& lf : eff->build.link_flags) {
         append_link_flag(opts.link_flags, lf);
     }
     for (const auto& lf : prof.link_flags) {
         append_link_flag(opts.link_flags, lf);
     }
-    for (const auto& def : manifest.build.defines) {
+    for (const auto& def : eff->build.defines) {
         upsert_define_str(opts.defines, def);
     }
-    for (const auto& def : manifest.build.public_defines) {
+    for (const auto& def : eff->build.public_defines) {
         upsert_define_str(opts.defines, def);
     }
-    for (const auto& def : manifest.build.private_defines) {
+    for (const auto& def : eff->build.private_defines) {
         upsert_define_str(opts.defines, def);
     }
     if (profile == argo::toolchain::BuildProfile::Release) {
-        if (std::ranges::find(opts.flags, "-UNDEBUG") != opts.flags.end()) {
+        if (std::ranges::find(opts.flags, "-UNDEBUG") != opts.flags.end() ||
+            std::ranges::find(opts.flags, "/UNDEBUG") != opts.flags.end()) {
             std::erase(opts.defines, "NDEBUG");
         } else {
             push_unique_str(opts.defines, "NDEBUG");
         }
     }
     opts.lto = prof.lto;
-    opts.include_dirs.reserve(manifest.build.include_dirs.size());
-    for (const auto& inc : manifest.build.include_dirs) {
+    opts.crt = prof.crt;
+    opts.include_dirs.reserve(eff->build.include_dirs.size());
+    for (const auto& inc : eff->build.include_dirs) {
         opts.include_dirs.push_back(resolve_relative_path_str(inc, project_dir));
     }
-    opts.system_include_dirs.reserve(manifest.build.system_include_dirs.size());
-    for (const auto& sinc : manifest.build.system_include_dirs) {
+    opts.system_include_dirs.reserve(eff->build.system_include_dirs.size());
+    for (const auto& sinc : eff->build.system_include_dirs) {
         push_unique_str(opts.system_include_dirs, resolve_relative_path_str(sinc, project_dir));
     }
-    opts.link_dirs.reserve(manifest.build.link_dirs.size());
-    for (const auto& dir : manifest.build.link_dirs) {
+    opts.link_dirs.reserve(eff->build.link_dirs.size());
+    for (const auto& dir : eff->build.link_dirs) {
         push_unique_str(opts.link_dirs, resolve_link_dir_str(dir, project_dir));
     }
-    opts.links.reserve(manifest.build.links.size());
-    for (const auto& lib : manifest.build.links) {
+    opts.links.reserve(eff->build.links.size());
+    for (const auto& lib : eff->build.links) {
         append_resolved_link_entry(lib, project_dir, opts);
     }
-    if (manifest.build.rpath) {
+#ifdef _WIN32
+    constexpr bool kHostSupportsRpath = false;
+#else
+    constexpr bool kHostSupportsRpath = true;
+#endif
+    const bool supports_rpath =
+        kHostSupportsRpath && !uses_msvc_flags && toolchain_id != "msvc" &&
+        toolchain_id != "clang-cl";
+    if (eff->build.rpath && supports_rpath) {
         append_rpath_flags_for_link_dirs(opts);
     }
     return opts;
@@ -2212,6 +2664,9 @@ compile_private_target_units(const std::filesystem::path& src_dir,
     std::vector<PrivateUnit> units;
     units.reserve(cpp_files.size() + c_files.size());
 
+    const std::string_view obj_ext = toolchain.object_extension();
+    const auto dep_fmt = toolchain.depfile_format();
+
     for (const auto& f : cpp_files) {
         std::vector<std::filesystem::path> inputs;
         if (!supports_modules) {
@@ -2238,7 +2693,7 @@ compile_private_target_units(const std::filesystem::path& src_dir,
         }
         units.push_back(PrivateUnit{
             .source_path = f,
-            .obj_path = priv_obj_dir / make_obj_filename(src_dir, f),
+            .obj_path = priv_obj_dir / make_obj_filename(src_dir, f, obj_ext),
             .inputs = std::move(inputs),
             .is_c = false,
         });
@@ -2247,7 +2702,7 @@ compile_private_target_units(const std::filesystem::path& src_dir,
     for (const auto& cf : c_files) {
         units.push_back(PrivateUnit{
             .source_path = cf,
-            .obj_path = priv_obj_dir / make_obj_filename(src_dir, cf),
+            .obj_path = priv_obj_dir / make_obj_filename(src_dir, cf, obj_ext),
             .inputs = {cf},
             .is_c = true,
         });
@@ -2268,11 +2723,11 @@ compile_private_target_units(const std::filesystem::path& src_dir,
             .id = std::format("{}:{}", task_prefix, i),
             .deps = {},
             .work = [units_ptr, known_modules, opts_ptr, tc_ptr, runner_ptr, rebuilt_ptr,
-                     fp_changed, i]() -> std::expected<void, std::string> {
+                     fp_changed, dep_fmt, i]() -> std::expected<void, std::string> {
                 const auto& u = units_ptr[i];
-                const auto depfile = depfile_path_for(u.obj_path);
+                const auto depfile = depfile_path_for(u.obj_path, dep_fmt);
                 auto inputs = u.inputs;
-                const auto hdr_check = inspect_header_deps(depfile, u.source_path);
+                const auto hdr_check = inspect_header_deps(depfile, u.source_path, dep_fmt);
                 if (hdr_check.status == HeaderDepStatus::Valid) {
                     inputs.insert(inputs.end(), hdr_check.headers.begin(), hdr_check.headers.end());
                 }
@@ -2413,16 +2868,15 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
     std::vector<std::filesystem::path> lib_objects = std::move(ws->root_lib_objects);
     append_tail(lib_objects);
 
-    // Build `[lib]` staticlib (`lib<name>.a`) and/or cdylib (`lib<name>.so`) targets when
-    // configured. `staticlib` excludes `std.o` to prevent duplicate `std` symbols when
-    // multiple static libraries are linked into a downstream binary; `cdylib` is a final
-    // linked shared object and links `std.o` once. Per-target `[lib]` options (`sources`,
-    // `exclude`, `include_dirs`, `system_include_dirs`, `defines`, `flags`, `link_flags`)
-    // apply strictly to `[lib]` artifacts and never pollute `[[bin]]` targets.
+    // Build `[lib]` staticlib (`lib<name>.a` / `<name>.lib`) and/or cdylib
+    // (`lib<name>.so` / `<name>.dll` + import `<name>.lib`) targets when configured.
     std::optional<std::filesystem::path> staticlib_path;
     std::optional<std::filesystem::path> cdylib_path;
+    std::optional<std::filesystem::path> cdylib_import_lib_path;
     bool staticlib_rebuilt = false;
     bool cdylib_rebuilt = false;
+    const std::string_view obj_ext = toolchain.object_extension();
+    const std::string exe_ext(toolchain.exe_extension());
     const auto& lib_cfg = root_pkg.manifest.lib;
     const bool want_staticlib =
         exec.build_archive_targets && lib_cfg.has_crate_type("staticlib");
@@ -2468,14 +2922,15 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
             if (!lib_cfg.exclude.empty() &&
                 matches_source_exclude(root_pkg.root_dir, mod.source_path, lib_cfg.exclude)) {
                 excluded_root_objs.insert(
-                    ctx->obj_dir / make_module_bmi_filename(mod.module_name, ".o"));
+                    ctx->obj_dir / make_module_bmi_filename(mod.module_name, obj_ext));
             }
         }
         for (const auto& src : root_plan.sources) {
             if (is_root_bin_src(src.source_path)) {
                 continue;
             }
-            const auto obj = ctx->obj_dir / make_obj_filename(ctx->src_dir, src.source_path);
+            const auto obj =
+                ctx->obj_dir / make_obj_filename(ctx->src_dir, src.source_path, obj_ext);
             if (!lib_cfg.exclude.empty() &&
                 matches_source_exclude(root_pkg.root_dir, src.source_path, lib_cfg.exclude)) {
                 excluded_root_objs.insert(obj);
@@ -2491,7 +2946,7 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
             }
         }
         for (const auto& c_src : root_plan.c_sources) {
-            const auto obj = ctx->obj_dir / make_obj_filename(ctx->src_dir, c_src);
+            const auto obj = ctx->obj_dir / make_obj_filename(ctx->src_dir, c_src, obj_ext);
             if (!lib_cfg.exclude.empty() &&
                 matches_source_exclude(root_pkg.root_dir, c_src, lib_cfg.exclude)) {
                 excluded_root_objs.insert(obj);
@@ -2561,7 +3016,8 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
         const bool lib_fp_changed = flags_changed || lib_priv_res->flags_changed;
 
         if (want_staticlib && !staticlib_objs.empty()) {
-            const auto archive_out = ctx->profile_dir / std::format("lib{}.a", lib_name);
+            const std::string staticlib_fname = toolchain.static_lib_filename(lib_name);
+            const auto archive_out = ctx->profile_dir / staticlib_fname;
             const auto staticlib_fp_file = ctx->deps_dir / root_pkg.name / ".staticlib_fingerprint";
             std::string staticlib_sig = toolchain.fingerprint(lib_compile_opts);
             for (const auto& obj : staticlib_objs) {
@@ -2587,7 +3043,7 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
                 if (active_timings != nullptr) {
                     active_timings->record(argo::build::TimingEvent{
                         .id = timing_prefix + "staticlib:" + lib_name,
-                        .label = std::format("lib{}.a (staticlib)", lib_name),
+                        .label = std::format("{} (staticlib)", staticlib_fname),
                         .package = root_pkg.name,
                         .phase = "ar",
                         .start_ms = t0,
@@ -2607,7 +3063,8 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
             if (!std_mod->obj.empty() && seen_objs.insert(std_mod->obj).second) {
                 cdylib_objs.push_back(std_mod->obj);
             }
-            const auto so_out = ctx->profile_dir / std::format("lib{}.so", lib_name);
+            const std::string cdylib_fname = toolchain.shared_lib_filename(lib_name);
+            const auto so_out = ctx->profile_dir / cdylib_fname;
             const auto cdylib_fp_file = ctx->deps_dir / root_pkg.name / ".cdylib_fingerprint";
             std::string cdylib_sig = toolchain.fingerprint(cdylib_opts);
             for (const auto& obj : cdylib_objs) {
@@ -2631,7 +3088,7 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
                 if (active_timings != nullptr) {
                     active_timings->record(argo::build::TimingEvent{
                         .id = timing_prefix + "cdylib:" + lib_name,
-                        .label = std::format("lib{}.so (cdylib)", lib_name),
+                        .label = std::format("{} (cdylib)", cdylib_fname),
                         .package = root_pkg.name,
                         .phase = "link",
                         .start_ms = t0,
@@ -2644,6 +3101,13 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
                 any_rebuilt = true;
             }
             cdylib_path = so_out;
+            const std::string implib_fname = toolchain.import_lib_filename(lib_name);
+            if (!implib_fname.empty()) {
+                const auto implib_candidate = ctx->profile_dir / implib_fname;
+                if (argo::fs::exists(implib_candidate).value_or(false)) {
+                    cdylib_import_lib_path = implib_candidate;
+                }
+            }
         }
     }
 
@@ -2659,10 +3123,10 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
 
         auto link_one_binary = [&ctx, &ws, &lib_objects, &toolchain, &runner, active_timings,
                                 &timing_prefix, flags_changed, &any_rebuilt, &root_pkg, &bin_specs,
-                                jobs](const std::string& bin_name,
-                                      const std::filesystem::path& bin_src)
+                                &exe_ext, jobs](const std::string& bin_name,
+                                                const std::filesystem::path& bin_src)
             -> std::expected<std::filesystem::path, std::string> {
-            auto exe_path = ctx->profile_dir / bin_name;
+            auto exe_path = ctx->profile_dir / (bin_name + exe_ext);
             const auto spec_it = bin_specs.find(bin_name);
             const argo::manifest::TargetSpec* spec =
                 (spec_it != bin_specs.end()) ? spec_it->second : nullptr;
@@ -2935,6 +3399,7 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
         cas_misses,
         staticlib_rebuilt,
         cdylib_rebuilt,
+        std::move(cdylib_import_lib_path),
     };
 }
 
@@ -2998,15 +3463,14 @@ run_project(const std::filesystem::path& project_dir, argo::toolchain::BuildProf
     for (const auto& a : program_args) {
         args.push_back(a);
     }
-    std::vector<std::filesystem::path> extra_dirs;
-    if (built->cdylib_path) {
-        extra_dirs.push_back(built->cdylib_path->parent_path());
-    }
+    const auto extra_dirs = collect_runtime_extra_dirs(
+        toolchain, built->effective_opts, built->profile_dir, built->cdylib_path);
     argo::process::CommandSpec spec;
     spec.args = std::move(args);
     spec.capture_output = false;
     spec.env_overrides = inject_runtime_library_paths(
-        exec.env_overrides, built->effective_opts.link_dirs, extra_dirs);
+        exec.env_overrides, built->effective_opts.link_dirs, extra_dirs,
+        toolchain.runtime_lib_env_var());
 
     const auto res = runner.run(spec);
     if (!res) {
@@ -3052,15 +3516,14 @@ run_example(const std::filesystem::path& project_dir, argo::toolchain::BuildProf
     for (const auto& a : program_args) {
         args.push_back(a);
     }
-    std::vector<std::filesystem::path> extra_dirs;
-    if (built->cdylib_path) {
-        extra_dirs.push_back(built->cdylib_path->parent_path());
-    }
+    const auto extra_dirs = collect_runtime_extra_dirs(
+        toolchain, built->effective_opts, built->profile_dir, built->cdylib_path);
     argo::process::CommandSpec spec;
     spec.args = std::move(args);
     spec.capture_output = false;
     spec.env_overrides = inject_runtime_library_paths(
-        exec.env_overrides, built->effective_opts.link_dirs, extra_dirs);
+        exec.env_overrides, built->effective_opts.link_dirs, extra_dirs,
+        toolchain.runtime_lib_env_var());
 
     const auto res = runner.run(spec);
     if (!res) {
@@ -3089,6 +3552,7 @@ namespace {
     std::vector<BmiTaggedMod> upstream_non_std_modules;
 
     const std::string_view bmi_ext = toolchain.module_extension();
+    const auto dep_fmt = toolchain.depfile_format();
     const argo::toolchain::Toolchain* tc_ptr = &toolchain;
     argo::process::ProcessRunner* runner_ptr = &runner;
 
@@ -3161,12 +3625,13 @@ namespace {
                 .id = "dep-pcm:" + pkg.name + ":" + plan.ordered_modules[i].module_name,
                 .deps = std::move(deps),
                 .work = [plan_ptr, all_pcm_ptr, pcms_ptr, mod_maps_ptr, po_ptr, tc_ptr, runner_ptr,
-                         rebuilt_ptr, dep_flags_changed, i]() -> std::expected<void, std::string> {
+                         rebuilt_ptr, dep_flags_changed, dep_fmt,
+                         i]() -> std::expected<void, std::string> {
                     const auto& mod = plan_ptr->ordered_modules[i];
                     const auto& pcm_out = (*pcms_ptr)[i];
                     auto inputs = collect_input_paths(mod.source_path, mod.imports, *all_pcm_ptr);
-                    const auto depfile = depfile_path_for(pcm_out);
-                    const auto hdr_check = inspect_header_deps(depfile, mod.source_path);
+                    const auto depfile = depfile_path_for(pcm_out, dep_fmt);
+                    const auto hdr_check = inspect_header_deps(depfile, mod.source_path, dep_fmt);
                     const bool hdr_invalid = (hdr_check.status == HeaderDepStatus::Invalidated);
                     if (hdr_check.status == HeaderDepStatus::Valid) {
                         inputs.insert(inputs.end(), hdr_check.headers.begin(),
@@ -3272,6 +3737,7 @@ check_project_impl(const std::filesystem::path& project_dir, argo::toolchain::Bu
 
     const auto& plan = ctx->plans.back();
     const std::string_view bmi_ext = toolchain.module_extension();
+    const auto dep_fmt = toolchain.depfile_format();
     const std::size_t mod_count = plan.ordered_modules.size();
     const bool root_bmi_flags_changed = (pkg_bmi_flags_changed.back() != 0U);
     std::map<std::string, std::size_t, std::less<>> local_mod_index;
@@ -3320,13 +3786,13 @@ check_project_impl(const std::filesystem::path& project_dir, argo::toolchain::Bu
             .id = "pcm:" + plan.ordered_modules[i].module_name,
             .deps = std::move(deps),
             .work = [plan_ptr, deps_ptr, pcms_ptr, mod_maps_ptr, opts_ptr, tc_ptr, runner_ptr,
-                     root_bmi_flags_changed, i]() -> std::expected<void, std::string> {
+                     root_bmi_flags_changed, dep_fmt, i]() -> std::expected<void, std::string> {
                 const auto& mod = plan_ptr->ordered_modules[i];
                 const auto& pcm_out = (*pcms_ptr)[i];
                 auto inputs =
                     collect_input_paths(mod.source_path, mod.imports, deps_ptr->pcm_by_mod);
-                const auto depfile = depfile_path_for(pcm_out);
-                const auto hdr_check = inspect_header_deps(depfile, mod.source_path);
+                const auto depfile = depfile_path_for(pcm_out, dep_fmt);
+                const auto hdr_check = inspect_header_deps(depfile, mod.source_path, dep_fmt);
                 const bool hdr_invalid = (hdr_check.status == HeaderDepStatus::Invalidated);
                 if (hdr_check.status == HeaderDepStatus::Valid) {
                     inputs.insert(inputs.end(), hdr_check.headers.begin(), hdr_check.headers.end());
@@ -3524,6 +3990,7 @@ install_project(const std::filesystem::path& project_dir, const std::filesystem:
     }
 
     const auto bin_dir = install_root / "bin";
+    const std::string exe_ext(toolchain.exe_extension());
     std::vector<std::filesystem::path> installed;
 
     if (!bin_name.empty()) {
@@ -3531,7 +3998,7 @@ install_project(const std::filesystem::path& project_dir, const std::filesystem:
         if (it == built->binaries.end()) {
             return std::unexpected(std::format("no binary target named '{}'", bin_name));
         }
-        auto dst = bin_dir / it->first;
+        auto dst = bin_dir / (it->first + exe_ext);
         if (auto r = argo::fs::install_executable(it->second, dst); !r) {
             return std::unexpected(r.error());
         }
@@ -3541,7 +4008,7 @@ install_project(const std::filesystem::path& project_dir, const std::filesystem:
 
     installed.reserve(built->binaries.size());
     for (const auto& [name, src_exe] : built->binaries) {
-        auto dst = bin_dir / name;
+        auto dst = bin_dir / (name + exe_ext);
         if (auto r = argo::fs::install_executable(src_exe, dst); !r) {
             return std::unexpected(r.error());
         }
@@ -3720,6 +4187,7 @@ install_project_ext(const std::filesystem::path& cwd, const InstallRequest& req,
     }
 
     const auto bin_dir = req.install_root / "bin";
+    const std::string exe_ext(toolchain.exe_extension());
     std::vector<std::filesystem::path> installed_paths;
     std::vector<std::string> installed_names;
 
@@ -3728,7 +4196,7 @@ install_project_ext(const std::filesystem::path& cwd, const InstallRequest& req,
         if (it == built->binaries.end()) {
             return std::unexpected(std::format("no binary target named '{}'", req.bin_name));
         }
-        auto dst = bin_dir / it->first;
+        auto dst = bin_dir / (it->first + exe_ext);
         if (auto r = argo::fs::install_executable(it->second, dst); !r) {
             return std::unexpected(r.error());
         }
@@ -3736,7 +4204,7 @@ install_project_ext(const std::filesystem::path& cwd, const InstallRequest& req,
         installed_paths.push_back(std::move(dst));
     } else {
         for (const auto& [name, src_exe] : built->binaries) {
-            auto dst = bin_dir / name;
+            auto dst = bin_dir / (name + exe_ext);
             if (auto r = argo::fs::install_executable(src_exe, dst); !r) {
                 return std::unexpected(r.error());
             }
@@ -3809,12 +4277,28 @@ uninstall_packages(const std::filesystem::path& install_root,
             [&pkg](const argo::config::InstalledPackage& p) { return p.name == pkg; });
         if (it != tracked->installs.end()) {
             for (const auto& bin : it->bins) {
+                std::filesystem::path target_bin = bin_dir / bin;
+#ifdef _WIN32
+                if (!ends_with_ci_ops(bin, ".exe") &&
+                    !argo::fs::exists(target_bin).value_or(false)) {
+                    const auto with_exe = bin_dir / (bin + ".exe");
+                    if (argo::fs::exists(with_exe).value_or(false)) {
+                        target_bin = with_exe;
+                    }
+                }
+#endif
                 std::error_code ec;
-                std::filesystem::remove(bin_dir / bin, ec);
+                std::filesystem::remove(target_bin, ec);
                 if (ec) {
                     return std::unexpected(std::format("failed to remove '{}': {}",
-                                                       (bin_dir / bin).string(), ec.message()));
+                                                       target_bin.string(), ec.message()));
                 }
+#ifdef _WIN32
+                auto old_bin = target_bin;
+                old_bin += ".old";
+                std::error_code old_ec;
+                std::filesystem::remove(old_bin, old_ec);
+#endif
                 removed_bins.push_back(bin);
             }
             tracked->installs.erase(it);

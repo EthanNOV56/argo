@@ -175,6 +175,30 @@ build_env_map(const BuildScriptEnv& env, const std::map<std::string, std::string
     return snap;
 }
 
+[[nodiscard]] bool env_key_equal(std::string_view a, std::string_view b) noexcept {
+#ifdef _WIN32
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = static_cast<char>(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = static_cast<char>(cb - 'A' + 'a');
+        }
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return a == b;
+#endif
+}
+
 [[nodiscard]] WatchedEnvSnapshot
 snapshot_env(const std::string& key, const std::map<std::string, std::string>& injected_env) {
     WatchedEnvSnapshot snap;
@@ -184,6 +208,15 @@ snapshot_env(const std::string& key, const std::map<std::string, std::string>& i
         snap.value = it->second;
         return snap;
     }
+#ifdef _WIN32
+    for (const auto& [k, v] : injected_env) {
+        if (env_key_equal(k, key)) {
+            snap.has_value = true;
+            snap.value = v;
+            return snap;
+        }
+    }
+#endif
     if (const char* val = std::getenv(key.c_str()); val != nullptr) {
         snap.has_value = true;
         snap.value = val;

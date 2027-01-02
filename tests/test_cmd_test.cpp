@@ -1,13 +1,66 @@
 import std;
 import argo.test;
 import argo.build;
+import argo.build.engine;
 import argo.cmd.scaffold;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.toolchain;
+import argo.toolchain.msvc;
+import argo.toolchain.clang_cl;
 
 namespace {
+
+[[nodiscard]] std::expected<std::unique_ptr<argo::toolchain::Toolchain>, std::string>
+discover_test_toolchain(argo::process::ProcessRunner& runner,
+                        bool use_global_std_cache = true) {
+    std::string requested;
+    if (const char* env = std::getenv("ARGO_TEST_TOOLCHAIN")) {
+        requested = env;
+    }
+#ifdef _WIN32
+    if (requested.empty()) {
+        requested = "msvc";
+    }
+    if (requested == "msvc") {
+        auto cfg = argo::toolchain::discover_msvc_config(runner);
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        cfg->use_global_std_cache = use_global_std_cache;
+        return std::make_unique<argo::toolchain::MsvcToolchain>(std::move(*cfg));
+    }
+    if (requested == "clang-cl" || requested == "clang_cl") {
+        auto cfg = argo::toolchain::discover_clang_cl_config(runner);
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        cfg->use_global_std_cache = use_global_std_cache;
+        return std::make_unique<argo::toolchain::ClangClToolchain>(std::move(*cfg));
+    }
+    if (requested == "clang") {
+        auto cfg = argo::toolchain::discover_clang_config();
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        cfg->use_global_std_cache = use_global_std_cache;
+        return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
+    }
+    return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN: " + requested);
+#else
+    (void)runner;
+    if (!requested.empty() && requested != "clang") {
+        return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN on POSIX: " + requested);
+    }
+    auto cfg = argo::toolchain::discover_clang_config();
+    if (!cfg) {
+        return std::unexpected(cfg.error());
+    }
+    cfg->use_global_std_cache = use_global_std_cache;
+    return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
+#endif
+}
 
 class FakeProcessRunner final : public argo::process::ProcessRunner {
   public:
@@ -23,7 +76,7 @@ class FakeProcessRunner final : public argo::process::ProcessRunner {
     }
 };
 
-class RecordingPosixRunner final : public argo::process::ProcessRunner {
+class RecordingNativeRunner final : public argo::process::ProcessRunner {
   public:
     std::mutex mtx;
     std::vector<argo::process::CommandSpec> recorded;
@@ -38,7 +91,7 @@ class RecordingPosixRunner final : public argo::process::ProcessRunner {
     }
 
   private:
-    argo::process::PosixProcessRunner inner_{};
+    argo::process::NativeProcessRunner inner_{};
 };
 
 } // namespace
@@ -161,13 +214,19 @@ int main() {
                    "bench_project rejects repeat == 0");
     }
 
-    // 2. Real Clang 21 end-to-end `argo test` on a binary + module project!
+    // 2. Real end-to-end `argo test` on a binary + module project!
     {
-        auto cfg = argo::toolchain::discover_clang_config();
-        ctx.expect(cfg.has_value(), "discover local Clang 21 config for E2E test_project");
-        if (cfg) {
-            const ClangToolchain real_tc(std::move(*cfg));
-            argo::process::StdSystemRunner real_runner;
+        argo::process::NativeProcessRunner real_runner;
+        auto tc_exp = discover_test_toolchain(real_runner);
+        ctx.expect(tc_exp.has_value(),
+                   tc_exp ? "discover local toolchain for E2E test_project"
+                          : ("discover local toolchain failed: " + tc_exp.error()));
+        if (tc_exp) {
+            const argo::toolchain::Toolchain& real_tc = **tc_exp;
+            const std::string obj_ext(real_tc.object_extension());
+            const std::string exe_ext(real_tc.exe_extension());
+            const auto dep_fmt = real_tc.depfile_format();
+            const bool msvc_flags = real_tc.uses_msvc_flags();
 
             const auto proj = tmp->path() / "calc_app";
             ctx.expect(argo::cmd::new_project(proj, argo::cmd::ProjectKind::Bin).has_value(),
@@ -222,7 +281,7 @@ int main() {
             // edits for BOTH tests/ and benches/, and harness .fingerprint invalidation even when
             // library .fingerprint was already updated by `argo build`!
             {
-                argo::process::PosixProcessRunner posix_runner;
+                argo::process::NativeProcessRunner native_runner;
                 const auto hproj = tmp->path() / "harness_cache_app";
                 ctx.expect(argo::fs::create_directories(hproj / "include").has_value(),
                            "mkdir harness_cache_app/include");
@@ -308,39 +367,43 @@ int main() {
 
                 // Issue #5: missing test_args fails, matching test_args passes
                 const auto no_arg_sum = argo::build::test_project(
-                    hproj, BuildProfile::Debug, "", real_tc, posix_runner, 2, default_exec, {});
+                    hproj, BuildProfile::Debug, "", real_tc, native_runner, 2, default_exec, {});
                 ctx.expect(no_arg_sum.has_value() && no_arg_sum->failed == 1,
                            "test fails when expected test_args are not forwarded");
 
                 const std::vector<std::string> expect_10 = {"--expect", "10"};
                 const auto t_run1 = argo::build::test_project(
-                    hproj, BuildProfile::Debug, "", real_tc, posix_runner, 2, default_exec,
+                    hproj, BuildProfile::Debug, "", real_tc, native_runner, 2, default_exec,
                     expect_10);
                 ctx.expect(t_run1.has_value() && t_run1->passed == 1 && t_run1->failed == 0,
                            "test_project forwards test_args and passes with SHARED_VAL==10");
 
-                const auto test_dep = hproj / "target" / "debug" / "tests" / "harness_cache_app" /
-                                      "obj" / "hdr_test.o.d";
+                const auto test_dep = argo::build::depfile_path_for(
+                    hproj / "target" / "debug" / "tests" / "harness_cache_app" / "obj" /
+                        ("hdr_test" + obj_ext),
+                    dep_fmt);
                 const auto test_fp = hproj / "target" / "debug" / "tests" / "harness_cache_app" /
                                      "obj" / ".fingerprint";
                 ctx.expect(argo::fs::exists(test_dep).value_or(false),
-                           "test harness emitted hdr_test.o.d depfile");
+                           "test harness emitted hdr_test depfile");
                 ctx.expect(argo::fs::exists(test_fp).value_or(false),
                            "test harness persisted obj/.fingerprint");
 
                 // Initial bench run with SHARED_VAL==10
                 const std::vector<std::string> b_expect_10 = {"10"};
                 const auto b_run1 = argo::build::bench_project(
-                    hproj, "", b_expect_10, real_tc, posix_runner, 2, default_exec);
+                    hproj, "", b_expect_10, real_tc, native_runner, 2, default_exec);
                 ctx.expect(b_run1.has_value() && b_run1->passed == 1 && b_run1->failed == 0,
                            "bench_project passes with SHARED_VAL==10");
 
-                const auto bench_dep = hproj / "target" / "release" / "benches" /
-                                       "harness_cache_app" / "obj" / "hdr_bench.o.d";
+                const auto bench_dep = argo::build::depfile_path_for(
+                    hproj / "target" / "release" / "benches" / "harness_cache_app" / "obj" /
+                        ("hdr_bench" + obj_ext),
+                    dep_fmt);
                 const auto bench_fp = hproj / "target" / "release" / "benches" /
                                       "harness_cache_app" / "obj" / ".fingerprint";
                 ctx.expect(argo::fs::exists(bench_dep).value_or(false),
-                           "bench harness emitted hdr_bench.o.d depfile");
+                           "bench harness emitted hdr_bench depfile");
                 ctx.expect(argo::fs::exists(bench_fp).value_or(false),
                            "bench harness persisted obj/.fingerprint");
 
@@ -348,44 +411,47 @@ int main() {
                 write_hdr_val(20);
                 const std::vector<std::string> expect_20 = {"--expect", "20"};
                 const auto t_run2 = argo::build::test_project(
-                    hproj, BuildProfile::Debug, "", real_tc, posix_runner, 2, default_exec,
+                    hproj, BuildProfile::Debug, "", real_tc, native_runner, 2, default_exec,
                     expect_20);
                 ctx.expect(t_run2.has_value() && t_run2->passed == 1 && t_run2->failed == 0,
                            "editing header recompiles tests/hdr_test.cpp -> SHARED_VAL==20");
 
                 const std::vector<std::string> b_expect_20 = {"20"};
                 const auto b_run2 = argo::build::bench_project(
-                    hproj, "", b_expect_20, real_tc, posix_runner, 2, default_exec);
+                    hproj, "", b_expect_20, real_tc, native_runner, 2, default_exec);
                 ctx.expect(b_run2.has_value() && b_run2->passed == 1 && b_run2->failed == 0,
                            "editing header recompiles benches/hdr_bench.cpp -> SHARED_VAL==20");
 
                 // Issue #8b: Switch [profile.release] flags, run `build_project` FIRST so the
                 // library `.fingerprint` is already updated (`built->flags_changed == false`),
-                // then verify `bench_project` STILL recompiles hdr_bench.o via its own
+                // then verify `bench_project` STILL recompiles hdr_bench obj via its own
                 // `benches/.../obj/.fingerprint`!
+                const std::string extra_bench_flag =
+                    msvc_flags ? "/DEXTRA_BENCH_FLAG=7" : "-DEXTRA_BENCH_FLAG=7";
                 ctx.expect(argo::fs::write_text_file(
                                hproj / "Argo.toml",
-                               "[package]\n"
-                               "name = \"harness_cache_app\"\n"
-                               "version = \"0.1.0\"\n"
-                               "edition = \"23\"\n\n"
-                               "[build]\n"
-                               "include_dirs = [\"include\"]\n\n"
-                               "[profile.release]\n"
-                               "opt_level = 3\n"
-                               "debug = false\n"
-                               "flags = [\"-DEXTRA_BENCH_FLAG=7\"]\n")
+                               std::format("[package]\n"
+                                           "name = \"harness_cache_app\"\n"
+                                           "version = \"0.1.0\"\n"
+                                           "edition = \"23\"\n\n"
+                                           "[build]\n"
+                                           "include_dirs = [\"include\"]\n\n"
+                                           "[profile.release]\n"
+                                           "opt_level = 3\n"
+                                           "debug = false\n"
+                                           "flags = [\"{}\"]\n",
+                                           extra_bench_flag))
                                .has_value(),
-                           "update [profile.release] flags with -DEXTRA_BENCH_FLAG=7");
+                           "update [profile.release] flags with EXTRA_BENCH_FLAG=7");
 
                 const auto pre_build = argo::build::build_project(
-                    hproj, BuildProfile::Release, real_tc, posix_runner, 2, default_exec);
+                    hproj, BuildProfile::Release, real_tc, native_runner, 2, default_exec);
                 ctx.expect(pre_build.has_value(),
                            "pre-bench Release build updates library .fingerprint");
 
                 const std::vector<std::string> b_expect_27 = {"27"};
                 const auto b_run3 = argo::build::bench_project(
-                    hproj, "", b_expect_27, real_tc, posix_runner, 2, default_exec);
+                    hproj, "", b_expect_27, real_tc, native_runner, 2, default_exec);
                 ctx.expect(b_run3.has_value() && b_run3->passed == 1 && b_run3->failed == 0,
                            "bench_project recompiles harness on flag switch even when library "
                            ".fingerprint was already updated (20 + 7 == 27)");
@@ -395,7 +461,7 @@ int main() {
             // (Debug) produce executables on disk WITHOUT executing them, and they run cleanly
             // afterward.
             {
-                RecordingPosixRunner rec_runner;
+                RecordingNativeRunner rec_runner;
                 const auto bproj = tmp->path() / "build_targets_pkg";
                 ctx.expect(argo::fs::create_directories(bproj / "src").has_value(),
                            "mkdir build_targets_pkg/src");
@@ -442,14 +508,14 @@ int main() {
                 const auto built_benches = argo::build::build_bench_targets(
                     bproj, BuildProfile::Release, "", real_tc, rec_runner, 2);
                 ctx.expect(built_benches.has_value(), "build_bench_targets (Release) succeeds");
-                const auto expected_bench =
-                    bproj / "target" / "release" / "benches" / "build_targets_pkg" / "bench_math";
+                const auto expected_bench = bproj / "target" / "release" / "benches" /
+                                            "build_targets_pkg" / ("bench_math" + exe_ext);
                 if (built_benches) {
                     ctx.expect_eq(built_benches->size(), std::size_t{1},
                                   "build_bench_targets returned 1 executable");
                     if (built_benches->size() == 1) {
                         ctx.expect_eq((*built_benches)[0].string(), expected_bench.string(),
-                                      "built bench path is target/release/benches/<pkg>/bench_math");
+                                      "built bench path matches target/release/benches/<pkg>/bench_math");
                     }
                 }
                 ctx.expect(argo::fs::exists(expected_bench).value_or(false),
@@ -458,14 +524,14 @@ int main() {
                 const auto built_tests = argo::build::build_test_targets(
                     bproj, BuildProfile::Debug, "", real_tc, rec_runner, 2);
                 ctx.expect(built_tests.has_value(), "build_test_targets (Debug) succeeds");
-                const auto expected_test =
-                    bproj / "target" / "debug" / "tests" / "build_targets_pkg" / "test_math";
+                const auto expected_test = bproj / "target" / "debug" / "tests" /
+                                           "build_targets_pkg" / ("test_math" + exe_ext);
                 if (built_tests) {
                     ctx.expect_eq(built_tests->size(), std::size_t{1},
                                   "build_test_targets returned 1 executable");
                     if (built_tests->size() == 1) {
                         ctx.expect_eq((*built_tests)[0].string(), expected_test.string(),
-                                      "built test path is target/debug/tests/<pkg>/test_math");
+                                      "built test path matches target/debug/tests/<pkg>/test_math");
                     }
                 }
                 ctx.expect(argo::fs::exists(expected_test).value_or(false),
@@ -484,7 +550,7 @@ int main() {
                            "build_bench_targets & build_test_targets do NOT execute built binaries");
 
                 // Execute both built executables afterward and verify exit 0 + output
-                argo::process::PosixProcessRunner exec_runner;
+                argo::process::NativeProcessRunner exec_runner;
                 {
                     argo::process::CommandSpec spec;
                     spec.args = {expected_bench.string()};
@@ -511,14 +577,14 @@ int main() {
                            "build_bench_targets with unmatched filter returns empty vector");
             }
 
-            // Multi-Edition C++17 `test_project` & `build_test_targets` (real Clang 21):
+            // Multi-Edition C++17 `test_project` & `build_test_targets`:
             // compiles & runs traditional C++17 library + tests (including legacy `import`/
-            // `module` identifiers) WITHOUT building `std.pcm`, and C++20 tests cleanly reject
+            // `module` identifiers) WITHOUT building `std` BMI, and C++20 tests cleanly reject
             // `import std;`.
-            if (auto ed17_cfg = argo::toolchain::discover_clang_config()) {
-                ed17_cfg->use_global_std_cache = false;
-                const ClangToolchain ed17_tc(std::move(*ed17_cfg));
-                RecordingPosixRunner ed17_runner;
+            if (auto ed17_tc_exp = discover_test_toolchain(real_runner,
+                                                           /*use_global_std_cache=*/false)) {
+                const argo::toolchain::Toolchain& ed17_tc = **ed17_tc_exp;
+                RecordingNativeRunner ed17_runner;
 
                 const auto ed17_proj = tmp->path() / "ed17_test_pkg";
                 ctx.expect(argo::fs::create_directories(ed17_proj / "include").has_value(),
@@ -544,14 +610,22 @@ int main() {
                 ctx.expect(argo::fs::write_text_file(
                                ed17_proj / "src" / "ed17_math.cpp",
                                "#include \"ed17_math.hpp\"\n"
+                               "#ifdef _MSC_VER\n"
+                               "static_assert(_MSVC_LANG == 201703L, \"expected C++17\");\n"
+                               "#else\n"
                                "static_assert(__cplusplus == 201703L, \"expected C++17\");\n"
+                               "#endif\n"
                                "int ed17_add(int a, int b) { return a + b; }\n")
                                .has_value(),
                            "write ed17_math.cpp");
                 ctx.expect(argo::fs::write_text_file(
                                ed17_proj / "tests" / "classic_test.cpp",
                                "#include \"ed17_math.hpp\"\n"
+                               "#ifdef _MSC_VER\n"
+                               "static_assert(_MSVC_LANG == 201703L, \"expected C++17 test\");\n"
+                               "#else\n"
                                "static_assert(__cplusplus == 201703L, \"expected C++17 test\");\n"
+                               "#endif\n"
                                "int main() {\n"
                                "    int module = 20;\n"
                                "    int import = 22;\n"
@@ -576,17 +650,18 @@ int main() {
 
                 ctx.expect(!argo::fs::exists(ed17_proj / "target" / "debug" / "std").value_or(true),
                            "edition = \"17\" test_project does NOT create target/debug/std");
-                bool saw_std_cppm = false;
+                bool saw_std_mod = false;
                 for (const auto& cmd : ed17_runner.recorded) {
                     for (const auto& arg : cmd.args) {
-                        if (arg.ends_with("std.cppm") || arg.contains("-fmodule-file=std=")) {
-                            saw_std_cppm = true;
+                        if (arg.ends_with("std.cppm") || arg.ends_with("std.ixx") ||
+                            arg.contains("-fmodule-file=std=") || arg.starts_with("std=")) {
+                            saw_std_mod = true;
                         }
                     }
                 }
-                ctx.expect(!saw_std_cppm,
-                           "edition = \"17\" test_project never compiles std.cppm or passes "
-                           "-fmodule-file=std=");
+                ctx.expect(!saw_std_mod,
+                           "edition = \"17\" test_project never compiles std module or passes "
+                           "std BMI reference");
 
                 // C++20 test importing `std;` must be rejected cleanly
                 const auto ed20_proj = tmp->path() / "ed20_bad_test_pkg";
@@ -680,27 +755,33 @@ int main() {
                                    "#error \"ignored_bad.cpp must be excluded by [[test]].exclude\"\n")
                                    .has_value(),
                                "write test/ignored_bad.cpp");
+                    const std::string mf_warn_flags =
+                        ed17_tc.uses_msvc_flags() ? "[\"/W4\", \"/WX\"]"
+                                                  : "[\"-Wall\", \"-Wextra\", \"-Werror\"]";
+                    const std::string mf_link_flags =
+                        (ed17_tc.runtime_lib_env_var() == "PATH") ? "[]" : "[\"-pthread\"]";
                     ctx.expect(argo::fs::write_text_file(
                                    mf_proj / "Argo.toml",
-                                   "[package]\n"
-                                   "name = \"multifile_test_pkg\"\n"
-                                   "version = \"0.1.0\"\n"
-                                   "edition = \"17\"\n\n"
-                                   "[build]\n"
-                                   "flags = [\"-Wall\", \"-Wextra\", \"-Werror\"]\n\n"
-                                   "[[test]]\n"
-                                   "name = \"unit_suite\"\n"
-                                   "path = \"test/runner_main.cpp\"\n"
-                                   "sources = [\"test/**/*.cpp\"]\n"
-                                   "exclude = [\"test/ignored_bad.cpp\"]\n"
-                                   "include_dirs = [\"test\"]\n"
-                                   "system_include_dirs = [\"third_party\"]\n"
-                                   "defines = [\"SUITE_EXPECTED=42\"]\n"
-                                   "link_flags = [\"-pthread\"]\n")
+                                   std::format("[package]\n"
+                                               "name = \"multifile_test_pkg\"\n"
+                                               "version = \"0.1.0\"\n"
+                                               "edition = \"17\"\n\n"
+                                               "[build]\n"
+                                               "flags = {}\n\n"
+                                               "[[test]]\n"
+                                               "name = \"unit_suite\"\n"
+                                               "path = \"test/runner_main.cpp\"\n"
+                                               "sources = [\"test/**/*.cpp\"]\n"
+                                               "exclude = [\"test/ignored_bad.cpp\"]\n"
+                                               "include_dirs = [\"test\"]\n"
+                                               "system_include_dirs = [\"third_party\"]\n"
+                                               "defines = [\"SUITE_EXPECTED=42\"]\n"
+                                               "link_flags = {}\n",
+                                               mf_warn_flags, mf_link_flags))
                                    .has_value(),
                                "write multifile_test_pkg Argo.toml");
 
-                    argo::process::PosixProcessRunner mf_runner;
+                    argo::process::NativeProcessRunner mf_runner;
                     const auto built_mf = argo::build::build_test_targets(
                         mf_proj, BuildProfile::Debug, "", ed17_tc, mf_runner, 2);
                     ctx.expect(built_mf.has_value() && built_mf->size() == 1,
@@ -746,7 +827,7 @@ int main() {
                                    .has_value(),
                                "write tests/smoke_cc.cc");
 
-                    argo::process::PosixProcessRunner cc_runner;
+                    argo::process::NativeProcessRunner cc_runner;
                     const auto cc_sum = argo::build::test_project(
                         cc_test_proj, BuildProfile::Debug, "", ed17_tc, cc_runner, 2);
                     ctx.expect(cc_sum.has_value() && cc_sum->passed == 1 && cc_sum->failed == 0,

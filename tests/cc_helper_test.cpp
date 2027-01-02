@@ -3,6 +3,7 @@ import argo.cc;
 import argo.fs;
 import argo.process;
 import argo.test;
+import argo.toolchain.vs_env;
 
 namespace {
 
@@ -101,6 +102,85 @@ int main() {
                               "argo:rerun-if-changed=" + (tmp->path() / "a.c").string(),
                               "rerun-if-changed for a.c");
             }
+
+            // 1b. Mocked MSVC (`cl.exe` + `lib.exe`) argv + `.obj`/`.lib` verification
+            RecordingRunner msvc_runner;
+            argo::cc::Build mb;
+            mb.file(tmp->path() / "a.c")
+                .include(tmp->path() / "include")
+                .define("ENABLE_FAST")
+                .define("VERSION", "42")
+                .flag("/wd4996")
+                .cpp(false)
+                .std_ver("c17")
+                .opt_level(2)
+                .debug(true)
+                .warnings(true)
+                .compiler("cl.exe")
+                .archiver("lib.exe")
+                .out_dir(out)
+                .emit_stdout(false);
+
+            auto mres = mb.compile("mylib", msvc_runner);
+            ctx.expect(mres.has_value(), "mocked MSVC compile succeeds");
+            if (mres) {
+                ctx.expect_eq(msvc_runner.recorded.size(), std::size_t{2},
+                              "MSVC runner executed 1 compile + 1 lib.exe archive");
+                const auto& mc = msvc_runner.recorded[0].args;
+                ctx.expect(!mc.empty() && mc[0] == "cl.exe", "MSVC compiler binary is cl.exe");
+                ctx.expect(has_arg(mc, "/nologo") && has_arg(mc, "/utf-8"),
+                           "MSVC passes /nologo /utf-8");
+                ctx.expect(has_arg(mc, "/TC") && has_arg(mc, "/std:c17"),
+                           "MSVC passes /TC /std:c17");
+                ctx.expect(has_arg(mc, "/O2") && has_arg(mc, "/Z7") && has_arg(mc, "/W4"),
+                           "MSVC passes /O2 /Z7 /W4");
+                ctx.expect(has_arg(mc, "/I" + (tmp->path() / "include").string()),
+                           "MSVC /I include dir");
+                ctx.expect(has_arg(mc, "/DENABLE_FAST") && has_arg(mc, "/DVERSION=42"),
+                           "MSVC /D defines");
+                ctx.expect(has_arg(mc, "/c") && has_arg(mc, "/wd4996"),
+                           "MSVC /c and custom flag");
+                const bool has_fo_obj = std::ranges::any_of(mc, [](const std::string& a) {
+                    return a.starts_with("/Fo") && a.ends_with(".obj");
+                });
+                ctx.expect(has_fo_obj, "MSVC emits /Fo<...>.obj");
+
+                const auto& ml = msvc_runner.recorded[1].args;
+                ctx.expect(ml.size() == 4 && ml[0] == "lib.exe" && ml[1] == "/nologo",
+                           "lib.exe /nologo command");
+                ctx.expect_eq(ml[2], "/OUT:" + (out / "mylib.lib").string(),
+                              "lib.exe /OUT:<out>/mylib.lib");
+                ctx.expect_eq(mres->artifact_path.string(), (out / "mylib.lib").string(),
+                              "MSVC artifact_path is mylib.lib");
+            }
+
+            // 1c. MSVC flag_if_supported rejects D9002 unknown option warnings
+            RecordingRunner msvc_probe_runner;
+            msvc_probe_runner.handler = [&](const argo::process::CommandSpec& spec) {
+                if (has_arg(spec.args, "/bogus")) {
+                    msvc_probe_runner.next_output = "cl : Command line warning D9002 : ignoring "
+                                                    "unknown option '/bogus'\n";
+                } else {
+                    msvc_probe_runner.next_output.clear();
+                }
+                return 0;
+            };
+            argo::cc::Build mprobe;
+            mprobe.file(tmp->path() / "a.c")
+                .compiler("cl.exe")
+                .archiver("lib.exe")
+                .out_dir(out)
+                .emit_stdout(false)
+                .flag_if_supported("/W4", msvc_probe_runner)
+                .flag_if_supported("/bogus", msvc_probe_runner);
+            auto mprobe_cmds = mprobe.plan_commands("mprobe");
+            ctx.expect(mprobe_cmds.has_value() && !mprobe_cmds->empty(),
+                       "MSVC flag_if_supported plan succeeds");
+            if (mprobe_cmds && !mprobe_cmds->empty()) {
+                ctx.expect(has_arg((*mprobe_cmds)[0], "/W4"), "MSVC supported flag kept");
+                ctx.expect(!has_arg((*mprobe_cmds)[0], "/bogus"),
+                           "MSVC D9002 unknown option dropped");
+            }
         }
     }
 
@@ -133,6 +213,64 @@ int main() {
                 ctx.expect(!has_arg(c0, "-fPIC"), "pic(false) omits -fPIC");
                 ctx.expect(has_arg(c0, "-Wall"), "supported flag kept");
                 ctx.expect(!has_arg(c0, "-fnot-a-real-flag"), "unsupported flag dropped");
+            }
+
+            // Windows GNU-driver clang++ + llvm-lib emits matching -fms-runtime-lib=* CRT flag
+            // for Debug/Release unless overridden by user flags
+            argo::cc::Build win_clang_dbg;
+            win_clang_dbg.cpp(true)
+                .file("mod.cpp")
+                .std_ver("c++23")
+                .debug(true)
+                .compiler("clang++.exe")
+                .archiver("llvm-lib.exe")
+                .out_dir(tmp->path() / "out_wclang_dbg")
+                .emit_stdout(false);
+            auto wcd_plan = win_clang_dbg.plan_commands("wcd");
+            ctx.expect(wcd_plan.has_value() && !wcd_plan->empty(),
+                       "Windows clang++ Debug plan succeeds");
+            if (wcd_plan && !wcd_plan->empty()) {
+                ctx.expect(has_arg((*wcd_plan)[0], "-fms-runtime-lib=dll_dbg"),
+                           "Windows clang++ Debug emits -fms-runtime-lib=dll_dbg");
+                ctx.expect(!has_arg((*wcd_plan)[0], "-fPIC"),
+                           "Windows clang++ omits -fPIC when archiving with llvm-lib");
+            }
+
+            argo::cc::Build win_clang_rel;
+            win_clang_rel.cpp(true)
+                .file("mod.cpp")
+                .std_ver("c++23")
+                .debug(false)
+                .opt_level(2)
+                .compiler("clang++.exe")
+                .archiver("llvm-lib.exe")
+                .out_dir(tmp->path() / "out_wclang_rel")
+                .emit_stdout(false);
+            auto wcr_plan = win_clang_rel.plan_commands("wcr");
+            ctx.expect(wcr_plan.has_value() && !wcr_plan->empty(),
+                       "Windows clang++ Release plan succeeds");
+            if (wcr_plan && !wcr_plan->empty()) {
+                ctx.expect(has_arg((*wcr_plan)[0], "-fms-runtime-lib=dll"),
+                           "Windows clang++ Release emits -fms-runtime-lib=dll");
+            }
+
+            argo::cc::Build win_clang_custom;
+            win_clang_custom.cpp(true)
+                .file("mod.cpp")
+                .debug(true)
+                .compiler("clang++.exe")
+                .archiver("llvm-lib.exe")
+                .flag("-fms-runtime-lib=static")
+                .out_dir(tmp->path() / "out_wclang_custom")
+                .emit_stdout(false);
+            auto wcc_plan = win_clang_custom.plan_commands("wcc");
+            ctx.expect(wcc_plan.has_value() && !wcc_plan->empty(),
+                       "Windows clang++ explicit CRT plan succeeds");
+            if (wcc_plan && !wcc_plan->empty()) {
+                ctx.expect(has_arg((*wcc_plan)[0], "-fms-runtime-lib=static"),
+                           "explicit -fms-runtime-lib=static preserved");
+                ctx.expect(!has_arg((*wcc_plan)[0], "-fms-runtime-lib=dll_dbg"),
+                           "explicit -fms-runtime-lib=static suppresses default dll_dbg");
             }
         }
     }
@@ -208,6 +346,10 @@ int main() {
 
                 const auto& bld = runner.recorded[1].args;
                 ctx.expect(bld[0] == "cmake" && has_arg(bld, "--build"), "cmake --build");
+#ifdef _WIN32
+                ctx.expect(has_arg(bld, "--config") && has_arg(bld, "Release"),
+                           "Windows CMakeBuild passes --config Release on --build");
+#endif
                 ctx.expect(has_arg(bld, "--target") && has_arg(bld, "zstd_static"), "--target");
                 ctx.expect(has_arg(bld, "--parallel") && has_arg(bld, "4"), "--parallel 4");
 
@@ -221,6 +363,26 @@ int main() {
                               "link-search points to cmake build dir");
             }
 
+            // Multi-config Visual Studio generator + install passes --config on both build/install
+            RecordingRunner vs_cmake_runner;
+            argo::cc::CMakeBuild vs_cb;
+            vs_cb.source_dir(src_dir)
+                .build_type("Release")
+                .generator("Visual Studio 17 2022")
+                .install(true)
+                .out_dir(out_dir)
+                .emit_stdout(false);
+            auto vs_res = vs_cb.build(vs_cmake_runner);
+            ctx.expect(vs_res.has_value(), "multi-config VS CMakeBuild succeeds");
+            if (vs_res && vs_cmake_runner.recorded.size() == 3) {
+                const auto& vs_bld = vs_cmake_runner.recorded[1].args;
+                const auto& vs_inst = vs_cmake_runner.recorded[2].args;
+                ctx.expect(has_arg(vs_bld, "--config") && has_arg(vs_bld, "Release"),
+                           "VS CMakeBuild passes --config Release on --build");
+                ctx.expect(has_arg(vs_inst, "--config") && has_arg(vs_inst, "Release"),
+                           "VS CMakeBuild passes --config Release on --install");
+            }
+
             argo::cc::CMakeBuild missing_src;
             missing_src.out_dir(out_dir).emit_stdout(false);
             ctx.expect(!missing_src.build(runner).has_value(),
@@ -228,7 +390,7 @@ int main() {
         }
     }
 
-    // 5. Real live compile of a tiny .c file into libtiny.a
+    // 5. Real live compile of a tiny .c file into tiny.lib (Windows) or libtiny.a (POSIX)
     {
         auto tmp = argo::test::TempDir::create("cc-live");
         ctx.expect(tmp.has_value(), "create temp dir for live C compile");
@@ -260,18 +422,24 @@ int main() {
                 .emit_stdout(false);
 
             auto res = live.compile("tiny");
-            ctx.expect(res.has_value(), "live compile of tiny.c into libtiny.a succeeds");
+            ctx.expect(res.has_value(),
+                       res ? "live compile of tiny.c succeeds"
+                           : ("live compile failed: " + res.error()));
             if (res) {
+#ifdef _WIN32
+                const auto expected_a = out_dir / "tiny.lib";
+#else
                 const auto expected_a = out_dir / "libtiny.a";
+#endif
                 ctx.expect_eq(res->artifact_path.string(), expected_a.string(),
-                              "live artifact path is libtiny.a");
+                              "live artifact path matches platform static library name");
                 const auto ex = argo::fs::exists(expected_a);
-                ctx.expect(ex.has_value() && *ex, "libtiny.a exists on disk");
+                ctx.expect(ex.has_value() && *ex, "live static archive exists on disk");
                 const auto meta = argo::fs::file_meta(expected_a);
-                ctx.expect(meta.has_value() && meta->size > 8, "libtiny.a is non-empty archive");
+                ctx.expect(meta.has_value() && meta->size > 8, "live static archive is non-empty");
                 const auto bytes = argo::fs::read_text_file(expected_a);
                 ctx.expect(bytes.has_value() && bytes->starts_with("!<arch>\n"),
-                           "libtiny.a has standalone ar magic header (non-thin)");
+                           "live static archive has standalone ar/COFF magic header");
 
                 ctx.expect_eq(res->directives.size(), std::size_t{3}, "3 exact directives");
                 ctx.expect_eq(res->directives[0], "argo:link-search=native=" + out_dir.string(),
@@ -286,7 +454,39 @@ int main() {
                 ctx.expect(res2.has_value(), "incremental live compile re-run succeeds");
             }
 
-            // Missing source fails cleanly under real PosixProcessRunner.
+#ifdef _WIN32
+            // On Windows, also verify live Windows Clang + llvm-lib build produces tiny_clang.lib!
+            if (const auto win_clang = argo::toolchain::discover_windows_llvm_tool("clang");
+                win_clang.has_value()) {
+                const auto win_llvm_lib = argo::toolchain::discover_windows_llvm_tool("llvm-lib");
+                const auto clang_out = tmp->path() / "out_clang";
+                argo::cc::Build clang_live;
+                clang_live.file(src_path)
+                    .include(inc_dir)
+                    .define("TINY_BIAS", "7")
+                    .std_ver("c17")
+                    .opt_level(1)
+                    .compiler(win_clang->string())
+                    .out_dir(clang_out)
+                    .emit_stdout(false);
+                if (win_llvm_lib) {
+                    clang_live.archiver(win_llvm_lib->string());
+                }
+                auto cres = clang_live.compile("tiny_clang");
+                ctx.expect(cres.has_value(),
+                           cres ? "live Windows Clang + llvm-lib compile succeeds"
+                                : ("live Windows Clang compile failed: " + cres.error()));
+                if (cres) {
+                    const auto expected_lib = clang_out / "tiny_clang.lib";
+                    ctx.expect_eq(cres->artifact_path.string(), expected_lib.string(),
+                                  "Windows Clang artifact_path is tiny_clang.lib");
+                    ctx.expect(argo::fs::exists(expected_lib).value_or(false),
+                               "tiny_clang.lib exists on disk");
+                }
+            }
+#endif
+
+            // Missing source fails cleanly under real NativeProcessRunner.
             argo::cc::Build missing;
             missing.file(tmp->path() / "does_not_exist.c").out_dir(out_dir).emit_stdout(false);
             ctx.expect(!missing.compile("missing").has_value(),

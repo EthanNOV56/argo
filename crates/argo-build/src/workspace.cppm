@@ -39,11 +39,13 @@ struct LoadedWorkspace {
 find_workspace_root(const std::filesystem::path& start_dir);
 
 // Loads the workspace (or standalone package) rooted from `start_dir`,
-// expanding `members` globs, applying `exclude`, resolving `{ workspace = true }`
-// inheritance, validating unique member names, ordering members topologically
-// by intra-workspace dependencies, and resolving `default-members`.
+// expanding `members` globs, applying `exclude`, resolving optional target
+// `cfg(...)` overrides, resolving `{ workspace = true }` inheritance,
+// validating unique member names, ordering members topologically by
+// intra-workspace dependencies, and resolving `default-members`.
 [[nodiscard]] std::expected<LoadedWorkspace, std::string>
-load_workspace(const std::filesystem::path& start_dir);
+load_workspace(const std::filesystem::path& start_dir,
+               const std::optional<argo::manifest::TargetContext>& target_ctx = std::nullopt);
 
 // Sorts workspace members in deterministic topological dependency order
 // (dependencies before dependents), breaking ties lexicographically by member
@@ -191,16 +193,55 @@ canonical_path(const std::filesystem::path& p) {
     return p.lexically_normal();
 }
 
+[[nodiscard]] bool path_segment_equal(const std::filesystem::path& a,
+                                      const std::filesystem::path& b) noexcept {
+#ifdef _WIN32
+    const auto sa = a.generic_string();
+    const auto sb = b.generic_string();
+    if (sa.size() != sb.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < sa.size(); ++i) {
+        char ca = sa[i];
+        char cb = sb[i];
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = static_cast<char>(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = static_cast<char>(cb - 'A' + 'a');
+        }
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return a == b;
+#endif
+}
+
 [[nodiscard]] bool is_path_prefix(const std::filesystem::path& prefix,
                                   const std::filesystem::path& candidate) noexcept {
     auto pit = prefix.begin();
     auto cit = candidate.begin();
     for (; pit != prefix.end(); ++pit, ++cit) {
-        if (cit == candidate.end() || *pit != *cit) {
+        if (cit == candidate.end() || !path_segment_equal(*pit, *cit)) {
             return false;
         }
     }
     return true;
+}
+
+[[nodiscard]] std::string normalized_path_map_key(const std::filesystem::path& p) {
+    std::string out = p.generic_string();
+#ifdef _WIN32
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+#endif
+    return out;
 }
 
 [[nodiscard]] std::size_t path_component_count(const std::filesystem::path& p) noexcept {
@@ -366,7 +407,9 @@ find_workspace_root(const std::filesystem::path& start_dir) {
         std::format("could not find Argo.toml in '{}' or any parent directory", canon->string()));
 }
 
-std::expected<LoadedWorkspace, std::string> load_workspace(const std::filesystem::path& start_dir) {
+std::expected<LoadedWorkspace, std::string>
+load_workspace(const std::filesystem::path& start_dir,
+               const std::optional<argo::manifest::TargetContext>& target_ctx) {
     const auto ws_root = find_workspace_root(start_dir);
     if (!ws_root) {
         return std::unexpected(ws_root.error());
@@ -375,6 +418,9 @@ std::expected<LoadedWorkspace, std::string> load_workspace(const std::filesystem
     auto root_manifest = argo::manifest::load_manifest(*ws_root);
     if (!root_manifest) {
         return std::unexpected(root_manifest.error());
+    }
+    if (target_ctx.has_value()) {
+        argo::manifest::resolve_target_overrides(*root_manifest, *target_ctx);
     }
 
     // Standalone package (no `[workspace]` section).
@@ -489,6 +535,9 @@ std::expected<LoadedWorkspace, std::string> load_workspace(const std::filesystem
             return std::unexpected(
                 std::format("failed to load workspace member '{}': {}", rel, mem.error()));
         }
+        if (target_ctx.has_value()) {
+            argo::manifest::resolve_target_overrides(*mem, *target_ctx);
+        }
         if (!mem->has_package) {
             return std::unexpected(
                 std::format("workspace member '{}' is missing [package] section", rel));
@@ -578,12 +627,12 @@ topo_sort_workspace_members(std::span<const WorkspaceMember* const> members) {
         return nodes;
     }
 
-    std::map<std::filesystem::path, std::size_t> path_to_idx;
+    std::map<std::string, std::size_t, std::less<>> path_to_idx;
     std::map<std::string, std::size_t, std::less<>> name_to_idx;
     for (std::size_t i = 0; i < n; ++i) {
         const auto norm = normalize_member_path(nodes[i]->root_dir);
         if (!norm.empty()) {
-            path_to_idx.emplace(norm, i);
+            path_to_idx.emplace(normalized_path_map_key(norm), i);
         }
         name_to_idx.emplace(nodes[i]->name, i);
     }
@@ -602,7 +651,8 @@ topo_sort_workspace_members(std::span<const WorkspaceMember* const> members) {
             if (!dep.path.empty()) {
                 const auto raw_path = dep.path.is_absolute() ? dep.path : (owner_dir / dep.path);
                 const auto norm_dep = normalize_member_path(raw_path);
-                if (const auto pit = path_to_idx.find(norm_dep); pit != path_to_idx.end()) {
+                if (const auto pit = path_to_idx.find(normalized_path_map_key(norm_dep));
+                    pit != path_to_idx.end()) {
                     dep_idx = pit->second;
                 }
             } else if (dep.registry.empty()) {

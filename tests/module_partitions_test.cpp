@@ -2,10 +2,66 @@ import std;
 import argo.test;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.toolchain;
+import argo.toolchain.msvc;
+import argo.toolchain.clang_cl;
 import argo.build.plan;
 import argo.build.engine;
+
+namespace {
+
+[[nodiscard]] std::expected<std::unique_ptr<argo::toolchain::Toolchain>, std::string>
+discover_test_toolchain(argo::process::ProcessRunner& runner,
+                        bool use_global_std_cache = true) {
+    std::string requested;
+    if (const char* env = std::getenv("ARGO_TEST_TOOLCHAIN")) {
+        requested = env;
+    }
+#ifdef _WIN32
+    if (requested.empty()) {
+        requested = "msvc";
+    }
+    if (requested == "msvc") {
+        auto cfg = argo::toolchain::discover_msvc_config(runner);
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        cfg->use_global_std_cache = use_global_std_cache;
+        return std::make_unique<argo::toolchain::MsvcToolchain>(std::move(*cfg));
+    }
+    if (requested == "clang-cl" || requested == "clang_cl") {
+        auto cfg = argo::toolchain::discover_clang_cl_config(runner);
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        cfg->use_global_std_cache = use_global_std_cache;
+        return std::make_unique<argo::toolchain::ClangClToolchain>(std::move(*cfg));
+    }
+    if (requested == "clang") {
+        auto cfg = argo::toolchain::discover_clang_config();
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        cfg->use_global_std_cache = use_global_std_cache;
+        return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
+    }
+    return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN: " + requested);
+#else
+    (void)runner;
+    if (!requested.empty() && requested != "clang") {
+        return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN on POSIX: " + requested);
+    }
+    auto cfg = argo::toolchain::discover_clang_config();
+    if (!cfg) {
+        return std::unexpected(cfg.error());
+    }
+    cfg->use_global_std_cache = use_global_std_cache;
+    return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
+#endif
+}
+
+} // namespace
 
 int main() {
     argo::test::Context ctx;
@@ -24,12 +80,15 @@ int main() {
         const auto part_pcm = make_module_bmi_filename("a.b:c");
         const auto dot_pcm = make_module_bmi_filename("a.b.c");
         const auto gcc_gcm = make_module_bmi_filename("a.b:sub.part", ".gcm");
+        const auto msvc_ifc = make_module_bmi_filename("a.b:c", ".ifc");
 
         ctx.expect_eq(part_pcm, std::string("a__b--c.pcm"), "encodes a.b:c -> a__b--c.pcm");
         ctx.expect_eq(dot_pcm, std::string("a__b__c.pcm"), "encodes a.b.c -> a__b__c.pcm");
         ctx.expect(part_pcm != dot_pcm, "partition and dotted module names never collide");
         ctx.expect_eq(gcc_gcm, std::string("a__b--sub__part.gcm"),
                       "respects custom .gcm extension and dotted partition");
+        ctx.expect_eq(msvc_ifc, std::string("a__b--c.ifc"),
+                      "respects custom .ifc extension for MSVC");
     }
 
     // 2. Interface partitions + internal partitions + `module foo;` impl unit planning & topo order
@@ -286,112 +345,131 @@ int main() {
         ctx.expect(wrong_fp.entries.empty(), "v2 cache invalidates on defines_fp change");
     }
 
-    // 6. Real Clang 21 end-to-end compile + link + run:
+    // 6. Real end-to-end compile + link + run (host toolchain / ARGO_TEST_TOOLCHAIN):
     //    interface partition (`export module demo:math;`),
     //    internal partition (`module demo:secret;`),
     //    primary module (`export module demo;`),
     //    module implementation unit (`module demo;`),
     //    and binary `main.cpp`!
-    if (auto clang_cfg = argo::toolchain::discover_clang_config()) {
-        clang_cfg->use_global_std_cache = false;
-        const argo::toolchain::ClangToolchain tc(*clang_cfg);
-        argo::process::PosixProcessRunner runner;
+    {
+        argo::process::NativeProcessRunner runner;
+        auto tc_exp = discover_test_toolchain(runner, /*use_global_std_cache=*/false);
+        ctx.expect(tc_exp.has_value(),
+                   tc_exp ? "discover test toolchain for partitions E2E"
+                          : ("discover test toolchain failed: " + tc_exp.error()));
+        if (tc_exp) {
+            const argo::toolchain::Toolchain& tc = **tc_exp;
+            const std::string bmi_ext(tc.module_extension());
+            const std::string exe_ext(tc.exe_extension());
 
-        const auto proj = tmp->path() / "real_clang_partitions";
-        ctx.expect(argo::fs::create_directories(proj / "src").has_value(), "create real proj src");
-        ctx.expect(argo::fs::write_text_file(proj / "Argo.toml", "[package]\n"
-                                                                 "name = \"real-parts\"\n"
-                                                                 "version = \"0.1.0\"\n"
-                                                                 "edition = \"23\"\n")
-                       .has_value(),
-                   "write real proj Argo.toml");
-        ctx.expect(argo::fs::write_text_file(proj / "src" / "math.cppm",
-                                             "export module demo:math;\n"
-                                             "export int math_val() { return 12; }\n")
-                       .has_value(),
-                   "write demo:math");
-        ctx.expect(argo::fs::write_text_file(proj / "src" / "secret.cppm",
-                                             "module demo:secret;\n"
-                                             "int secret_val() { return 30; }\n")
-                       .has_value(),
-                   "write demo:secret");
-        ctx.expect(argo::fs::write_text_file(proj / "src" / "demo.cppm", "export module demo;\n"
-                                                                         "export import :math;\n"
-                                                                         "export int answer();\n")
-                       .has_value(),
-                   "write demo primary");
-        ctx.expect(argo::fs::write_text_file(proj / "src" / "demo_impl.cpp",
-                                             "module demo;\n"
-                                             "import :secret;\n"
-                                             "int answer() { return math_val() + secret_val(); }\n")
-                       .has_value(),
-                   "write demo_impl.cpp");
-        ctx.expect(argo::fs::write_text_file(proj / "src" / "main.cpp",
-                                             "import std;\n"
-                                             "import demo;\n"
-                                             "int main() {\n"
-                                             "    const int v = answer();\n"
-                                             "    std::println(\"answer={}\", v);\n"
-                                             "    return (v == 42 && math_val() == 12) ? 0 : 1;\n"
-                                             "}\n")
-                       .has_value(),
-                   "write main.cpp");
+            const auto proj = tmp->path() / "real_clang_partitions";
+            ctx.expect(argo::fs::create_directories(proj / "src").has_value(),
+                       "create real proj src");
+            ctx.expect(argo::fs::write_text_file(proj / "Argo.toml", "[package]\n"
+                                                                     "name = \"real-parts\"\n"
+                                                                     "version = \"0.1.0\"\n"
+                                                                     "edition = \"23\"\n")
+                           .has_value(),
+                       "write real proj Argo.toml");
+            ctx.expect(argo::fs::write_text_file(proj / "src" / "math.cppm",
+                                                 "export module demo:math;\n"
+                                                 "export int math_val() { return 12; }\n")
+                           .has_value(),
+                       "write demo:math");
+            ctx.expect(argo::fs::write_text_file(proj / "src" / "secret.cppm",
+                                                 "module demo:secret;\n"
+                                                 "int secret_val() { return 30; }\n")
+                           .has_value(),
+                       "write demo:secret");
+            ctx.expect(argo::fs::write_text_file(proj / "src" / "demo.cppm",
+                                                 "export module demo;\n"
+                                                 "export import :math;\n"
+                                                 "export int answer();\n")
+                           .has_value(),
+                       "write demo primary");
+            ctx.expect(
+                argo::fs::write_text_file(proj / "src" / "demo_impl.cpp",
+                                          "module demo;\n"
+                                          "import :secret;\n"
+                                          "int answer() { return math_val() + secret_val(); }\n")
+                    .has_value(),
+                "write demo_impl.cpp");
+            ctx.expect(argo::fs::write_text_file(
+                           proj / "src" / "main.cpp",
+                           "import std;\n"
+                           "import demo;\n"
+                           "int main() {\n"
+                           "    const int v = answer();\n"
+                           "    std::println(\"answer={}\", v);\n"
+                           "    return (v == 42 && math_val() == 12) ? 0 : 1;\n"
+                           "}\n")
+                           .has_value(),
+                       "write main.cpp");
 
-        const auto graph = argo::build::resolve_package_graph(proj);
-        ctx.expect(graph.has_value(), "resolve_package_graph succeeds on real proj");
-        if (!graph) {
-            return ctx.summary();
-        }
-        const auto plans = argo::build::plan_all_packages(*graph);
-        ctx.expect(plans.has_value(), "plan_all_packages succeeds on real proj");
-        if (!plans) {
-            return ctx.summary();
-        }
+            const auto graph = argo::build::resolve_package_graph(proj);
+            ctx.expect(graph.has_value(), "resolve_package_graph succeeds on real proj");
+            if (!graph) {
+                return ctx.summary();
+            }
+            const auto plans = argo::build::plan_all_packages(*graph);
+            ctx.expect(plans.has_value(), "plan_all_packages succeeds on real proj");
+            if (!plans) {
+                return ctx.summary();
+            }
 
-        const auto opts = CompileOptions::for_profile(BuildProfile::Debug);
-        const auto profile_dir = proj / "target" / "debug";
-        const auto std_mod = tc.ensure_std_module(profile_dir / "std", opts, runner);
-        ctx.expect(std_mod.has_value(), "ensure_std_module succeeds");
-        if (!std_mod) {
-            return ctx.summary();
-        }
+            const auto opts = CompileOptions::for_profile(BuildProfile::Debug);
+            const auto profile_dir = proj / "target" / "debug";
+            const auto std_mod = tc.ensure_std_module(profile_dir / "std", opts, runner);
+            ctx.expect(std_mod.has_value(),
+                       std_mod ? "ensure_std_module succeeds"
+                               : ("ensure_std_module failed: " + std_mod.error()));
+            if (!std_mod) {
+                return ctx.summary();
+            }
 
-        const auto ws_res = argo::build::compile_workspace_parallel(
-            *graph, *plans, profile_dir / "deps", profile_dir / "pcm", profile_dir / "obj",
-            std_mod->pcm, opts, /*flags_changed=*/true, /*exclude_root_binaries=*/false, 4, tc,
-            runner);
-        ctx.expect(ws_res.has_value(), "compile_workspace_parallel succeeds on real partitions");
-        if (!ws_res) {
-            return ctx.summary();
-        }
+            const auto ws_res = argo::build::compile_workspace_parallel(
+                *graph, *plans, profile_dir / "deps", profile_dir / "pcm", profile_dir / "obj",
+                std_mod->pcm, opts, /*flags_changed=*/true, /*exclude_root_binaries=*/false, 4, tc,
+                runner);
+            ctx.expect(ws_res.has_value(),
+                       ws_res ? "compile_workspace_parallel succeeds on real partitions"
+                              : ("compile_workspace_parallel failed: " + ws_res.error()));
+            if (!ws_res) {
+                return ctx.summary();
+            }
 
-        // Verify internal partition `demo:secret` is NOT leaked into `known_modules`!
-        const bool secret_leaked = std::ranges::any_of(
-            ws_res->known_modules, [](const auto& m) { return m.name == "demo:secret"; });
-        ctx.expect(!secret_leaked, "internal partition demo:secret excluded from known_modules");
+            // Verify internal partition `demo:secret` is NOT leaked into `known_modules`!
+            const bool secret_leaked = std::ranges::any_of(
+                ws_res->known_modules, [](const auto& m) { return m.name == "demo:secret"; });
+            ctx.expect(!secret_leaked, "internal partition demo:secret excluded from known_modules");
 
-        // Verify sanitized BMI files exist on disk (`demo--math.pcm`, `demo--secret.pcm`,
-        // `demo.pcm`)
-        ctx.expect(std::filesystem::is_regular_file(profile_dir / "pcm" / "demo--math.pcm"),
-                   "demo--math.pcm emitted");
-        ctx.expect(std::filesystem::is_regular_file(profile_dir / "pcm" / "demo--secret.pcm"),
-                   "demo--secret.pcm emitted");
-        ctx.expect(std::filesystem::is_regular_file(profile_dir / "pcm" / "demo.pcm"),
-                   "demo.pcm emitted");
+            // Verify sanitized BMI files exist on disk (`demo--math.<ext>`, `demo--secret.<ext>`,
+            // `demo.<ext>`)
+            ctx.expect(std::filesystem::is_regular_file(profile_dir / "pcm" /
+                                                        ("demo--math" + bmi_ext)),
+                       "demo--math BMI emitted");
+            ctx.expect(std::filesystem::is_regular_file(profile_dir / "pcm" /
+                                                        ("demo--secret" + bmi_ext)),
+                       "demo--secret BMI emitted");
+            ctx.expect(std::filesystem::is_regular_file(profile_dir / "pcm" / ("demo" + bmi_ext)),
+                       "demo BMI emitted");
 
-        // Link & run the resulting executable
-        std::vector<std::filesystem::path> link_objs = ws_res->root_all_objects;
-        link_objs.push_back(std_mod->obj);
-        const auto exe_path = profile_dir / "real-parts";
-        ctx.expect(tc.link_executable(link_objs, exe_path, opts, runner).has_value(),
-                   "link_executable succeeds for partitions + impl unit");
+            // Link & run the resulting executable
+            std::vector<std::filesystem::path> link_objs = ws_res->root_all_objects;
+            link_objs.push_back(std_mod->obj);
+            const auto exe_path = profile_dir / ("real-parts" + exe_ext);
+            const auto linked = tc.link_executable(link_objs, exe_path, opts, runner);
+            ctx.expect(linked.has_value(),
+                       linked ? "link_executable succeeds for partitions + impl unit"
+                              : ("link_executable failed: " + linked.error()));
 
-        const auto run_res = runner.run(
-            argo::process::CommandSpec{{exe_path.string()}, std::nullopt, /*capture_output=*/true});
-        ctx.expect(run_res.has_value() && run_res->exit_code == 0,
-                   "real Clang 21 partitions + impl unit binary exits 0");
-        if (run_res) {
-            ctx.expect(run_res->output.contains("answer=42"), "binary prints answer=42");
+            const auto run_res = runner.run(argo::process::CommandSpec{
+                {exe_path.string()}, std::nullopt, /*capture_output=*/true});
+            ctx.expect(run_res.has_value() && run_res->exit_code == 0,
+                       "real partitions + impl unit binary exits 0");
+            if (run_res) {
+                ctx.expect(run_res->output.contains("answer=42"), "binary prints answer=42");
+            }
         }
     }
 

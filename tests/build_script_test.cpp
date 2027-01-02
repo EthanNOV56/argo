@@ -304,5 +304,25 @@ int main() {
         }
     }
 
+    // 4. Windows-style paths & `.lib` directives parse cleanly
+    {
+        const std::string win_raw = "argo:rerun-if-changed=assets\\schema.txt\r\n"
+                                    "argo:link-search=native=C:\\sdk\\lib\r\n"
+                                    "argo:link-lib=vendor\\sdk\\foo.lib\r\n"
+                                    "argo:include-dir=C:\\sdk\\include\r\n";
+        const auto parsed = argo::build::parse_build_script_directives(win_raw, "C:\\proj");
+        ctx.expect_eq(parsed.rerun_paths.size(), std::size_t{1}, "parsed Windows rerun path");
+        ctx.expect_eq(parsed.link_search.size(), std::size_t{1}, "parsed Windows link-search");
+        if (!parsed.link_search.empty()) {
+            ctx.expect_eq(parsed.link_search[0], std::string("C:\\sdk\\lib"),
+                          "preserved Windows drive-letter link-search");
+        }
+        ctx.expect_eq(parsed.link_libs.size(), std::size_t{1}, "parsed Windows .lib link-lib");
+        if (!parsed.link_libs.empty()) {
+            ctx.expect_eq(parsed.link_libs[0], std::string("vendor\\sdk\\foo.lib"),
+                          "preserved Windows relative .lib path");
+        }
+    }
+
     return ctx.summary();
 }

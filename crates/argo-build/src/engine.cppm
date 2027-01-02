@@ -59,14 +59,18 @@ struct HeaderDepCheck {
     std::vector<std::filesystem::path> headers = {};
 };
 
-// Returns the sibling Makefile depfile path (`<artifact_path>.d`) emitted by `-MMD -MF`.
-[[nodiscard]] std::filesystem::path depfile_path_for(const std::filesystem::path& artifact_path);
+// Returns the sibling depfile path emitted by the toolchain
+// (`<artifact_path>.d` for Makefile, `<artifact_path>.dep.json` for MSVC JSON).
+[[nodiscard]] std::filesystem::path depfile_path_for(
+    const std::filesystem::path& artifact_path,
+    argo::toolchain::DepfileFormat format = argo::toolchain::DepfileFormat::Makefile);
 
 // Inspects `depfile_path` and validates every recorded header dependency on disk,
 // excluding `source_file` itself. Returns a 3-state result so callers distinguish
 // a missing depfile from an invalidated (corrupted/deleted-header) depfile.
-[[nodiscard]] HeaderDepCheck inspect_header_deps(const std::filesystem::path& depfile_path,
-                                                 const std::filesystem::path& source_file);
+[[nodiscard]] HeaderDepCheck inspect_header_deps(
+    const std::filesystem::path& depfile_path, const std::filesystem::path& source_file,
+    argo::toolchain::DepfileFormat format = argo::toolchain::DepfileFormat::Makefile);
 
 // Collects BMI file paths of all dependencies of a unit (for timestamp checking).
 [[nodiscard]] std::vector<std::filesystem::path>
@@ -232,7 +236,7 @@ struct PackageCompileLayout {
     const std::filesystem::path& pcm_dir, const std::filesystem::path& obj_dir,
     std::span<const argo::toolchain::ModuleMapping> external_modules,
     const std::map<std::string, std::filesystem::path, std::less<>>& external_pcm_by_mod,
-    std::string_view bmi_ext,
+    std::string_view bmi_ext, std::string_view obj_ext = ".o",
     const std::map<std::string, std::vector<std::string>, std::less<>>* external_mod_imports =
         nullptr) {
     const std::size_t mod_count = plan.ordered_modules.size();
@@ -248,7 +252,7 @@ struct PackageCompileLayout {
         const auto& name = plan.ordered_modules[i].module_name;
         layout.local_mod_index.emplace(name, i);
         layout.mod_pcms[i] = pcm_dir / make_module_bmi_filename(name, bmi_ext);
-        layout.mod_objs[i] = obj_dir / make_module_bmi_filename(name, ".o");
+        layout.mod_objs[i] = obj_dir / make_module_bmi_filename(name, obj_ext);
         layout.all_pcm_by_mod.emplace(name, layout.mod_pcms[i]);
     }
     for (std::size_t i = 0; i < mod_count; ++i) {
@@ -268,7 +272,8 @@ struct PackageCompileLayout {
     layout.src_mappings.resize(plan.sources.size());
     layout.src_cas_mappings.resize(plan.sources.size());
     for (std::size_t s = 0; s < plan.sources.size(); ++s) {
-        layout.src_objs[s] = obj_dir / make_obj_filename(src_dir, plan.sources[s].source_path);
+        layout.src_objs[s] =
+            obj_dir / make_obj_filename(src_dir, plan.sources[s].source_path, obj_ext);
         layout.src_mappings[s] =
             collect_transitive_mappings(plan.sources[s].imports, external_modules, plan,
                                         layout.local_mod_index, pcm_dir, bmi_ext);
@@ -283,7 +288,7 @@ struct PackageCompileLayout {
 
     layout.c_objs.resize(plan.c_sources.size());
     for (std::size_t c = 0; c < plan.c_sources.size(); ++c) {
-        layout.c_objs[c] = obj_dir / make_obj_filename(src_dir, plan.c_sources[c]);
+        layout.c_objs[c] = obj_dir / make_obj_filename(src_dir, plan.c_sources[c], obj_ext);
     }
     return layout;
 }
@@ -366,6 +371,7 @@ struct CasRuntimeContext {
     argo::cas::CasStore* store = nullptr;
     argo::cas::FileHashMemo* hash_memo = nullptr;
     std::string compiler_fp = {};
+    argo::toolchain::DepfileFormat depfile_format = argo::toolchain::DepfileFormat::Makefile;
     std::atomic<std::size_t>* hits = nullptr;
     std::atomic<std::size_t>* misses = nullptr;
 
@@ -407,9 +413,9 @@ ensure_depfile_parent_dir(const std::filesystem::path& depfile_path) {
 [[nodiscard]] std::string compute_module_post_restat_signature(
     const std::filesystem::path& source_path, std::span<const std::string> imports,
     const std::map<std::string, std::filesystem::path, std::less<>>& all_pcm_by_mod,
-    const std::filesystem::path& depfile) {
+    const std::filesystem::path& depfile, argo::toolchain::DepfileFormat dep_fmt) {
     auto post_inputs = collect_input_paths(source_path, imports, all_pcm_by_mod);
-    const auto post_hdr = inspect_header_deps(depfile, source_path);
+    const auto post_hdr = inspect_header_deps(depfile, source_path, dep_fmt);
     if (post_hdr.status == HeaderDepStatus::Valid) {
         post_inputs.insert(post_inputs.end(), post_hdr.headers.begin(), post_hdr.headers.end());
     }
@@ -442,7 +448,7 @@ ensure_depfile_parent_dir(const std::filesystem::path& depfile_path) {
     std::vector<std::filesystem::path> headers;
 
     if (!depfile_path.empty()) {
-        auto local = inspect_header_deps(depfile_path, source_file);
+        auto local = inspect_header_deps(depfile_path, source_file, cas_ctx.depfile_format);
         if (local.status == HeaderDepStatus::Invalidated) {
             cas_ctx.record_miss();
             return false;
@@ -461,7 +467,7 @@ ensure_depfile_parent_dir(const std::filesystem::path& depfile_path) {
                     argo::cas::CasArtifact{"depfile", depfile_path}};
                 if (const auto restored = cas_ctx.store->try_restore(*df_key, df_art);
                     restored && *restored) {
-                    local = inspect_header_deps(depfile_path, source_file);
+                    local = inspect_header_deps(depfile_path, source_file, cas_ctx.depfile_format);
                 }
             }
         }
@@ -507,7 +513,7 @@ void store_cas_action(const CasRuntimeContext& cas_ctx, std::string_view action_
     auto dep_bmis = make_cas_dep_bmis(mappings);
     std::vector<std::filesystem::path> headers;
     if (!depfile_path.empty()) {
-        auto local = inspect_header_deps(depfile_path, source_file);
+        auto local = inspect_header_deps(depfile_path, source_file, cas_ctx.depfile_format);
         if (local.status != HeaderDepStatus::Valid) {
             // Do not store a poisoned CAS entry if the depfile is missing, malformed,
             // or references missing headers.
@@ -553,6 +559,8 @@ void append_module_tasks(const PackagePlan& plan, const PackageCompileLayout& la
                          std::atomic<bool>& any_rebuilt, TimingSink* timings,
                          const CasRuntimeContext& cas_ctx, std::vector<argo::pool::Task>& tasks) {
     const std::string pkg_str(pkg_name);
+    const auto dep_fmt = toolchain.depfile_format();
+    const bool msvc_single_pass = (toolchain.toolchain_id() == "msvc");
     for (std::size_t i = 0; i < plan.ordered_modules.size(); ++i) {
         const auto& mod = plan.ordered_modules[i];
         const std::string pcm_id = std::format("{}pcm:{}", task_prefix, mod.module_name);
@@ -563,23 +571,24 @@ void append_module_tasks(const PackagePlan& plan, const PackageCompileLayout& la
             }
         }
 
-        if (has_dependent[i] == 0) {
-            // Leaf module (0 dependents across the workspace): fuse BMI +
-            // object codegen into a single compiler invocation.
+        if (has_dependent[i] == 0 || msvc_single_pass) {
+            // Leaf module (0 dependents across the workspace) or native MSVC (where
+            // `cl /c /interface` emits `.ifc` and `.obj` in one pass): fuse BMI +
+            // object codegen into a single compiler invocation with Early-Cutoff restat.
             auto deps_for_timing = pcm_deps;
             tasks.push_back(argo::pool::Task{
                 .id = pcm_id,
                 .deps = std::move(pcm_deps),
                 .work = [&plan, &layout, &opts, flags_changed, &toolchain, &runner, &pkg_rebuilt,
-                         &any_rebuilt, timings, &cas_ctx, i, pcm_id, pkg_str,
+                         &any_rebuilt, timings, &cas_ctx, dep_fmt, i, pcm_id, pkg_str,
                          deps_for_timing =
                              std::move(deps_for_timing)]() -> std::expected<void, std::string> {
                     const TaskTimer timer(timings);
                     const auto& unit = plan.ordered_modules[i];
                     auto inputs =
                         collect_input_paths(unit.source_path, unit.imports, layout.all_pcm_by_mod);
-                    const auto depfile = depfile_path_for(layout.mod_objs[i]);
-                    const auto hdr_check = inspect_header_deps(depfile, unit.source_path);
+                    const auto depfile = depfile_path_for(layout.mod_objs[i], dep_fmt);
+                    const auto hdr_check = inspect_header_deps(depfile, unit.source_path, dep_fmt);
                     if (hdr_check.status == HeaderDepStatus::Valid) {
                         inputs.insert(inputs.end(), hdr_check.headers.begin(),
                                       hdr_check.headers.end());
@@ -602,7 +611,8 @@ void append_module_tasks(const PackagePlan& plan, const PackageCompileLayout& la
                                                    layout.mod_cas_mappings[i], opts, depfile,
                                                    artifacts)) {
                             const auto post_sig = compute_module_post_restat_signature(
-                                unit.source_path, unit.imports, layout.all_pcm_by_mod, depfile);
+                                unit.source_path, unit.imports, layout.all_pcm_by_mod, depfile,
+                                dep_fmt);
                             write_pcm_restat_stamp(layout.mod_pcms[i], post_sig);
                             pkg_rebuilt.store(true, std::memory_order_relaxed);
                             any_rebuilt.store(true, std::memory_order_relaxed);
@@ -620,7 +630,8 @@ void append_module_tasks(const PackagePlan& plan, const PackageCompileLayout& la
                                 return std::unexpected(r.error());
                             }
                             const auto post_sig = compute_module_post_restat_signature(
-                                unit.source_path, unit.imports, layout.all_pcm_by_mod, depfile);
+                                unit.source_path, unit.imports, layout.all_pcm_by_mod, depfile,
+                                dep_fmt);
                             write_pcm_restat_stamp(layout.mod_pcms[i], post_sig);
                             store_cas_action(cas_ctx, "combined", unit.source_path,
                                              layout.mod_cas_mappings[i], opts, depfile, artifacts);
@@ -645,15 +656,15 @@ void append_module_tasks(const PackagePlan& plan, const PackageCompileLayout& la
             .id = pcm_id,
             .deps = std::move(pcm_deps),
             .work = [&plan, &layout, &opts, flags_changed, &toolchain, &runner, &pkg_rebuilt,
-                     &any_rebuilt, timings, &cas_ctx, i, pcm_id, pkg_str,
+                     &any_rebuilt, timings, &cas_ctx, dep_fmt, i, pcm_id, pkg_str,
                      pcm_deps_for_timing =
                          std::move(pcm_deps_for_timing)]() -> std::expected<void, std::string> {
                 const TaskTimer timer(timings);
                 const auto& unit = plan.ordered_modules[i];
                 auto inputs =
                     collect_input_paths(unit.source_path, unit.imports, layout.all_pcm_by_mod);
-                const auto depfile = depfile_path_for(layout.mod_pcms[i]);
-                const auto hdr_check = inspect_header_deps(depfile, unit.source_path);
+                const auto depfile = depfile_path_for(layout.mod_pcms[i], dep_fmt);
+                const auto hdr_check = inspect_header_deps(depfile, unit.source_path, dep_fmt);
                 if (hdr_check.status == HeaderDepStatus::Valid) {
                     inputs.insert(inputs.end(), hdr_check.headers.begin(), hdr_check.headers.end());
                 }
@@ -672,7 +683,8 @@ void append_module_tasks(const PackagePlan& plan, const PackageCompileLayout& la
                                                layout.mod_cas_mappings[i], opts, depfile,
                                                artifacts)) {
                         const auto post_sig = compute_module_post_restat_signature(
-                            unit.source_path, unit.imports, layout.all_pcm_by_mod, depfile);
+                            unit.source_path, unit.imports, layout.all_pcm_by_mod, depfile,
+                            dep_fmt);
                         write_pcm_restat_stamp(layout.mod_pcms[i], post_sig);
                         pkg_rebuilt.store(true, std::memory_order_relaxed);
                         any_rebuilt.store(true, std::memory_order_relaxed);
@@ -690,7 +702,8 @@ void append_module_tasks(const PackagePlan& plan, const PackageCompileLayout& la
                             return std::unexpected(changed.error());
                         }
                         const auto post_sig = compute_module_post_restat_signature(
-                            unit.source_path, unit.imports, layout.all_pcm_by_mod, depfile);
+                            unit.source_path, unit.imports, layout.all_pcm_by_mod, depfile,
+                            dep_fmt);
                         write_pcm_restat_stamp(layout.mod_pcms[i], post_sig);
                         store_cas_action(cas_ctx, "pcm", unit.source_path,
                                          layout.mod_cas_mappings[i], opts, depfile, artifacts);
@@ -760,6 +773,7 @@ void append_source_tasks(const PackagePlan& plan, const PackageCompileLayout& la
                          std::atomic<bool>& any_rebuilt, TimingSink* timings,
                          const CasRuntimeContext& cas_ctx, std::vector<argo::pool::Task>& tasks) {
     const std::string pkg_str(pkg_name);
+    const auto dep_fmt = toolchain.depfile_format();
     for (std::size_t s = 0; s < plan.sources.size(); ++s) {
         const auto& src = plan.sources[s];
         if (exclude_main_cpp && is_plan_binary_source(layout.src_dir, plan, src.source_path)) {
@@ -777,15 +791,15 @@ void append_source_tasks(const PackagePlan& plan, const PackageCompileLayout& la
             .id = src_id,
             .deps = std::move(src_deps),
             .work = [&plan, &layout, &opts, flags_changed, &toolchain, &runner, &pkg_rebuilt,
-                     &any_rebuilt, timings, &cas_ctx, s, src_id, pkg_str,
+                     &any_rebuilt, timings, &cas_ctx, dep_fmt, s, src_id, pkg_str,
                      deps_for_timing =
                          std::move(deps_for_timing)]() -> std::expected<void, std::string> {
                 const TaskTimer timer(timings);
                 const auto& unit = plan.sources[s];
                 auto inputs =
                     collect_input_paths(unit.source_path, unit.imports, layout.all_pcm_by_mod);
-                const auto depfile = depfile_path_for(layout.src_objs[s]);
-                const auto hdr_check = inspect_header_deps(depfile, unit.source_path);
+                const auto depfile = depfile_path_for(layout.src_objs[s], dep_fmt);
+                const auto hdr_check = inspect_header_deps(depfile, unit.source_path, dep_fmt);
                 if (hdr_check.status == HeaderDepStatus::Valid) {
                     inputs.insert(inputs.end(), hdr_check.headers.begin(), hdr_check.headers.end());
                 }
@@ -839,21 +853,22 @@ void append_c_source_tasks(const PackagePlan& plan, const PackageCompileLayout& 
                            std::atomic<bool>& any_rebuilt, TimingSink* timings,
                            const CasRuntimeContext& cas_ctx, std::vector<argo::pool::Task>& tasks) {
     const std::string pkg_str(pkg_name);
+    const auto dep_fmt = toolchain.depfile_format();
     for (std::size_t c = 0; c < plan.c_sources.size(); ++c) {
         const std::string c_id = std::format("{}c:{}", task_prefix, c);
         tasks.push_back(argo::pool::Task{
             .id = c_id,
             .deps = {},
             .work = [&plan, &layout, &opts, flags_changed, &toolchain, &runner, &pkg_rebuilt,
-                     &any_rebuilt, timings, &cas_ctx, c, c_id,
+                     &any_rebuilt, timings, &cas_ctx, dep_fmt, c, c_id,
                      pkg_str]() -> std::expected<void, std::string> {
                 const TaskTimer timer(timings);
                 const auto& c_src = plan.c_sources[c];
                 const auto& c_obj = layout.c_objs[c];
-                const auto depfile = depfile_path_for(c_obj);
+                const auto depfile = depfile_path_for(c_obj, dep_fmt);
 
                 std::vector<std::filesystem::path> inputs{c_src};
-                const auto hdr_check = inspect_header_deps(depfile, c_src);
+                const auto hdr_check = inspect_header_deps(depfile, c_src, dep_fmt);
                 if (hdr_check.status == HeaderDepStatus::Valid) {
                     inputs.insert(inputs.end(), hdr_check.headers.begin(), hdr_check.headers.end());
                 }
@@ -940,14 +955,20 @@ void append_c_source_tasks(const PackagePlan& plan, const PackageCompileLayout& 
 // Public API implementations
 // ---------------------------------------------------------------------------
 
-std::filesystem::path depfile_path_for(const std::filesystem::path& artifact_path) {
+std::filesystem::path depfile_path_for(const std::filesystem::path& artifact_path,
+                                       argo::toolchain::DepfileFormat format) {
     auto p = artifact_path;
-    p += ".d";
+    if (format == argo::toolchain::DepfileFormat::MsvcJson) {
+        p += ".dep.json";
+    } else {
+        p += ".d";
+    }
     return p;
 }
 
 HeaderDepCheck inspect_header_deps(const std::filesystem::path& depfile_path,
-                                   const std::filesystem::path& source_file) {
+                                   const std::filesystem::path& source_file,
+                                   argo::toolchain::DepfileFormat format) {
     std::error_code exist_ec;
     if (!std::filesystem::exists(depfile_path, exist_ec)) {
         if (exist_ec) {
@@ -961,36 +982,60 @@ HeaderDepCheck inspect_header_deps(const std::filesystem::path& depfile_path,
         return HeaderDepCheck{HeaderDepStatus::Invalidated, {}};
     }
 
-    const auto parsed = argo::cas::parse_makefile_depfile(*raw);
-    if (parsed.empty()) {
-        const bool has_non_ws = std::ranges::any_of(*raw, [](char ch) {
-            return ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n';
-        });
-        if (has_non_ws && raw->find(':') == std::string::npos) {
+    std::vector<std::filesystem::path> parsed;
+    if (format == argo::toolchain::DepfileFormat::MsvcJson) {
+        auto msvc_deps = argo::cas::parse_msvc_depfile_json(*raw);
+        if (!msvc_deps) {
             return HeaderDepCheck{HeaderDepStatus::Invalidated, {}};
+        }
+        parsed = std::move(*msvc_deps);
+    } else {
+        parsed = argo::cas::parse_makefile_depfile(*raw);
+        if (parsed.empty()) {
+            const bool has_non_ws = std::ranges::any_of(*raw, [](char ch) {
+                return ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n';
+            });
+            if (has_non_ws && raw->find(':') == std::string::npos) {
+                return HeaderDepCheck{HeaderDepStatus::Invalidated, {}};
+            }
         }
     }
 
+    auto canonical_key = [](const std::filesystem::path& p) {
+        std::string s = p.lexically_normal().generic_string();
+#ifdef _WIN32
+        for (char& ch : s) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+#endif
+        return s;
+    };
+
     std::error_code src_ec;
     const auto norm_src = std::filesystem::weakly_canonical(source_file, src_ec);
+    const std::string src_key = canonical_key(src_ec ? source_file : norm_src);
 
     std::vector<std::filesystem::path> headers;
     headers.reserve(parsed.size());
+    std::set<std::string, std::less<>> seen_keys;
     for (const auto& h : parsed) {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(h, ec) || ec) {
             return HeaderDepCheck{HeaderDepStatus::Invalidated, {}};
         }
         const auto norm_h = std::filesystem::weakly_canonical(h, ec);
-        if ((!src_ec && !ec && norm_h == norm_src) || h == source_file) {
+        const std::string h_key = canonical_key(ec ? h : norm_h);
+        if (h_key == src_key || h == source_file) {
             continue;
         }
-        headers.push_back(h);
+        if (seen_keys.insert(h_key).second) {
+            headers.push_back(ec ? h : norm_h);
+        }
     }
 
     std::ranges::sort(headers);
-    const auto dup = std::ranges::unique(headers);
-    headers.erase(dup.begin(), dup.end());
     return HeaderDepCheck{HeaderDepStatus::Valid, std::move(headers)};
 }
 
@@ -1059,6 +1104,8 @@ std::expected<WorkspaceBuildResult, std::string> compile_workspace_parallel(
             "internal error: per-package compile options count does not match package graph");
     }
     const std::string_view bmi_ext = toolchain.module_extension();
+    const std::string_view obj_ext = toolchain.object_extension();
+    const bool msvc_single_pass = (toolchain.toolchain_id() == "msvc");
     std::vector<PackageCompileLayout> layouts;
     layouts.reserve(pkg_count);
 
@@ -1105,7 +1152,7 @@ std::expected<WorkspaceBuildResult, std::string> compile_workspace_parallel(
 
         layouts.push_back(prepare_compile_layout(pkg.root_dir / "src", plans[p], pcm_dir, obj_dir,
                                                  pkg_ext_modules, pkg_ext_pcm_by_mod, bmi_ext,
-                                                 &external_mod_imports));
+                                                 obj_ext, &external_mod_imports));
         pkg_mod_to_pcm_tasks[p] = external_mod_to_pcm_task;
 
         const std::string prefix = std::format("{}p{}:", timing_id_prefix, p);
@@ -1188,6 +1235,7 @@ std::expected<WorkspaceBuildResult, std::string> compile_workspace_parallel(
     std::vector<CasRuntimeContext> pkg_cas_ctxs(pkg_count);
     for (std::size_t p = 0; p < pkg_count; ++p) {
         pkg_cas_ctxs[p].store = cas;
+        pkg_cas_ctxs[p].depfile_format = toolchain.depfile_format();
         if (pkg_cas_ctxs[p].active()) {
             pkg_cas_ctxs[p].hash_memo = &cas_hash_memo;
             pkg_cas_ctxs[p].compiler_fp = toolchain.fingerprint(pkg_opts[p]);
@@ -1223,11 +1271,12 @@ std::expected<WorkspaceBuildResult, std::string> compile_workspace_parallel(
 
         if (!is_root) {
             auto& ap = dep_archive_plans[p];
-            ap.archive_path = deps_dir / std::format("lib{}.a", pkg_name);
+            const std::string archive_fname = toolchain.static_lib_filename(pkg_name);
+            ap.archive_path = deps_dir / archive_fname;
             std::vector<std::string> archive_deps;
             for (std::size_t i = 0; i < plans[p].ordered_modules.size(); ++i) {
                 ap.objects.push_back(layouts[p].mod_objs[i]);
-                if (has_dependent[p][i] == 0) {
+                if (has_dependent[p][i] == 0 || msvc_single_pass) {
                     archive_deps.push_back(
                         std::format("{}pcm:{}", prefix, plans[p].ordered_modules[i].module_name));
                 } else {
@@ -1249,7 +1298,7 @@ std::expected<WorkspaceBuildResult, std::string> compile_workspace_parallel(
             }
             if (!ap.objects.empty()) {
                 const std::string ar_id = std::format("{}archive", prefix);
-                const std::string ar_label = std::format("lib{}.a", pkg_name);
+                const std::string ar_label = archive_fname;
                 auto ar_deps_for_timing = archive_deps;
                 tasks.push_back(argo::pool::Task{
                     .id = ar_id,
@@ -1335,8 +1384,9 @@ std::expected<CompiledPackage, std::string> compile_package_parallel(
     std::size_t jobs, const argo::toolchain::Toolchain& toolchain,
     argo::process::ProcessRunner& runner, argo::build::TimingSink* timings,
     argo::cas::CasStore* cas, std::string_view pkg_name) {
-    const auto layout = prepare_compile_layout(src_dir, plan, pcm_dir, obj_dir, external_modules,
-                                               external_pcm_by_mod, toolchain.module_extension());
+    const auto layout = prepare_compile_layout(
+        src_dir, plan, pcm_dir, obj_dir, external_modules, external_pcm_by_mod,
+        toolchain.module_extension(), toolchain.object_extension());
     std::map<std::string, std::string, std::less<>> mod_to_pcm_task;
     std::vector<char> has_dependent(plan.ordered_modules.size(), 0);
     for (const auto& mod : plan.ordered_modules) {
@@ -1370,6 +1420,7 @@ std::expected<CompiledPackage, std::string> compile_package_parallel(
     argo::cas::FileHashMemo cas_hash_memo;
     CasRuntimeContext cas_ctx;
     cas_ctx.store = cas;
+    cas_ctx.depfile_format = toolchain.depfile_format();
     if (cas_ctx.active()) {
         cas_ctx.hash_memo = &cas_hash_memo;
         cas_ctx.compiler_fp = toolchain.fingerprint(opts);
@@ -1457,7 +1508,7 @@ build_dependencies(std::span<const ResolvedPackage> pkg_graph, std::span<const P
 
         bool dep_rebuilt = compiled->rebuilt;
         if (!compiled->all_objects.empty()) {
-            const auto archive_path = deps_dir / std::format("lib{}.a", dep.name);
+            const auto archive_path = deps_dir / toolchain.static_lib_filename(dep.name);
             const bool need_archive = dep_rebuilt || dep_flags_changed ||
                                       !argo::fs::is_up_to_date(archive_path, compiled->all_objects);
             if (need_archive) {

@@ -1,14 +1,17 @@
 import std;
 import argo.test;
+import argo.build.engine;
 import argo.build.fuzz;
 import argo.build.ops;
 import argo.cmd.scaffold;
 import argo.fs;
 import argo.manifest;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.toolchain;
+import argo.toolchain.clang_cl;
 import argo.toolchain.gcc;
+import argo.toolchain.msvc;
 
 namespace {
 
@@ -130,14 +133,26 @@ int main() {
                       "injects -fno-omit-frame-pointer");
         ctx.expect_eq(count_flag(opts.link_flags, "-fsanitize=fuzzer,address,undefined"),
                       std::size_t{1}, "injects -fsanitize=fuzzer,address,undefined in link_flags");
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(_WIN32)
         ctx.expect_eq(count_flag(opts.link_flags, "-Wl,-lstdc++"), std::size_t{1},
                       "injects -Wl,-lstdc++ for libc++ on Linux");
 
         const auto libstdcxx_opts = build_fuzz_compile_options(debug_base, "libstdc++");
         ctx.expect_eq(count_flag(libstdcxx_opts.link_flags, "-Wl,-lstdc++"), std::size_t{0},
                       "omits -Wl,-lstdc++ for libstdc++");
+#elif defined(_WIN32)
+        ctx.expect_eq(count_flag(opts.link_flags, "-Wl,-lstdc++"), std::size_t{0},
+                      "omits Linux-only -Wl,-lstdc++ on Windows");
 #endif
+
+        const auto msvc_stl_opts = build_fuzz_compile_options(debug_base, "msvc-stl");
+        ctx.expect_eq(count_flag(msvc_stl_opts.link_flags, "-Wl,-lstdc++"), std::size_t{0},
+                      "omits -Wl,-lstdc++ for Windows msvc-stl");
+        ctx.expect_eq(msvc_stl_opts.crt, std::string("static"),
+                      "Windows msvc-stl libFuzzer uses static release CRT");
+        ctx.expect_eq(count_flag(msvc_stl_opts.link_flags, "-Wl,/nodefaultlib:stl_asan"),
+                      std::size_t{1},
+                      "Windows msvc-stl libFuzzer adds -Wl,/nodefaultlib:stl_asan");
 
         // Release opt_level >= 1 is preserved, and debug is still forced on
         const CompileOptions rel_base = CompileOptions::for_profile(BuildProfile::Release);
@@ -153,7 +168,7 @@ int main() {
                       "deduplicates -fno-omit-frame-pointer");
         ctx.expect_eq(count_flag(dedup_opts.link_flags, "-fsanitize=fuzzer,address,undefined"),
                       std::size_t{1}, "deduplicates -fsanitize=fuzzer,address,undefined");
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(_WIN32)
         ctx.expect_eq(count_flag(dedup_opts.link_flags, "-Wl,-lstdc++"), std::size_t{1},
                       "deduplicates -Wl,-lstdc++");
 #endif
@@ -163,8 +178,47 @@ int main() {
     {
         FakeProcessRunner fake;
         const GccToolchain gcc_tc(GccConfig{"g++-15", "/usr/include/c++/15/bits/std.cc", "", false});
+        const argo::toolchain::MsvcToolchain msvc_tc(argo::toolchain::MsvcConfig{
+            .compiler = "cl.exe",
+            .linker = "link.exe",
+            .archiver = "lib.exe",
+            .std_ixx = "C:/VS/modules/std.ixx",
+            .msvc_version = "14.50",
+            .supports_cpp23preview = true,
+            .use_global_std_cache = false,
+        });
+        const argo::toolchain::ClangClToolchain clang_cl_tc(argo::toolchain::ClangClConfig{
+            .compiler = "clang-cl.exe",
+            .linker = "lld-link.exe",
+            .archiver = "llvm-lib.exe",
+            .std_ixx = "C:/VS/modules/std.ixx",
+            .supports_cpp23preview = true,
+            .use_global_std_cache = false,
+        });
         const ClangToolchain clang_tc(
             ClangConfig{"clang++-21", "/usr/lib/llvm-21/share/libc++/v1/std.cppm", "", false});
+
+        // MSVC toolchain is rejected with clear actionable message
+        const auto msvc_res =
+            fuzz_project(tmp->path() / "any_dir", "", FuzzOptions{}, msvc_tc, fake);
+        ctx.expect(!msvc_res.has_value(), "fuzz_project rejects MSVC toolchain");
+        if (!msvc_res) {
+            ctx.expect(msvc_res.error().contains("msvc") &&
+                           msvc_res.error().contains("--toolchain clang") &&
+                           msvc_res.error().contains("libFuzzer"),
+                       "MSVC rejection directs users to --toolchain clang with libFuzzer");
+        }
+
+        // clang-cl toolchain is rejected cleanly (lld-link cannot link libFuzzer runtime)
+        const auto clang_cl_res =
+            fuzz_project(tmp->path() / "any_dir", "", FuzzOptions{}, clang_cl_tc, fake);
+        ctx.expect(!clang_cl_res.has_value(), "fuzz_project rejects clang-cl toolchain");
+        if (!clang_cl_res) {
+            ctx.expect(clang_cl_res.error().contains("clang-cl") &&
+                           clang_cl_res.error().contains("--toolchain clang") &&
+                           clang_cl_res.error().contains("libFuzzer"),
+                       "clang-cl rejection directs users to --toolchain clang with libFuzzer");
+        }
 
         // GCC toolchain is rejected with clear message
         const auto gcc_res =
@@ -305,7 +359,7 @@ int main() {
         ctx.expect(cfg.has_value(), "discover local Clang 21 config for E2E fuzz_project");
         if (cfg) {
             const ClangToolchain real_tc(std::move(*cfg));
-            argo::process::PosixProcessRunner real_runner;
+            argo::process::NativeProcessRunner real_runner;
 
             const auto proj = tmp->path() / "fuzz_demo_pkg";
             ctx.expect(argo::cmd::new_project(proj, argo::cmd::ProjectKind::Lib).has_value(),
@@ -383,11 +437,11 @@ int main() {
             // Issue #8: Fuzz harness emits .o.d depfile + obj/.fingerprint, recompiles on header
             // edits and flag changes even when library .fingerprint was already updated!
             {
-                class CountingPosixRunner final : public argo::process::ProcessRunner {
+                class CountingNativeRunner final : public argo::process::ProcessRunner {
                   public:
                     std::mutex mtx;
                     std::vector<argo::process::CommandSpec> recorded;
-                    argo::process::PosixProcessRunner inner;
+                    argo::process::NativeProcessRunner inner;
 
                     [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
                     run(const argo::process::CommandSpec& spec) override {
@@ -473,21 +527,26 @@ int main() {
                 FuzzOptions bo;
                 bo.build_only = true;
 
-                // Run 1: initial build emits .o.d and obj/.fingerprint
-                CountingPosixRunner r1;
+                // Run 1: initial build emits depfile and obj/.fingerprint
+                CountingNativeRunner r1;
                 const auto res1 = fuzz_project(fhdr_proj, "fuzz_hdr", bo, real_tc, r1, 2);
-                ctx.expect(res1.has_value(), "fuzz_hdr initial build succeeds");
+                ctx.expect(res1.has_value(),
+                           res1 ? "fuzz_hdr initial build succeeds"
+                                : ("fuzz_hdr initial build failed: " + res1.error()));
                 ctx.expect_eq(count_fuzz_hdr_compiles(r1.recorded), std::size_t{1},
                               "initial fuzz build compiles fuzz_hdr.cpp once");
                 const auto fuzz_obj_dir = fhdr_proj / "target" / "fuzz" / "fuzz" /
                                           "fuzz_hdr_cache_pkg" / "obj";
-                ctx.expect(argo::fs::exists(fuzz_obj_dir / "fuzz_hdr.o.d").value_or(false),
-                           "fuzz harness emitted fuzz_hdr.o.d depfile");
+                const auto expected_dep = argo::build::depfile_path_for(
+                    fuzz_obj_dir / ("fuzz_hdr" + std::string(real_tc.object_extension())),
+                    real_tc.depfile_format());
+                ctx.expect(argo::fs::exists(expected_dep).value_or(false),
+                           "fuzz harness emitted depfile");
                 ctx.expect(argo::fs::exists(fuzz_obj_dir / ".fingerprint").value_or(false),
                            "fuzz harness persisted obj/.fingerprint");
 
                 // Run 2: immediate repeat build compiles 0 times
-                CountingPosixRunner r2;
+                CountingNativeRunner r2;
                 const auto res2 = fuzz_project(fhdr_proj, "fuzz_hdr", bo, real_tc, r2, 2);
                 ctx.expect(res2.has_value(), "fuzz_hdr no-op repeat succeeds");
                 ctx.expect_eq(count_fuzz_hdr_compiles(r2.recorded), std::size_t{0},
@@ -495,7 +554,7 @@ int main() {
 
                 // Run 3: edit ONLY include/fuzz_cfg.hpp -> MUST recompile fuzz_hdr.cpp!
                 write_fhdr(2);
-                CountingPosixRunner r3;
+                CountingNativeRunner r3;
                 const auto res3 = fuzz_project(fhdr_proj, "fuzz_hdr", bo, real_tc, r3, 2);
                 ctx.expect(res3.has_value(), "fuzz_hdr rebuild after header edit succeeds");
                 ctx.expect_eq(count_fuzz_hdr_compiles(r3.recorded), std::size_t{1},
@@ -520,7 +579,8 @@ int main() {
                 ctx.expect(updated_manifest.has_value(), "reload updated manifest");
                 if (updated_manifest) {
                     const auto base_opts = argo::build::resolve_compile_options(
-                        *updated_manifest, BuildProfile::Debug, fhdr_proj);
+                        *updated_manifest, BuildProfile::Debug, fhdr_proj, real_tc.toolchain_id(),
+                        real_tc.uses_msvc_flags());
                     argo::build::BuildExecOptions pre_exec;
                     pre_exec.include_binaries = false;
                     pre_exec.build_archive_targets = false;
@@ -534,7 +594,7 @@ int main() {
                                "pre-fuzz library build updates library .fingerprint");
                 }
 
-                CountingPosixRunner r4;
+                CountingNativeRunner r4;
                 const auto res4 = fuzz_project(fhdr_proj, "fuzz_hdr", bo, real_tc, r4, 2);
                 ctx.expect(res4.has_value(), "fuzz_hdr rebuild after flag switch succeeds");
                 ctx.expect_eq(count_fuzz_hdr_compiles(r4.recorded), std::size_t{1},

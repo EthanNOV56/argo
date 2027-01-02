@@ -587,5 +587,53 @@ int main() {
         }
     }
 
+    // 10. Target-gated `[target.'cfg(...)'.*]` resolution in `load_workspace(dir, target_ctx)`
+    {
+        auto tmp = argo::test::TempDir::create("workspace_target_cfg");
+        ctx.expect(tmp.has_value(), "TempDir created for workspace target cfg test");
+        if (tmp) {
+            const auto ws_root = tmp->path();
+            write_file_checked(ctx, ws_root / "Argo.toml",
+                               "[workspace]\n"
+                               "members = [\"crates/*\"]\n\n"
+                               "[target.'cfg(windows)'.profile.dev]\n"
+                               "crt = \"static\"\n\n"
+                               "[target.'cfg(unix)'.profile.dev]\n"
+                               "flags = [\"-DUNIX_WS_FLAG=1\"]\n");
+            write_file_checked(ctx, ws_root / "crates/win-dep/Argo.toml",
+                               "[package]\nname = \"win-dep\"\nversion = \"0.1.0\"\n");
+            write_file_checked(ctx, ws_root / "crates/app/Argo.toml",
+                               "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n"
+                               "[target.'cfg(windows)'.dependencies]\n"
+                               "win-dep = { path = \"../win-dep\" }\n");
+
+            const argo::manifest::TargetContext win_ctx{"windows", "x86_64", "msvc"};
+            const auto win_ws = argo::build::load_workspace(ws_root, win_ctx);
+            ctx.expect(win_ws.has_value() && win_ws->members.size() == 2,
+                       "load_workspace with Windows TargetContext succeeds");
+            if (win_ws && win_ws->members.size() == 2) {
+                ctx.expect_eq(win_ws->members[0].name, std::string("win-dep"),
+                              "Windows target dep orders win-dep before app");
+                ctx.expect_eq(win_ws->members[1].name, std::string("app"), "app ordered after win-dep");
+                ctx.expect_eq(win_ws->members[1].manifest.dev_profile.crt, std::string("static"),
+                              "Windows target profile crt inherited by workspace members");
+                ctx.expect(win_ws->members[1].manifest.dev_profile.flags.empty(),
+                           "Unix target profile flags NOT applied for Windows context");
+            }
+
+            const argo::manifest::TargetContext lin_ctx{"linux", "x86_64", "clang"};
+            const auto lin_ws = argo::build::load_workspace(ws_root, lin_ctx);
+            ctx.expect(lin_ws.has_value() && lin_ws->members.size() == 2,
+                       "load_workspace with Linux TargetContext succeeds");
+            if (lin_ws && lin_ws->members.size() == 2) {
+                ctx.expect_eq(lin_ws->members[0].name, std::string("app"),
+                              "Linux context ignores Windows-only dep edge -> alphabetical order");
+                ctx.expect(lin_ws->members[0].manifest.dev_profile.flags ==
+                               std::vector<std::string>{"-DUNIX_WS_FLAG=1"},
+                           "Linux target profile flags applied");
+            }
+        }
+    }
+
     return ctx.summary();
 }

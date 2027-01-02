@@ -5,10 +5,62 @@ import argo.build.plan;
 import argo.cmd.scaffold;
 import argo.fs;
 import argo.process;
-import argo.process.posix;
+import argo.process.native;
 import argo.toolchain;
+import argo.toolchain.msvc;
+import argo.toolchain.clang_cl;
 
 namespace {
+
+[[nodiscard]] std::expected<std::unique_ptr<argo::toolchain::Toolchain>, std::string>
+discover_test_toolchain(argo::process::ProcessRunner& runner,
+                        bool use_global_std_cache = true) {
+    std::string requested;
+    if (const char* env = std::getenv("ARGO_TEST_TOOLCHAIN")) {
+        requested = env;
+    }
+#ifdef _WIN32
+    if (requested.empty()) {
+        requested = "msvc";
+    }
+    if (requested == "msvc") {
+        auto cfg = argo::toolchain::discover_msvc_config(runner);
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        cfg->use_global_std_cache = use_global_std_cache;
+        return std::make_unique<argo::toolchain::MsvcToolchain>(std::move(*cfg));
+    }
+    if (requested == "clang-cl" || requested == "clang_cl") {
+        auto cfg = argo::toolchain::discover_clang_cl_config(runner);
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        cfg->use_global_std_cache = use_global_std_cache;
+        return std::make_unique<argo::toolchain::ClangClToolchain>(std::move(*cfg));
+    }
+    if (requested == "clang") {
+        auto cfg = argo::toolchain::discover_clang_config();
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        cfg->use_global_std_cache = use_global_std_cache;
+        return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
+    }
+    return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN: " + requested);
+#else
+    (void)runner;
+    if (!requested.empty() && requested != "clang") {
+        return std::unexpected("unsupported ARGO_TEST_TOOLCHAIN on POSIX: " + requested);
+    }
+    auto cfg = argo::toolchain::discover_clang_config();
+    if (!cfg) {
+        return std::unexpected(cfg.error());
+    }
+    cfg->use_global_std_cache = use_global_std_cache;
+    return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*cfg));
+#endif
+}
 
 class FakeProcessRunner final : public argo::process::ProcessRunner {
   public:
@@ -69,13 +121,15 @@ int main() {
         }
     }
 
-    // 2. Real Clang 21 + `ar rcs` end-to-end 3-package transitive chain: app -> mid -> base!
+    // 2. Real end-to-end 3-package transitive chain: app -> mid -> base!
     {
-        auto cfg = argo::toolchain::discover_clang_config();
-        ctx.expect(cfg.has_value(), "discover local Clang 21 config for deps E2E");
-        if (cfg) {
-            const ClangToolchain real_tc(std::move(*cfg));
-            argo::process::StdSystemRunner real_runner;
+        argo::process::NativeProcessRunner real_runner;
+        auto tc_exp = discover_test_toolchain(real_runner);
+        ctx.expect(tc_exp.has_value(),
+                   tc_exp ? "discover local toolchain for deps E2E"
+                          : ("discover local toolchain failed: " + tc_exp.error()));
+        if (tc_exp) {
+            const argo::toolchain::Toolchain& real_tc = **tc_exp;
 
             const auto base_dir = tmp->path() / "base_lib";
             const auto mid_dir = tmp->path() / "mid_lib";
@@ -88,8 +142,7 @@ int main() {
             ctx.expect(argo::cmd::new_project(app_dir, argo::cmd::ProjectKind::Bin).has_value(),
                        "scaffold app_pkg");
 
-            // base_lib exports non-inline function (forces genuine symbol resolution from
-            // libbase_lib.a!)
+            // base_lib exports non-inline function (forces genuine symbol resolution from archive)
             ctx.expect(
                 argo::fs::write_text_file(base_dir / "src" / "lib.cppm",
                                           "export module base_lib;\n"
@@ -144,23 +197,29 @@ int main() {
             const std::vector<std::string> no_args;
             const auto run_res = argo::build::run_project(app_dir, BuildProfile::Debug, no_args,
                                                           real_tc, real_runner);
-            ctx.expect(run_res.has_value(), "3-package transitive run_project succeeds");
+            ctx.expect(run_res.has_value(),
+                       run_res ? "3-package transitive run_project succeeds"
+                               : ("3-package transitive run_project failed: " + run_res.error()));
             if (run_res) {
-                ctx.expect_eq(*run_res, 0, "app_pkg linked libmid_lib.a + libbase_lib.a -> 42!");
+                ctx.expect_eq(*run_res, 0, "app_pkg linked mid_lib + base_lib -> 42!");
             }
 
             // Static archives were created under target/debug/deps/
+            const auto base_archive = real_tc.static_lib_filename("base_lib");
+            const auto mid_archive = real_tc.static_lib_filename("mid_lib");
             const auto base_a =
-                argo::fs::exists(app_dir / "target" / "debug" / "deps" / "libbase_lib.a");
+                argo::fs::exists(app_dir / "target" / "debug" / "deps" / base_archive);
             const auto mid_a =
-                argo::fs::exists(app_dir / "target" / "debug" / "deps" / "libmid_lib.a");
-            ctx.expect(base_a.has_value() && *base_a, "libbase_lib.a archive created");
-            ctx.expect(mid_a.has_value() && *mid_a, "libmid_lib.a archive created");
+                argo::fs::exists(app_dir / "target" / "debug" / "deps" / mid_archive);
+            ctx.expect(base_a.has_value() && *base_a, base_archive + " archive created");
+            ctx.expect(mid_a.has_value() && *mid_a, mid_archive + " archive created");
 
             // Run `argo test` on app_pkg -> also links dependency static libs cleanly!
             const auto test_sum =
                 argo::build::test_project(app_dir, BuildProfile::Debug, "", real_tc, real_runner);
-            ctx.expect(test_sum.has_value(), "test_project with path deps succeeds");
+            ctx.expect(test_sum.has_value(),
+                       test_sum ? "test_project with path deps succeeds"
+                                : ("test_project with path deps failed: " + test_sum.error()));
             if (test_sum) {
                 ctx.expect_eq(test_sum->passed, 1, "dep_test passed");
                 ctx.expect_eq(test_sum->failed, 0, "dep_test had 0 failures");
@@ -204,6 +263,10 @@ int main() {
         };
         ctx.expect_eq(unique_objs.size(), std::size_t{9},
                       "all 9 adversarial source paths map to distinct object filenames");
+        const std::string o_nested_win =
+            argo::build::make_obj_filename(src_dir, src_dir / "net" / "io.cpp", ".obj");
+        ctx.expect_eq(o_nested_win, std::string("s_snet_sio.cpp.obj"),
+                      "make_obj_filename respects custom .obj extension");
     }
 
     // 4. Build-plan output path uniqueness validation catches colliding module outputs
@@ -236,14 +299,15 @@ int main() {
         }
     }
 
-    // 5. Real Clang E2E test: single package with BOTH `src/net/io.cpp` AND `src/net__io.cpp`
+    // 5. Real E2E test: single package with BOTH `src/net/io.cpp` AND `src/net__io.cpp`
     //    compiles concurrently without overwriting each other and links cleanly!
     {
-        auto cfg = argo::toolchain::discover_clang_config();
-        ctx.expect(cfg.has_value(), "discover local Clang config for injective obj E2E");
-        if (cfg) {
-            const ClangToolchain real_tc(std::move(*cfg));
-            argo::process::PosixProcessRunner posix_runner;
+        argo::process::NativeProcessRunner native_runner;
+        auto tc_exp = discover_test_toolchain(native_runner);
+        ctx.expect(tc_exp.has_value(), "discover local toolchain for injective obj E2E");
+        if (tc_exp) {
+            const argo::toolchain::Toolchain& real_tc = **tc_exp;
+            const std::string obj_ext(real_tc.object_extension());
 
             const auto inj_dir = tmp->path() / "injective_obj_app";
             ctx.expect(argo::cmd::new_project(inj_dir, argo::cmd::ProjectKind::Bin).has_value(),
@@ -272,23 +336,24 @@ int main() {
                        "write src/main.cpp calling both from_dir() and from_flat()");
 
             const auto built = argo::build::build_project(inj_dir, BuildProfile::Debug, real_tc,
-                                                          posix_runner, /*jobs=*/4);
+                                                          native_runner, /*jobs=*/4);
             ctx.expect(built.has_value(),
                        built ? "build_project succeeds with src/net/io.cpp + src/net__io.cpp"
                              : ("injective_obj_app build failed: " + built.error()));
             if (built && built->executable) {
                 const auto obj_dir =
                     inj_dir / "target" / "debug" / "deps" / "injective_obj_app" / "obj";
-                const auto dir_obj = argo::fs::exists(obj_dir / "s_snet_sio.cpp.o");
-                const auto flat_obj = argo::fs::exists(obj_dir / "s_snet_u_uio.cpp.o");
-                ctx.expect(dir_obj.has_value() && *dir_obj, "s_snet_sio.cpp.o emitted distinctly");
+                const auto dir_obj = argo::fs::exists(obj_dir / ("s_snet_sio.cpp" + obj_ext));
+                const auto flat_obj = argo::fs::exists(obj_dir / ("s_snet_u_uio.cpp" + obj_ext));
+                ctx.expect(dir_obj.has_value() && *dir_obj,
+                           "s_snet_sio.cpp" + obj_ext + " emitted distinctly");
                 ctx.expect(flat_obj.has_value() && *flat_obj,
-                           "s_snet_u_uio.cpp.o emitted distinctly");
+                           "s_snet_u_uio.cpp" + obj_ext + " emitted distinctly");
 
                 argo::process::CommandSpec exec_spec;
                 exec_spec.args = {built->executable->string()};
                 exec_spec.capture_output = true;
-                const auto exec_res = posix_runner.run(exec_spec);
+                const auto exec_res = native_runner.run(exec_spec);
                 ctx.expect(exec_res.has_value() && exec_res->exit_code == 0,
                            "injective_obj_app exits 0 (from_dir() + from_flat() == 42)");
                 if (exec_res) {

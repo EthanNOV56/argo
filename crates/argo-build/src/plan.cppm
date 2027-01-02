@@ -94,16 +94,20 @@ struct ResolvedPackage {
 };
 
 // Maps a source file path under `src_dir` (e.g. `src/net/io.cpp`) to a flat,
-// provably injective object filename (e.g. `s_snet_sio.cpp.o`), using disjoint
-// `s/` (src-rooted), `p/` (parent-rooted), and `x/<fnv1a64>/` (external) roots
-// and reversible escaping (`_` -> `_u`, `/` or `\` -> `_s`, `:` -> `_c`).
+// provably injective object filename (e.g. `s_snet_sio.cpp.o` or `.obj`), using
+// disjoint `s/` (src-rooted), `p/` (parent-rooted), and `x/<fnv1a64>/` (external)
+// roots and reversible escaping (`_` -> `_u`, `/` or `\` -> `_s`, `:` -> `_c`).
 [[nodiscard]] std::string make_obj_filename(const std::filesystem::path& src_dir,
-                                            const std::filesystem::path& file_path);
+                                            const std::filesystem::path& file_path,
+                                            std::string_view obj_ext = ".o");
 
 // Recursively discovers the root package and all transitive local `path`
 // dependencies, returning them in topological build order (deps first, root last).
+// When `target_ctx` is provided, applies `[target.'cfg(...)'.*]` overrides to each
+// loaded manifest before walking dependencies.
 [[nodiscard]] std::expected<std::vector<ResolvedPackage>, std::string>
-resolve_package_graph(const std::filesystem::path& root_dir);
+resolve_package_graph(const std::filesystem::path& root_dir,
+                      const std::optional<argo::manifest::TargetContext>& target_ctx = std::nullopt);
 
 // Optional dual-engine scanning parameters wired to `argo.scan_deps`.
 struct DualScanContext {
@@ -114,6 +118,9 @@ struct DualScanContext {
     argo::process::ProcessRunner* runner = nullptr;
     std::string defines_fingerprint = {};
     std::string cxx_standard = "c++23";
+    std::string stdlib_name = {};
+    std::map<std::string, std::string> env_overrides = {};
+    bool is_msvc_cl = false;
 };
 
 // Persistent `(mtime_ns, byte_size) -> ModuleDeps` cache (v2) keyed by
@@ -204,7 +211,8 @@ canonical_dir(const std::filesystem::path& dir) {
 [[nodiscard]] std::expected<std::vector<std::string>, std::string> load_package_dependencies(
     const std::filesystem::path& dir, const argo::manifest::Manifest& manifest,
     const std::map<std::string, ResolvedPackage, std::less<>>& packages_by_name,
-    std::deque<std::filesystem::path>& queue) {
+    std::deque<std::filesystem::path>& queue,
+    const std::optional<argo::manifest::TargetContext>& target_ctx) {
     std::vector<std::string> dep_names;
     dep_names.reserve(manifest.dependencies.size());
 
@@ -218,10 +226,13 @@ canonical_dir(const std::filesystem::path& dir) {
         if (!dep_dir) {
             return std::unexpected(dep_dir.error());
         }
-        const auto dep_manifest = argo::manifest::load_manifest(*dep_dir);
+        auto dep_manifest = argo::manifest::load_manifest(*dep_dir);
         if (!dep_manifest) {
             return std::unexpected(std::format("failed to load dependency '{}' at '{}': {}",
                                                dep.name, dep_dir->string(), dep_manifest.error()));
+        }
+        if (target_ctx.has_value()) {
+            argo::manifest::resolve_target_overrides(*dep_manifest, *target_ctx);
         }
         if (dep_manifest->package.name != dep.name) {
             return std::unexpected(std::format("dependency '{}' at '{}' declares package name '{}'",
@@ -641,7 +652,10 @@ ScanCache load_scan_cache(const std::filesystem::path& cache_path, std::string_v
     if (nl == std::string_view::npos) {
         return fresh;
     }
-    const auto header = view.substr(0, nl);
+    auto header = view.substr(0, nl);
+    if (!header.empty() && header.back() == '\r') {
+        header.remove_suffix(1);
+    }
     if (!header.starts_with(kScanCacheV2Prefix)) {
         return fresh;
     }
@@ -671,11 +685,14 @@ ScanCache load_scan_cache(const std::filesystem::path& cache_path, std::string_v
 
     while (!view.empty()) {
         const auto end = view.find('\n');
-        const auto line = (end == std::string_view::npos) ? view : view.substr(0, end);
+        auto line = (end == std::string_view::npos) ? view : view.substr(0, end);
         if (end == std::string_view::npos) {
             view = {};
         } else {
             view.remove_prefix(end + 1);
+        }
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
         }
         if (line.empty()) {
             continue;
@@ -792,7 +809,8 @@ scan_file_cached(const std::filesystem::path& file, ScanCache* cache,
     if (dual_ctx != nullptr && dual_ctx->runner != nullptr) {
         auto res = argo::scanner::scan_file_dual_engine(
             file, *text, dual_ctx->mode, dual_ctx->compiler, dual_ctx->extra_compile_flags,
-            dual_ctx->scan_deps_bin, *dual_ctx->runner, dual_ctx->cxx_standard);
+            dual_ctx->scan_deps_bin, *dual_ctx->runner, dual_ctx->cxx_standard,
+            dual_ctx->stdlib_name, dual_ctx->env_overrides, dual_ctx->is_msvc_cl);
         if (!res) {
             return std::unexpected(res.error());
         }
@@ -818,7 +836,7 @@ scan_file_cached(const std::filesystem::path& file, ScanCache* cache,
 }
 
 std::string make_obj_filename(const std::filesystem::path& src_dir,
-                              const std::filesystem::path& file_path) {
+                              const std::filesystem::path& file_path, std::string_view obj_ext) {
     const auto norm_src = normalize_dir_path(src_dir);
     const auto parent_dir = (norm_src.has_parent_path() && norm_src != norm_src.parent_path())
                                 ? norm_src.parent_path()
@@ -859,7 +877,7 @@ std::string make_obj_filename(const std::filesystem::path& src_dir,
     }
 
     std::string out;
-    out.reserve(prefixed_key.size() * 2 + 2);
+    out.reserve(prefixed_key.size() * 2 + obj_ext.size());
     for (const char c : prefixed_key) {
         if (c == '_') {
             out += "_u";
@@ -871,12 +889,13 @@ std::string make_obj_filename(const std::filesystem::path& src_dir,
             out.push_back(c);
         }
     }
-    out += ".o";
+    out += obj_ext.empty() ? std::string_view(".o") : obj_ext;
     return out;
 }
 
 std::expected<std::vector<ResolvedPackage>, std::string>
-resolve_package_graph(const std::filesystem::path& root_dir) {
+resolve_package_graph(const std::filesystem::path& root_dir,
+                      const std::optional<argo::manifest::TargetContext>& target_ctx) {
     const auto root_canon = canonical_dir(root_dir);
     if (!root_canon) {
         return std::unexpected(root_canon.error());
@@ -893,6 +912,9 @@ resolve_package_graph(const std::filesystem::path& root_dir) {
         if (!manifest) {
             return std::unexpected(manifest.error());
         }
+        if (target_ctx.has_value()) {
+            argo::manifest::resolve_target_overrides(*manifest, *target_ctx);
+        }
 
         const std::string pkg_name = manifest->package.name;
         if (const auto existing = packages_by_name.find(pkg_name);
@@ -905,7 +927,8 @@ resolve_package_graph(const std::filesystem::path& root_dir) {
             continue;
         }
 
-        auto dep_names = load_package_dependencies(dir, *manifest, packages_by_name, queue);
+        auto dep_names =
+            load_package_dependencies(dir, *manifest, packages_by_name, queue, target_ctx);
         if (!dep_names) {
             return std::unexpected(dep_names.error());
         }
@@ -1228,6 +1251,7 @@ plan_package_build(const std::filesystem::path& project_dir,
             if (!m) {
                 return std::unexpected(m.error());
             }
+            argo::manifest::resolve_target_overrides(*m, argo::manifest::host_target_context());
             loaded_manifest = std::move(*m);
             active_manifest = &*loaded_manifest;
         }
