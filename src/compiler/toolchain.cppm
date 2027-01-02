@@ -35,7 +35,7 @@ struct CompileOptions {
     std::filesystem::path depfile = {};       // Optional -MMD -MF <depfile> output path
     std::vector<std::string> link_flags = {}; // Raw linker flags emitted at link time only
 
-    [[nodiscard]] static CompileOptions for_profile(BuildProfile profile) noexcept;
+    [[nodiscard]] static CompileOptions for_profile(BuildProfile profile);
 };
 
 struct StdModulePaths {
@@ -125,6 +125,11 @@ void append_link_dirs_and_libs(std::vector<std::string>& args, const CompileOpti
 
 // Appends `-MMD -MF <depfile>` when `depfile` is non-empty.
 void append_depfile_flags(std::vector<std::string>& args, const std::filesystem::path& depfile);
+
+// Returns a deterministic metadata + content digest token for `pgo_path`
+// (regular `.profdata` file or GCC profile directory) so overwriting a profile
+// in place automatically invalidates build/harness fingerprints.
+[[nodiscard]] std::string pgo_profile_fingerprint_token(const std::filesystem::path& pgo_path);
 
 } // namespace detail
 
@@ -368,7 +373,7 @@ class ClangToolchain final : public Toolchain {
 
 namespace argo::toolchain {
 
-CompileOptions CompileOptions::for_profile(BuildProfile profile) noexcept {
+CompileOptions CompileOptions::for_profile(BuildProfile profile) {
     CompileOptions opts;
     opts.profile = profile;
     switch (profile) {
@@ -379,6 +384,7 @@ CompileOptions CompileOptions::for_profile(BuildProfile profile) noexcept {
     case BuildProfile::Release:
         opts.opt_level = 3;
         opts.debug = false;
+        opts.defines = {"NDEBUG"};
         return opts;
     }
     std::abort();
@@ -538,6 +544,80 @@ void append_depfile_flags(std::vector<std::string>& args, const std::filesystem:
         args.push_back("-MF");
         args.push_back(depfile.string());
     }
+}
+
+namespace {
+
+[[nodiscard]] std::optional<std::uint64_t>
+hash_file_contents_fnv1a_64(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return std::nullopt;
+    }
+    constexpr std::uint64_t kOffsetBasis = 14695981039346656037ULL;
+    constexpr std::uint64_t kPrime = 1099511628211ULL;
+    std::uint64_t hash = kOffsetBasis;
+    std::array<char, 65536> buf{};
+    while (in) {
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const auto n = in.gcount();
+        for (std::streamsize i = 0; i < n; ++i) {
+            hash ^= static_cast<std::uint8_t>(buf[static_cast<std::size_t>(i)]);
+            hash *= kPrime;
+        }
+    }
+    if (in.bad()) {
+        return std::nullopt;
+    }
+    return hash;
+}
+
+} // namespace
+
+std::string pgo_profile_fingerprint_token(const std::filesystem::path& pgo_path) {
+    if (pgo_path.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(pgo_path, ec) && !ec) {
+        const auto meta = argo::fs::file_meta(pgo_path);
+        const auto digest = hash_file_contents_fnv1a_64(pgo_path);
+        if (meta && digest) {
+            return std::format("file:{}:{}:{:016x}", meta->size, meta->mtime_ns, *digest);
+        }
+        if (meta) {
+            return std::format("file:{}:{}", meta->size, meta->mtime_ns);
+        }
+        return "file:unreadable";
+    }
+    if (std::filesystem::is_directory(pgo_path, ec) && !ec) {
+        std::vector<std::filesystem::path> files;
+        for (std::filesystem::recursive_directory_iterator it(pgo_path, ec), end;
+             it != end && !ec; it.increment(ec)) {
+            std::error_code entry_ec;
+            if (it->is_regular_file(entry_ec) && !entry_ec) {
+                files.push_back(it->path());
+            }
+        }
+        std::ranges::sort(files);
+        std::string dir_payload;
+        for (const auto& f : files) {
+            std::error_code rel_ec;
+            const auto rel = std::filesystem::relative(f, pgo_path, rel_ec);
+            const auto meta = argo::fs::file_meta(f);
+            const auto digest = hash_file_contents_fnv1a_64(f);
+            dir_payload += (rel_ec ? f.string() : rel.string());
+            if (meta) {
+                dir_payload += std::format(":{}:{}", meta->size, meta->mtime_ns);
+            }
+            if (digest) {
+                dir_payload += std::format(":{:016x}", *digest);
+            }
+            dir_payload.push_back('\x1f');
+        }
+        return std::format("dir:{}:{:016x}", files.size(), fnv1a_64(dir_payload));
+    }
+    return "missing";
 }
 
 } // namespace detail
@@ -970,11 +1050,12 @@ std::string ClangToolchain::effective_c_compiler() const {
 }
 
 std::string ClangToolchain::fingerprint(const CompileOptions& opts) const {
-    std::string payload =
-        std::format("clang|{}|{}|{}|O{}|g{}|T{}|pic{}|lto{}|pgog{}|pgou{}|rbmi2", config_.compiler,
-                    config_.linker, config_.std_cppm.string(), opts.opt_level, opts.debug ? 1 : 0,
-                    opts.target_triple, opts.pic ? 1 : 0, detail::normalize_lto_mode(opts.lto),
-                    opts.pgo_generate ? 1 : 0, opts.pgo_use.string());
+    const std::string pgo_meta = detail::pgo_profile_fingerprint_token(opts.pgo_use);
+    std::string payload = std::format(
+        "clang|{}|{}|{}|O{}|g{}|T{}|pic{}|lto{}|pgog{}|pgou{}|pgom{}|rbmi2", config_.compiler,
+        config_.linker, config_.std_cppm.string(), opts.opt_level, opts.debug ? 1 : 0,
+        opts.target_triple, opts.pic ? 1 : 0, detail::normalize_lto_mode(opts.lto),
+        opts.pgo_generate ? 1 : 0, opts.pgo_use.string(), pgo_meta);
     auto append_list = [&](std::string_view tag, std::span<const std::string> items) {
         payload += '|';
         payload += tag;

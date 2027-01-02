@@ -58,6 +58,20 @@ struct DoctorReport {
 // Formats a byte count into a concise human-readable unit (`B`, `KiB`, `MiB`, `GiB`).
 [[nodiscard]] std::string format_byte_size(std::uintmax_t bytes);
 
+// Extracts the GCC major version from a `g++ --version` line
+// (e.g. "g++-16 (Ubuntu 16...) 16.0.1" -> 16, "g++ (GCC) 15.2.1" -> 15).
+[[nodiscard]] std::optional<int> parse_gcc_major_version(std::string_view version_line) noexcept;
+
+// Extracts the libstdc++ major version from a `bits/std.cc` path
+// (e.g. "/usr/include/c++/15/bits/std.cc" -> 15).
+[[nodiscard]] std::optional<int> parse_std_cc_major_version(std::string_view std_cc_path) noexcept;
+
+// Evaluates the `std.cc` doctor check, emitting `DoctorStatus::Warn` when both
+// `g++` and `std.cc` are present with differing major versions.
+[[nodiscard]] DoctorCheck evaluate_std_cc_check(const std::optional<std::filesystem::path>& std_cc,
+                                                std::optional<int> gcc_major, bool has_gcc,
+                                                bool has_std_cppm);
+
 // Probes host toolchain binaries, C++23 std module sources, companion tools,
 // and global cache directory breakdown.
 [[nodiscard]] DoctorReport
@@ -149,6 +163,34 @@ find_first_existing_file(std::span<const std::string_view> candidates) {
         }
     }
     return std::nullopt;
+}
+
+[[nodiscard]] std::optional<std::filesystem::path>
+find_std_cc_for_gcc(std::span<const std::string_view> candidates,
+                    std::optional<int> gcc_major) {
+    if (gcc_major) {
+        const std::array<std::string, 2> preferred = {
+            std::format("/usr/include/c++/{}/bits/std.cc", *gcc_major),
+            std::format("/usr/local/include/c++/{}/bits/std.cc", *gcc_major),
+        };
+        for (const auto& cand : preferred) {
+            const std::filesystem::path p(cand);
+            const auto ex = argo::fs::exists(p);
+            if (ex && *ex) {
+                return p;
+            }
+        }
+        for (const std::string_view cand : candidates) {
+            if (parse_std_cc_major_version(cand) == gcc_major) {
+                const std::filesystem::path p(cand);
+                const auto ex = argo::fs::exists(p);
+                if (ex && *ex) {
+                    return p;
+                }
+            }
+        }
+    }
+    return find_first_existing_file(candidates);
 }
 
 [[nodiscard]] std::filesystem::path
@@ -276,6 +318,141 @@ std::string format_byte_size(std::uintmax_t bytes) {
     return std::format("{} B", bytes);
 }
 
+std::optional<int> parse_gcc_major_version(std::string_view version_line) noexcept {
+    auto parse_leading_major = [](std::string_view s) noexcept -> std::optional<int> {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+            s.remove_prefix(1);
+        }
+        if (s.empty() || s.front() < '0' || s.front() > '9') {
+            return std::nullopt;
+        }
+        int major = 0;
+        const char* const begin = s.data();
+        const char* const end = s.data() + s.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, major);
+        if (ec != std::errc{} || ptr == begin || major <= 0) {
+            return std::nullopt;
+        }
+        return major;
+    };
+
+    // Standard GNU `g++ --version` format: `<prog> (<pkgversion>) <major>.<minor>.<patch>...`.
+    if (const std::size_t open = version_line.find('('); open != std::string_view::npos) {
+        int depth = 0;
+        for (std::size_t i = open; i < version_line.size(); ++i) {
+            if (version_line[i] == '(') {
+                ++depth;
+            } else if (version_line[i] == ')') {
+                --depth;
+                if (depth == 0) {
+                    if (auto ver = parse_leading_major(version_line.substr(i + 1))) {
+                        return ver;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Fallback 1: look for a dotted version token `<digits>.<digits>` separated by whitespace.
+    std::size_t pos = 0;
+    while (pos < version_line.size()) {
+        while (pos < version_line.size() &&
+               (version_line[pos] == ' ' || version_line[pos] == '\t')) {
+            ++pos;
+        }
+        const std::size_t start = pos;
+        while (pos < version_line.size() && version_line[pos] != ' ' && version_line[pos] != '\t') {
+            ++pos;
+        }
+        const std::string_view tok = version_line.substr(start, pos - start);
+        const std::size_t dot = tok.find('.');
+        if (dot != std::string_view::npos && dot > 0 && dot + 1 < tok.size() &&
+            tok[dot + 1] >= '0' && tok[dot + 1] <= '9') {
+            const std::string_view before_dot = tok.substr(0, dot);
+            if (std::ranges::all_of(before_dot, [](char c) { return c >= '0' && c <= '9'; })) {
+                if (auto ver = parse_leading_major(before_dot)) {
+                    return ver;
+                }
+            }
+        }
+    }
+
+    // Fallback 2: versioned binary prefix such as `g++-16`.
+    const std::size_t first_sp = version_line.find_first_of(" \t");
+    const std::string_view first_tok =
+        (first_sp == std::string_view::npos) ? version_line : version_line.substr(0, first_sp);
+    if (const std::size_t dash = first_tok.rfind('-'); dash != std::string_view::npos) {
+        const std::string_view suffix = first_tok.substr(dash + 1);
+        int major = 0;
+        const auto [ptr, ec] =
+            std::from_chars(suffix.data(), suffix.data() + suffix.size(), major);
+        if (ec == std::errc{} && ptr == suffix.data() + suffix.size() && major > 0) {
+            return major;
+        }
+    }
+
+    return std::nullopt;
+}
+
+std::optional<int> parse_std_cc_major_version(std::string_view std_cc_path) noexcept {
+    constexpr std::string_view kMarker = "/c++/";
+    const std::size_t pos = std_cc_path.find(kMarker);
+    if (pos == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const std::string_view rest = std_cc_path.substr(pos + kMarker.size());
+    if (rest.empty() || rest.front() < '0' || rest.front() > '9') {
+        return std::nullopt;
+    }
+    int major = 0;
+    const char* const begin = rest.data();
+    const char* const end = rest.data() + rest.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, major);
+    if (ec != std::errc{} || ptr == begin || major <= 0) {
+        return std::nullopt;
+    }
+    if (ptr != end && *ptr != '/' && *ptr != '.') {
+        return std::nullopt;
+    }
+    return major;
+}
+
+DoctorCheck evaluate_std_cc_check(const std::optional<std::filesystem::path>& std_cc,
+                                  std::optional<int> gcc_major, bool has_gcc, bool has_std_cppm) {
+    if (std_cc) {
+        const std::string path_str = std_cc->string();
+        const auto std_cc_major = parse_std_cc_major_version(path_str);
+        if (has_gcc && gcc_major && std_cc_major && *gcc_major != *std_cc_major) {
+            return DoctorCheck{
+                "std.cc",
+                DoctorStatus::Warn,
+                std::format("{} (version mismatch: g++ is v{}, std.cc is v{})", path_str,
+                            *gcc_major, *std_cc_major),
+                std::format("install libstdc++-{}-dev so --toolchain gcc matches g++-{}",
+                            *gcc_major, *gcc_major),
+            };
+        }
+        return DoctorCheck{
+            "std.cc",
+            DoctorStatus::Ok,
+            path_str,
+            {},
+        };
+    }
+
+    const std::string hint =
+        gcc_major ? std::format("install libstdc++-{}-dev for GCC `import std;` support",
+                                *gcc_major)
+                  : std::string("install libstdc++-15-dev for GCC `import std;` support");
+    return DoctorCheck{
+        "std.cc",
+        (has_gcc && !has_std_cppm) ? DoctorStatus::Missing : DoctorStatus::Warn,
+        "libstdc++ bits/std.cc not found",
+        hint,
+    };
+}
+
 DoctorReport run_doctor(argo::process::ProcessRunner& runner,
                         const std::optional<std::filesystem::path>& cache_root_override) {
     DoctorReport report;
@@ -294,17 +471,20 @@ DoctorReport run_doctor(argo::process::ProcessRunner& runner,
         "/opt/homebrew/opt/llvm/share/libc++/v1/std.cppm",
         "/usr/local/opt/llvm/share/libc++/v1/std.cppm",
     };
-    constexpr std::array<std::string_view, 4> kStdCcPaths = {
+    constexpr std::array<std::string_view, 5> kStdCcPaths = {
+        "/usr/include/c++/16/bits/std.cc",
+        "/usr/local/include/c++/16/bits/std.cc",
         "/usr/include/c++/15/bits/std.cc",
         "/usr/local/include/c++/15/bits/std.cc",
-        "/usr/include/c++/16/bits/std.cc",
         "/usr/include/c++/14/bits/std.cc",
     };
 
     const auto clang_hit = probe_first_tool(runner, kClangBins);
     const auto gcc_hit = probe_first_tool(runner, kGccBins);
+    const auto gcc_major =
+        gcc_hit ? parse_gcc_major_version(gcc_hit->version_line) : std::nullopt;
     const auto std_cppm = find_first_existing_file(kStdCppmPaths);
-    const auto std_cc = find_first_existing_file(kStdCcPaths);
+    const auto std_cc = find_std_cc_for_gcc(kStdCcPaths, gcc_major);
 
     const bool has_any_compiler = clang_hit.has_value() || gcc_hit.has_value();
 
@@ -359,22 +539,9 @@ DoctorReport run_doctor(argo::process::ProcessRunner& runner,
         });
     }
 
-    // 4. libstdc++ std.cc
-    if (std_cc) {
-        report.checks.push_back(DoctorCheck{
-            "std.cc",
-            DoctorStatus::Ok,
-            std_cc->string(),
-            {},
-        });
-    } else {
-        report.checks.push_back(DoctorCheck{
-            "std.cc",
-            (gcc_hit && !std_cppm) ? DoctorStatus::Missing : DoctorStatus::Warn,
-            "libstdc++ bits/std.cc not found",
-            "install libstdc++-15-dev for GCC `import std;` support",
-        });
-    }
+    // 4. libstdc++ std.cc (with major-version parity check against g++)
+    report.checks.push_back(
+        evaluate_std_cc_check(std_cc, gcc_major, gcc_hit.has_value(), std_cppm.has_value()));
 
     // 5. Fast linker (mold / ld.lld)
     {

@@ -44,12 +44,27 @@ class ThreadSafeMockTidyRunner final : public argo::process::ProcessRunner {
 int main() {
     argo::test::Context ctx;
 
-    // 1. discover_clang_tidy preference and fallback
+    // 1. discover_clang_tidy preference and fallback (22 -> 21 -> 20 -> 19 -> clang-tidy)
     {
+        ThreadSafeMockTidyRunner prefer22;
+        prefer22.available_tools = {"clang-tidy-22", "clang-tidy-21", "clang-tidy"};
+        const auto found22 = argo::build::discover_clang_tidy(prefer22);
+        ctx.expect(found22.has_value() && *found22 == "clang-tidy-22", "prefers clang-tidy-22");
+
         ThreadSafeMockTidyRunner runner;
-        runner.available_tools = {"clang-tidy-21", "clang-tidy"};
+        runner.available_tools = {"clang-tidy-21", "clang-tidy-20", "clang-tidy"};
         const auto found = argo::build::discover_clang_tidy(runner);
         ctx.expect(found.has_value() && *found == "clang-tidy-21", "prefers clang-tidy-21");
+
+        ThreadSafeMockTidyRunner prefer20;
+        prefer20.available_tools = {"clang-tidy-20", "clang-tidy-19", "clang-tidy"};
+        const auto found20 = argo::build::discover_clang_tidy(prefer20);
+        ctx.expect(found20.has_value() && *found20 == "clang-tidy-20", "prefers clang-tidy-20");
+
+        ThreadSafeMockTidyRunner prefer19;
+        prefer19.available_tools = {"clang-tidy-19", "clang-tidy"};
+        const auto found19 = argo::build::discover_clang_tidy(prefer19);
+        ctx.expect(found19.has_value() && *found19 == "clang-tidy-19", "prefers clang-tidy-19");
 
         ThreadSafeMockTidyRunner fallback;
         fallback.available_tools = {"clang-tidy"};
@@ -120,10 +135,16 @@ int main() {
             }
         }
 
-        // Verify argv structure on one of the tidy calls (skip index 0 which is --version probe)
-        ctx.expect_eq(runner.recorded.size(), std::size_t{4}, "1 probe + 3 parallel lint calls");
-        if (runner.recorded.size() == 4) {
-            const auto& args = runner.recorded[1].args;
+        // Verify argv structure on one of the tidy calls (skip `--version` probe calls)
+        std::vector<const argo::process::CommandSpec*> lint_calls;
+        for (const auto& cmd : runner.recorded) {
+            if (cmd.args.size() >= 2 && cmd.args[1] != "--version") {
+                lint_calls.push_back(&cmd);
+            }
+        }
+        ctx.expect_eq(lint_calls.size(), std::size_t{3}, "3 parallel lint calls");
+        if (!lint_calls.empty()) {
+            const auto& args = lint_calls[0]->args;
             ctx.expect_eq(args[0], std::string("clang-tidy-21"), "uses clang-tidy-21");
             ctx.expect_eq(args[1], std::string("-p"), "passes -p");
             ctx.expect_eq(args[2], std::string("/proj/target/debug"), "passes compdb dir");
@@ -144,8 +165,16 @@ int main() {
         const std::vector<std::filesystem::path> files = {"/proj/src/a.cpp"};
         const auto res = argo::build::run_clippy_on_files("/proj", files, opts, runner);
         ctx.expect(res.has_value(), "deny_warnings run succeeds");
-        if (runner.recorded.size() == 2) {
-            const auto& args = runner.recorded[1].args;
+        const argo::process::CommandSpec* lint_cmd = nullptr;
+        for (const auto& cmd : runner.recorded) {
+            if (cmd.args.size() >= 2 && cmd.args[1] != "--version") {
+                lint_cmd = &cmd;
+                break;
+            }
+        }
+        ctx.expect(lint_cmd != nullptr, "invoked clang-tidy lint command");
+        if (lint_cmd != nullptr) {
+            const auto& args = lint_cmd->args;
             const bool has_quiet = std::ranges::find(args, "--quiet") != args.end();
             const bool has_werror =
                 std::ranges::find(args, "--warnings-as-errors=*") != args.end();
@@ -166,7 +195,7 @@ int main() {
         ctx.expect(!res.has_value(), "spawn failure returns std::unexpected");
     }
 
-    // 5. collect_clippy_files (default src/ only vs all_targets=true)
+    // 5. collect_clippy_files (default src/ only vs all_targets=true including direct fuzz/*.cpp)
     {
         auto tmp = argo::test::TempDir::create("clippy-files");
         ctx.expect(tmp.has_value(), "created temp dir for collect_clippy_files");
@@ -176,6 +205,10 @@ int main() {
             ctx.expect(argo::fs::create_directories(p / "tests").has_value(), "mkdir tests");
             ctx.expect(argo::fs::create_directories(p / "benches").has_value(), "mkdir benches");
             ctx.expect(argo::fs::create_directories(p / "examples").has_value(), "mkdir examples");
+            ctx.expect(argo::fs::create_directories(p / "fuzz" / "corpus").has_value(),
+                       "mkdir fuzz/corpus");
+            ctx.expect(argo::fs::create_directories(p / "fuzz" / "artifacts").has_value(),
+                       "mkdir fuzz/artifacts");
             ctx.expect(argo::fs::write_text_file(p / "src" / "main.cpp", "int main(){}\n").has_value(),
                        "write src/main.cpp");
             ctx.expect(argo::fs::write_text_file(p / "src" / "lib.cppm", "export module m;\n").has_value(),
@@ -186,18 +219,43 @@ int main() {
                        "write benches/b1.cpp");
             ctx.expect(argo::fs::write_text_file(p / "examples" / "e1.cpp", "int main(){}\n").has_value(),
                        "write examples/e1.cpp");
+            ctx.expect(argo::fs::write_text_file(p / "fuzz" / "fuzz_a.cpp",
+                                                 "extern \"C\" int LLVMFuzzerTestOneInput(){return 0;}\n")
+                           .has_value(),
+                       "write fuzz/fuzz_a.cpp");
+            ctx.expect(argo::fs::write_text_file(p / "fuzz" / "README.txt", "notes\n").has_value(),
+                       "write fuzz/README.txt");
+            ctx.expect(argo::fs::write_text_file(p / "fuzz" / "corpus" / "seed.cpp", "seed\n")
+                           .has_value(),
+                       "write fuzz/corpus/seed.cpp");
+            ctx.expect(argo::fs::write_text_file(p / "fuzz" / "artifacts" / "crash.cpp", "crash\n")
+                           .has_value(),
+                       "write fuzz/artifacts/crash.cpp");
+
+            const auto fuzz_harness = p / "fuzz" / "fuzz_a.cpp";
+            const auto fuzz_corpus = p / "fuzz" / "corpus" / "seed.cpp";
+            const auto fuzz_artifact = p / "fuzz" / "artifacts" / "crash.cpp";
 
             const auto src_only = argo::build::collect_clippy_files(p, false);
             ctx.expect(src_only.has_value(), "collect_clippy_files(false) succeeds");
             if (src_only) {
-                ctx.expect_eq(src_only->size(), std::size_t{2}, "default collects 2 src files");
+                ctx.expect_eq(src_only->size(), std::size_t{2},
+                              "default collects 2 src files and skips fuzz/");
+                ctx.expect(std::ranges::find(*src_only, fuzz_harness) == src_only->end(),
+                           "collect_clippy_files(false) skips fuzz/fuzz_a.cpp");
             }
 
             const auto all = argo::build::collect_clippy_files(p, true);
             ctx.expect(all.has_value(), "collect_clippy_files(true) succeeds");
             if (all) {
-                ctx.expect_eq(all->size(), std::size_t{5},
-                              "all_targets collects src + tests + benches + examples");
+                ctx.expect_eq(all->size(), std::size_t{6},
+                              "all_targets collects src + tests + benches + examples + fuzz/*.cpp");
+                ctx.expect(std::ranges::find(*all, fuzz_harness) != all->end(),
+                           "all_targets includes direct fuzz/fuzz_a.cpp");
+                ctx.expect(std::ranges::find(*all, fuzz_corpus) == all->end(),
+                           "all_targets ignores fuzz/corpus/seed.cpp");
+                ctx.expect(std::ranges::find(*all, fuzz_artifact) == all->end(),
+                           "all_targets ignores fuzz/artifacts/crash.cpp");
             }
         }
     }

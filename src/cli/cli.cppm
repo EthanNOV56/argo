@@ -92,11 +92,12 @@ struct CheckCommand {
 // Parsed representation of `argo clean`.
 struct CleanCommand {};
 
-// Parsed representation of `argo test [--release] [-j <N>] [filter]`.
+// Parsed representation of `argo test [--release] [-j <N>] [filter] [-- <args...>]`.
 struct TestCommand {
     argo::toolchain::BuildProfile profile = argo::toolchain::BuildProfile::Debug;
     std::optional<std::size_t> jobs = std::nullopt;
     std::string filter = {};
+    std::vector<std::string> test_args = {};
 };
 
 // Parsed representation of `argo compdb [--release] [-j <N>]`.
@@ -195,11 +196,14 @@ struct UpdateCommand {
     bool dry_run = false;
 };
 
-// Parsed representation of `argo bench [-j <N>] [filter] [-- <args...>]`.
+// Parsed representation of `argo bench [-j <N>] [--pin <cpu-list>] [--repeat <N>] [filter] [--
+// <args...>]`.
 struct BenchCommand {
     std::optional<std::size_t> jobs = std::nullopt;
     std::string filter = {};
     std::vector<std::string> bench_args = {};
+    std::optional<std::string> pin_cpus = std::nullopt;
+    std::size_t repeat = 1;
 };
 
 // Parsed representation of `argo publish [--registry <name>] [--dry-run] [--allow-dirty]
@@ -306,8 +310,11 @@ struct MetadataCommand {
 // Parsed representation of `argo --version` / `argo -V` / `argo version`.
 struct VersionCommand {};
 
-// Parsed representation of `argo` / `argo --help` / `argo -h` / `argo help [subcommand]`.
-struct HelpCommand {};
+// Parsed representation of `argo` / `argo --help` / `argo -h` / `argo help [subcommand]` /
+// `argo <subcommand> --help` / `argo <subcommand> -h`.
+struct HelpCommand {
+    std::optional<std::string> subcommand = std::nullopt;
+};
 
 // Algebraic sum type for all supported subcommands.
 using Command =
@@ -350,6 +357,10 @@ parse_args(std::span<const std::string_view> args);
 
 // Returns the human-readable CLI usage / help message.
 [[nodiscard]] std::string_view usage_text() noexcept;
+
+// Returns concise Cargo-style help text for a specific built-in subcommand.
+[[nodiscard]] std::expected<std::string_view, std::string>
+usage_text_for(std::string_view subcmd);
 
 } // namespace argo::cli
 
@@ -800,14 +811,23 @@ parse_run_args(std::span<const std::string_view> rest, GlobalParseState& gstate)
 [[nodiscard]] std::expected<Command, std::string>
 parse_test_args(std::span<const std::string_view> rest, GlobalParseState& gstate) {
     TestCommand cmd;
+    bool passthrough = false;
     for (std::size_t i = 0; i < rest.size(); ++i) {
+        const std::string_view arg = rest[i];
+        if (passthrough) {
+            cmd.test_args.emplace_back(arg);
+            continue;
+        }
+        if (arg == "--") {
+            passthrough = true;
+            continue;
+        }
         if (auto g = try_parse_global_flag(rest, i, gstate)) {
             if (!*g) {
                 return std::unexpected(g->error());
             }
             continue;
         }
-        const std::string_view arg = rest[i];
         if (auto j = try_parse_jobs_flag(rest, i)) {
             if (!*j) {
                 return std::unexpected(j->error());
@@ -1307,6 +1327,76 @@ parse_update_args(std::span<const std::string_view> rest, GlobalParseState& gsta
     return cmd;
 }
 
+[[nodiscard]] std::expected<void, std::string> validate_cpu_list(std::string_view raw) {
+    if (raw.empty()) {
+        return std::unexpected(
+            "invalid --pin value '': expected a CPU list (e.g. '0', '0-3', '0,2-5')");
+    }
+    for (const char c : raw) {
+        const bool ok = (c >= '0' && c <= '9') || c == ',' || c == '-';
+        if (!ok) {
+            return std::unexpected(std::format(
+                "invalid --pin CPU list '{}': only digits, ',', and '-' are allowed", raw));
+        }
+    }
+
+    auto parse_cpu_id = [&](std::string_view tok) -> std::expected<std::size_t, std::string> {
+        if (tok.empty()) {
+            return std::unexpected(
+                std::format("invalid --pin CPU list '{}': empty CPU index", raw));
+        }
+        std::size_t val = 0;
+        const auto* begin = tok.data();
+        const auto* end = tok.data() + tok.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, val);
+        if (ec != std::errc{} || ptr != end) {
+            return std::unexpected(
+                std::format("invalid --pin CPU list '{}': invalid CPU index '{}'", raw, tok));
+        }
+        return val;
+    };
+
+    std::size_t pos = 0;
+    while (true) {
+        const auto comma = raw.find(',', pos);
+        const std::string_view token =
+            (comma == std::string_view::npos) ? raw.substr(pos) : raw.substr(pos, comma - pos);
+        if (token.empty()) {
+            return std::unexpected(
+                std::format("invalid --pin CPU list '{}': empty token around ','", raw));
+        }
+        const auto dash = token.find('-');
+        if (dash == std::string_view::npos) {
+            if (auto id = parse_cpu_id(token); !id) {
+                return std::unexpected(id.error());
+            }
+        } else {
+            if (token.find('-', dash + 1) != std::string_view::npos) {
+                return std::unexpected(
+                    std::format("invalid --pin CPU list '{}': invalid range '{}'", raw, token));
+            }
+            const auto lo = parse_cpu_id(token.substr(0, dash));
+            if (!lo) {
+                return std::unexpected(lo.error());
+            }
+            const auto hi = parse_cpu_id(token.substr(dash + 1));
+            if (!hi) {
+                return std::unexpected(hi.error());
+            }
+            if (*lo > *hi) {
+                return std::unexpected(
+                    std::format("invalid --pin CPU list '{}': range start {} exceeds end {}", raw,
+                                *lo, *hi));
+            }
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return {};
+}
+
 [[nodiscard]] std::expected<Command, std::string>
 parse_bench_args(std::span<const std::string_view> rest, GlobalParseState& gstate) {
     BenchCommand cmd;
@@ -1325,6 +1415,27 @@ parse_bench_args(std::span<const std::string_view> rest, GlobalParseState& gstat
             if (!*g) {
                 return std::unexpected(g->error());
             }
+            continue;
+        }
+        if (auto pin_val = try_parse_value_flag(rest, i, "--pin")) {
+            if (!*pin_val) {
+                return std::unexpected(pin_val->error());
+            }
+            if (auto ok = validate_cpu_list(**pin_val); !ok) {
+                return std::unexpected(ok.error());
+            }
+            cmd.pin_cpus = std::string(**pin_val);
+            continue;
+        }
+        if (auto rep_val = try_parse_value_flag(rest, i, "--repeat")) {
+            if (!*rep_val) {
+                return std::unexpected(rep_val->error());
+            }
+            const auto n = parse_positive_usize(**rep_val, "repeat count");
+            if (!n) {
+                return std::unexpected(n.error());
+            }
+            cmd.repeat = *n;
             continue;
         }
         if (auto j = try_parse_jobs_flag(rest, i)) {
@@ -1852,6 +1963,635 @@ parse_metadata_args(std::span<const std::string_view> rest, GlobalParseState& gs
     return cmd;
 }
 
+struct SubcommandHelpEntry {
+    std::string_view name;
+    std::string_view text;
+};
+
+constexpr std::array<SubcommandHelpEntry, 33> kSubcommandHelp = {{
+    {"new",
+     "Create a new C++23 Argo project directory\n\n"
+     "Usage:\n"
+     "  argo new <path> [options]\n\n"
+     "Description:\n"
+     "  Scaffolds a new binary (default) or library C++23 module project at <path>,\n"
+     "  initializing Git and IDE/clangd configuration unless disabled.\n\n"
+     "Options:\n"
+     "  --bin                           Create a binary application project (default)\n"
+     "  --lib                           Create a library project\n"
+     "  --vcs <git|none>                Initialize version control (default: git)\n"
+     "  --ide <auto|zed|vscode|cursor|antigravity|clion|nvim|helix|none>\n"
+     "                                  Configure IDE clangd/LSP integration (default: auto)\n"
+     "  --no-compdb                     Skip generating initial compile_commands.json\n"
+     "  -h, --help                      Show help for 'new'\n\n"
+     "Examples:\n"
+     "  argo new my-app\n"
+     "  argo new my-lib --lib --vcs none --ide zed\n"},
+    {"init",
+     "Initialize a C++23 Argo project in an existing directory\n\n"
+     "Usage:\n"
+     "  argo init [path] [options]\n\n"
+     "Description:\n"
+     "  Initializes Argo.toml and starter C++23 sources in [path] (defaults to the\n"
+     "  current working directory).\n\n"
+     "Options:\n"
+     "  --bin                           Initialize as a binary project (default)\n"
+     "  --lib                           Initialize as a library project\n"
+     "  --vcs <git|none>                Initialize version control (default: git)\n"
+     "  --ide <auto|zed|vscode|cursor|antigravity|clion|nvim|helix|none>\n"
+     "                                  Configure IDE clangd/LSP integration (default: auto)\n"
+     "  --no-compdb                     Skip generating initial compile_commands.json\n"
+     "  -h, --help                      Show help for 'init'\n\n"
+     "Examples:\n"
+     "  argo init\n"
+     "  argo init ./existing-dir --lib --no-compdb\n"},
+    {"build",
+     "Compile the current package or workspace targets\n\n"
+     "Usage:\n"
+     "  argo build [options]\n\n"
+     "Description:\n"
+     "  Compiles C++23 modules, libraries, binaries, examples, tests, or benchmarks.\n"
+     "  Supports build timing reports, Profile-Guided Optimization (PGO), and the\n"
+     "  native content-addressed module build cache (CAS).\n\n"
+     "Options:\n"
+     "  --release                       Build with optimizations in Release profile\n"
+     "  -j, --jobs <N>                  Maximum parallel compilation jobs\n"
+     "  --bin <name>                    Build only the named binary target\n"
+     "  --bins                          Build all binary targets\n"
+     "  --example <name>                Build only the named example target\n"
+     "  --examples                      Build all example targets\n"
+     "  --tests                         Build all test targets under tests/\n"
+     "  --benches                       Build all benchmark targets under benches/\n"
+     "  --all-targets                   Build lib, bins, examples, tests, and benches\n"
+     "  --timings                       Emit build timing report under target/\n"
+     "  --cas / --no-cas                Enable or disable the native CAS build cache\n"
+     "  --pgo-generate                  Build with PGO profile instrumentation\n"
+     "  --pgo-use <path>                Optimize using PGO profile data at <path>\n"
+     "  -F, --features <list>           Activate comma/space-separated features\n"
+     "  --all-features                  Activate all available features\n"
+     "  --no-default-features           Do not activate the 'default' feature\n"
+     "  -p, --package <pkg>             Build only the specified workspace package(s)\n"
+     "  --workspace                     Build all workspace members\n"
+     "  --toolchain <clang|gcc>         Select compiler toolchain\n"
+     "  --target <triple>               Cross/target triple under target/<triple>/\n"
+     "  -h, --help                      Show help for 'build'\n\n"
+     "Examples:\n"
+     "  argo build --release --timings\n"
+     "  argo build --all-targets --cas\n"
+     "  argo build --release --pgo-generate\n"
+     "  argo build --release --pgo-use target/pgo.profdata\n"},
+    {"run",
+     "Build and run a binary or example target\n\n"
+     "Usage:\n"
+     "  argo run [options] [-- <args...>]\n\n"
+     "Description:\n"
+     "  Compiles the selected binary or example target and executes it, forwarding\n"
+     "  any arguments after '--' verbatim to the child process.\n\n"
+     "Options:\n"
+     "  --release                       Build and run in Release profile\n"
+     "  -j, --jobs <N>                  Maximum parallel compilation jobs\n"
+     "  --bin <name>                    Run the named binary target\n"
+     "  --example <name>                Run the named example target\n"
+     "  -- <args...>                    Arguments forwarded verbatim to the binary\n"
+     "  -h, --help                      Show help for 'run'\n\n"
+     "Examples:\n"
+     "  argo run -- --help\n"
+     "  argo run --release --example demo -- --port 8080\n"},
+    {"check",
+     "Type-check and compile-check targets without linking\n\n"
+     "Usage:\n"
+     "  argo check [options]\n\n"
+     "Description:\n"
+     "  Verifies C++23 module interfaces and translation units without final linking\n"
+     "  for fast edit-compile feedback.\n\n"
+     "Options:\n"
+     "  --release                       Check with Release profile flags\n"
+     "  -j, --jobs <N>                  Maximum parallel compilation jobs\n"
+     "  -p, --package <pkg>             Check specified workspace package(s)\n"
+     "  --workspace                     Check all workspace members\n"
+     "  -h, --help                      Show help for 'check'\n\n"
+     "Examples:\n"
+     "  argo check\n"
+     "  argo check --workspace --release -j 8\n"},
+    {"clean",
+     "Remove build artifacts from the target/ directory\n\n"
+     "Usage:\n"
+     "  argo clean [global-options]\n\n"
+     "Description:\n"
+     "  Deletes generated binaries, objects, BMIs, and intermediate build outputs\n"
+     "  under target/.\n\n"
+     "Options:\n"
+     "  -q, --quiet                     Suppress status output\n"
+     "  -v, --verbose                   Print detailed cleanup diagnostics\n"
+     "  -h, --help                      Show help for 'clean'\n\n"
+     "Examples:\n"
+     "  argo clean\n"},
+    {"test",
+     "Compile and run tests under tests/\n\n"
+     "Usage:\n"
+     "  argo test [options] [filter] [-- <args...>]\n\n"
+     "Description:\n"
+     "  Builds and executes test targets under tests/. An optional substring [filter]\n"
+     "  selects matching test binaries; arguments after '--' are forwarded verbatim\n"
+     "  to each test binary.\n\n"
+     "Options:\n"
+     "  --release                       Compile and run tests in Release profile\n"
+     "  -j, --jobs <N>                  Maximum parallel compilation jobs\n"
+     "  [filter]                        Substring filter for test target names\n"
+     "  -- <args...>                    Arguments forwarded verbatim to test binaries\n"
+     "  -h, --help                      Show help for 'test'\n\n"
+     "Examples:\n"
+     "  argo test\n"
+     "  argo test --release parser\n"
+     "  argo test -- --gtest_filter=Smoke.* --help\n"},
+    {"bench",
+     "Compile (Release) and run benchmarks sequentially\n\n"
+     "Usage:\n"
+     "  argo bench [options] [filter] [-- <args...>]\n\n"
+     "Description:\n"
+     "  Builds benchmark targets under benches/ in Release mode and runs them\n"
+     "  sequentially with optional CPU affinity pinning and multi-run repetition.\n\n"
+     "Options:\n"
+     "  -j, --jobs <N>                  Maximum parallel compilation jobs\n"
+     "  --pin <cpu-list>                Pin benchmark execution to CPUs (e.g. 0, 0-3, 0,2-5)\n"
+     "  --repeat <N>                    Repeat each benchmark target N times (>= 1, default: 1)\n"
+     "  [filter]                        Substring filter for benchmark target names\n"
+     "  -- <args...>                    Arguments forwarded verbatim to benchmark binaries\n"
+     "  -h, --help                      Show help for 'bench'\n\n"
+     "Examples:\n"
+     "  argo bench\n"
+     "  argo bench --pin 0-3 --repeat 5 parse -- --benchmark_min_time=1s\n"},
+    {"fuzz",
+     "Build and run libFuzzer targets under fuzz/\n\n"
+     "Usage:\n"
+     "  argo fuzz [list | run] [<target>] [options] [-- <libFuzzer args...>]\n\n"
+     "Description:\n"
+     "  Discovers, builds with AddressSanitizer + libFuzzer, and executes fuzz\n"
+     "  targets under fuzz/.\n\n"
+     "Options:\n"
+     "  list, --list                    List discovered fuzz targets and exit\n"
+     "  --build-only                    Compile fuzz target(s) without executing them\n"
+     "  --max-time <secs>               Maximum total fuzzing duration in seconds\n"
+     "  --runs <N>                      Maximum number of fuzzing iterations\n"
+     "  --corpus <dir>                  Seed/output corpus directory\n"
+     "  -j, --jobs <N>                  Maximum parallel compilation jobs\n"
+     "  -- <libFuzzer args...>          Extra flags forwarded verbatim to libFuzzer\n"
+     "  -h, --help                      Show help for 'fuzz'\n\n"
+     "Examples:\n"
+     "  argo fuzz list\n"
+     "  argo fuzz fuzz_parser --max-time 60 --corpus fuzz/corpus/parser\n"
+     "  argo fuzz fuzz_parser --build-only -j 4\n"
+     "  argo fuzz fuzz_parser -- -dict=fuzz/tokens.dict -max_len=256\n"},
+    {"compdb",
+     "Generate compile_commands.json for clangd\n\n"
+     "Usage:\n"
+     "  argo compdb [options]\n\n"
+     "Description:\n"
+     "  Pre-builds required C++23 module BMIs and emits compile_commands.json so\n"
+     "  clangd and other LSP/static-analysis tools resolve modules accurately.\n\n"
+     "Options:\n"
+     "  --release                       Generate commands using Release profile flags\n"
+     "  -j, --jobs <N>                  Maximum parallel BMI compilation jobs\n"
+     "  -h, --help                      Show help for 'compdb'\n\n"
+     "Examples:\n"
+     "  argo compdb\n"
+     "  argo compdb --release -j 8\n"},
+    {"install",
+     "Build in Release mode and install binary executables\n\n"
+     "Usage:\n"
+     "  argo install [<pkg>[@<ver>]] [options]\n\n"
+     "Description:\n"
+     "  Builds a package from a local path, Git repository, or Registry in Release\n"
+     "  mode and installs its binary targets into <root>/bin (default: ~/.local/bin).\n\n"
+     "Options:\n"
+     "  --root <dir>                    Installation prefix directory\n"
+     "  --bin <name>                    Install only the named binary target\n"
+     "  -j, --jobs <N>                  Maximum parallel compilation jobs\n"
+     "  --path <dir>                    Install from a local package directory\n"
+     "  --git <url>                     Install from a Git repository URL\n"
+     "  --tag <tag>                     Git tag to check out (requires --git)\n"
+     "  --branch <branch>               Git branch to check out (requires --git)\n"
+     "  --rev <rev>                     Git commit revision to check out (requires --git)\n"
+     "  --registry <name>               Install from the named Registry\n"
+     "  --force                         Overwrite existing installed binaries\n"
+     "  --list                          List installed packages and exit\n"
+     "  -h, --help                      Show help for 'install'\n\n"
+     "Examples:\n"
+     "  argo install --path .\n"
+     "  argo install my-tool@1.2.0 --root /opt --force\n"
+     "  argo install --list\n"},
+    {"uninstall",
+     "Remove installed binaries\n\n"
+     "Usage:\n"
+     "  argo uninstall <pkg>... [options]\n\n"
+     "Description:\n"
+     "  Uninstalls one or more previously installed packages from the install root.\n\n"
+     "Options:\n"
+     "  --root <dir>                    Installation prefix directory\n"
+     "  -h, --help                      Show help for 'uninstall'\n\n"
+     "Examples:\n"
+     "  argo uninstall my-tool\n"
+     "  argo uninstall tool-a tool-b --root /opt\n"},
+    {"fmt",
+     "Format C++ sources with clang-format\n\n"
+     "Usage:\n"
+     "  argo fmt [options] [-- <clang-format-args...>]\n\n"
+     "Description:\n"
+     "  Formats project C++ source and module interface files using clang-format.\n\n"
+     "Options:\n"
+     "  --check                         Verify formatting without modifying files\n"
+     "  -- <clang-format-args...>       Extra arguments forwarded to clang-format\n"
+     "  -h, --help                      Show help for 'fmt'\n\n"
+     "Examples:\n"
+     "  argo fmt\n"
+     "  argo fmt --check\n"},
+    {"clippy",
+     "Run parallel clang-tidy static analysis\n\n"
+     "Usage:\n"
+     "  argo clippy [options] [-- <clang-tidy-args...>]\n\n"
+     "Description:\n"
+     "  Runs clang-tidy in parallel across project translation units. By default\n"
+     "  analyzes src/; pass --all-targets to cover src/, tests/, benches/, and fuzz/.\n\n"
+     "Options:\n"
+     "  --release                       Analyze with Release compilation flags\n"
+     "  -j, --jobs <N>                  Maximum parallel clang-tidy jobs\n"
+     "  --fix                           Apply clang-tidy fix-its in place\n"
+     "  --deny-warnings, -D warnings    Treat warnings as fatal errors\n"
+     "  --all-targets                   Analyze src/, tests/, benches/, and fuzz/\n"
+     "  -- <clang-tidy-args...>         Extra arguments forwarded to clang-tidy\n"
+     "  -h, --help                      Show help for 'clippy'\n\n"
+     "Examples:\n"
+     "  argo clippy --all-targets --deny-warnings\n"
+     "  argo clippy -D warnings -j 8 -- -checks=-modernize-use-trailing-return-type\n"},
+    {"tree",
+     "Print package or C++23 module dependency tree\n\n"
+     "Usage:\n"
+     "  argo tree [options]\n\n"
+     "Description:\n"
+     "  Displays the resolved package dependency graph or, with --modules, the\n"
+     "  C++23 module import DAG.\n\n"
+     "Options:\n"
+     "  --modules                       Show the C++23 module dependency tree\n"
+     "  --depth <N>                     Maximum tree depth to print (0 = roots only)\n"
+     "  --dev                           Include dev-dependencies\n"
+     "  --build                         Include build-dependencies\n"
+     "  -h, --help                      Show help for 'tree'\n\n"
+     "Examples:\n"
+     "  argo tree\n"
+     "  argo tree --modules --depth 2\n"},
+    {"add",
+     "Add a dependency to Argo.toml and sync Argo.lock\n\n"
+     "Usage:\n"
+     "  argo add [<spec>] [options]\n\n"
+     "Description:\n"
+     "  Adds a Registry, Git/GitHub, local path, xrepo, or pkg-config/system\n"
+     "  dependency to Argo.toml and refreshes Argo.lock.\n\n"
+     "Options:\n"
+     "  --path <dir>                    Add a local path dependency\n"
+     "  --git <url>                     Add a Git repository dependency\n"
+     "  --tag <tag>                     Git tag (requires --git or Git/GitHub spec)\n"
+     "  --branch <branch>               Git branch (requires --git or Git/GitHub spec)\n"
+     "  --rev <rev>                     Git revision (requires --git or Git/GitHub spec)\n"
+     "  --registry <name>               Use the named Registry\n"
+     "  --xrepo                         Add an xrepo package dependency\n"
+     "  --pkg-config, --sys             Add a system pkg-config dependency\n"
+     "  --include-dir <dir>             Include directory for bare/C++ libraries (repeatable)\n"
+     "  --source <path>                 Source file for bare libraries (repeatable)\n"
+     "  --define <K[=V]>                Preprocessor define (repeatable)\n"
+     "  --flag <arg>                    Extra compiler flag (repeatable)\n"
+     "  --link-lib <name>               Library to link (repeatable)\n"
+     "  --link-search <dir>             Library search path (repeatable)\n"
+     "  --link-flag <arg>               Extra linker flag (repeatable)\n"
+     "  --rpath                         Embed runtime library search path\n"
+     "  --dev                           Add to [dev-dependencies]\n"
+     "  --build                         Add to [build-dependencies]\n"
+     "  --rename <alias>                Rename the dependency key in Argo.toml\n"
+     "  --dry-run                       Preview manifest changes without writing files\n"
+     "  -h, --help                      Show help for 'add'\n\n"
+     "Examples:\n"
+     "  argo add nlohmann/json --tag v3.11.3 --include-dir include\n"
+     "  argo add --path ../core-lib --dev\n"
+     "  argo add --sys openssl\n"},
+    {"remove",
+     "Remove dependency(ies) from Argo.toml\n\n"
+     "Usage:\n"
+     "  argo remove <name>... [options]\n\n"
+     "Description:\n"
+     "  Removes one or more dependencies from Argo.toml and updates Argo.lock.\n\n"
+     "Options:\n"
+     "  --dev                           Remove from [dev-dependencies]\n"
+     "  --build                         Remove from [build-dependencies]\n"
+     "  --xrepo                         Remove an xrepo dependency\n"
+     "  --pkg-config, --sys             Remove a pkg-config/system dependency\n"
+     "  --dry-run                       Preview manifest changes without writing files\n"
+     "  -h, --help                      Show help for 'remove'\n\n"
+     "Examples:\n"
+     "  argo remove fmt\n"
+     "  argo remove catch2 --dev --dry-run\n"},
+    {"update",
+     "Update Argo.lock within manifest version constraints\n\n"
+     "Usage:\n"
+     "  argo update [options]\n\n"
+     "Description:\n"
+     "  Re-resolves dependencies and updates Argo.lock to the newest compatible\n"
+     "  versions allowed by Argo.toml.\n\n"
+     "Options:\n"
+     "  -p, --package <pkg>             Update only the specified package(s)\n"
+     "  --precise <ver-or-rev>          Pin update to an exact version or Git revision\n"
+     "  --dry-run                       Show lockfile changes without writing Argo.lock\n"
+     "  -h, --help                      Show help for 'update'\n\n"
+     "Examples:\n"
+     "  argo update\n"
+     "  argo update -p serde --precise 1.2.3\n"},
+    {"fetch",
+     "Pre-fetch all dependencies into local caches\n\n"
+     "Usage:\n"
+     "  argo fetch [global-options]\n\n"
+     "Description:\n"
+     "  Downloads and caches all Git, Registry, and xrepo dependencies required by\n"
+     "  the workspace without compiling, enabling subsequent --offline builds.\n\n"
+     "Options:\n"
+     "  --locked                        Require Argo.lock to be up to date\n"
+     "  --frozen                        Implies --locked and --offline\n"
+     "  --offline                       Verify local caches without network access\n"
+     "  -F, --features <list>           Activate comma/space-separated features\n"
+     "  --all-features                  Activate all available features\n"
+     "  --no-default-features           Do not activate the 'default' feature\n"
+     "  --toolchain <clang|gcc>         Select toolchain for xrepo resolution\n"
+     "  -h, --help                      Show help for 'fetch'\n\n"
+     "Examples:\n"
+     "  argo fetch\n"
+     "  argo fetch --locked\n"},
+    {"metadata",
+     "Emit workspace and dependency graph metadata as JSON\n\n"
+     "Usage:\n"
+     "  argo metadata [options]\n\n"
+     "Description:\n"
+     "  Prints machine-readable JSON describing workspace members, targets, features,\n"
+     "  and resolved dependency graph for tooling and IDE integration.\n\n"
+     "Options:\n"
+     "  --no-deps                       Output workspace packages only (skip dependencies)\n"
+     "  --format-version <N>            Metadata JSON schema version (default: 1)\n"
+     "  --locked / --frozen / --offline Control lockfile and network behavior\n"
+     "  -F, --features <list>           Activate comma/space-separated features\n"
+     "  --all-features                  Activate all available features\n"
+     "  --no-default-features           Do not activate the 'default' feature\n"
+     "  -h, --help                      Show help for 'metadata'\n\n"
+     "Examples:\n"
+     "  argo metadata --format-version 1\n"
+     "  argo metadata --no-deps\n"},
+    {"publish",
+     "Package and publish the current crate to a Registry\n\n"
+     "Usage:\n"
+     "  argo publish [options]\n\n"
+     "Description:\n"
+     "  Verifies cleanliness, packages sources into a deterministic tarball, runs\n"
+     "  verification build checks, and publishes to the configured Registry.\n\n"
+     "Options:\n"
+     "  --registry <name>               Target Registry name\n"
+     "  --dry-run                       Perform all checks without uploading\n"
+     "  --allow-dirty                   Allow publishing with uncommitted VCS changes\n"
+     "  --no-verify                     Skip building the packaged tarball before upload\n"
+     "  -h, --help                      Show help for 'publish'\n\n"
+     "Examples:\n"
+     "  argo publish --dry-run\n"
+     "  argo publish --registry local --allow-dirty\n"},
+    {"search",
+     "Search packages in a Registry\n\n"
+     "Usage:\n"
+     "  argo search <query> [options]\n\n"
+     "Description:\n"
+     "  Queries the Registry index for packages whose name or description matches\n"
+     "  <query>.\n\n"
+     "Options:\n"
+     "  --registry <name>               Registry name to search\n"
+     "  --limit <N>                     Maximum number of results to display (default: 10)\n"
+     "  -h, --help                      Show help for 'search'\n\n"
+     "Examples:\n"
+     "  argo search json\n"
+     "  argo search semver --registry local --limit 5\n"},
+    {"yank",
+     "Yank or un-yank a published package version in a Registry\n\n"
+     "Usage:\n"
+     "  argo yank --version <ver> [options] <pkg>\n\n"
+     "Description:\n"
+     "  Marks a published version as yanked so new resolutions avoid it, or reverses\n"
+     "  a yank with --undo.\n\n"
+     "Options:\n"
+     "  --version <ver>                 Exact package version to yank (required)\n"
+     "  --undo                          Un-yank a previously yanked version\n"
+     "  --registry <name>               Target Registry name\n"
+     "  -h, --help                      Show help for 'yank'\n\n"
+     "Examples:\n"
+     "  argo yank --version 1.0.0 my-pkg\n"
+     "  argo yank --version 1.0.0 --undo --registry local my-pkg\n"},
+    {"deny",
+     "Audit dependency licenses, bans, sources, and advisories\n\n"
+     "Usage:\n"
+     "  argo deny [check] [licenses|bans|sources|advisories|all]...\n\n"
+     "Description:\n"
+     "  Evaluates workspace dependencies against policy rules in deny.toml.\n"
+     "  Runs all categories when none are specified.\n\n"
+     "Options:\n"
+     "  check                           Optional subaction verb\n"
+     "  licenses|bans|sources|advisories|all\n"
+     "                                  One or more policy categories to check\n"
+     "  -h, --help                      Show help for 'deny'\n\n"
+     "Examples:\n"
+     "  argo deny\n"
+     "  argo deny check licenses advisories\n"},
+    {"irim",
+     "Run strict ASan/UBSan/TSan memory-safety test suite\n\n"
+     "Usage:\n"
+     "  argo irim [options] [filter]\n\n"
+     "Description:\n"
+     "  Compiles and runs tests under strict AddressSanitizer + UndefinedBehaviorSanitizer\n"
+     "  and ThreadSanitizer configurations to detect memory and concurrency bugs.\n\n"
+     "Options:\n"
+     "  -j, --jobs <N>                  Maximum parallel compilation jobs\n"
+     "  --asan-only                     Run only the ASan + UBSan pass\n"
+     "  --tsan-only                     Run only the TSan pass\n"
+     "  [filter]                        Substring filter for test target names\n"
+     "  -h, --help                      Show help for 'irim'\n\n"
+     "Examples:\n"
+     "  argo irim\n"
+     "  argo irim -j 8 --asan-only pool\n"},
+    {"doctor",
+     "Diagnose host toolchains, tools, and cache health\n\n"
+     "Usage:\n"
+     "  argo doctor [global-options]\n\n"
+     "Description:\n"
+     "  Probes installed Clang/GCC compilers, stdlib module support, clangd,\n"
+     "  clang-tidy, clang-format, git, pkg-config, xrepo, and local caches.\n\n"
+     "Options:\n"
+     "  -v, --verbose                   Print detailed diagnostic paths and versions\n"
+     "  --toolchain <clang|gcc>         Prefer specified compiler toolchain\n"
+     "  -h, --help                      Show help for 'doctor'\n\n"
+     "Examples:\n"
+     "  argo doctor\n"
+     "  argo doctor -v\n"},
+    {"ide",
+     "Detect IDE and configure clangd LSP and compile_commands.json\n\n"
+     "Usage:\n"
+     "  argo ide [setup|detect] [options]\n\n"
+     "Description:\n"
+     "  Detects installed editors/IDEs or writes editor settings, .clangd, and\n"
+     "  compile_commands.json for seamless C++23 module navigation.\n\n"
+     "Options:\n"
+     "  setup                           Generate IDE configs and compile_commands.json (default)\n"
+     "  detect                          Detect installed IDE(s) without writing files\n"
+     "  --ide <auto|zed|vscode|cursor|antigravity|clion|nvim|helix|none>\n"
+     "                                  Target IDE (default: auto)\n"
+     "  --force                         Overwrite existing IDE configuration files\n"
+     "  --no-compdb                     Skip generating compile_commands.json\n"
+     "  --release                       Use Release profile when generating compdb\n"
+     "  -j, --jobs <N>                  Maximum parallel compilation jobs\n"
+     "  -h, --help                      Show help for 'ide'\n\n"
+     "Examples:\n"
+     "  argo ide detect\n"
+     "  argo ide setup --ide zed --force\n"},
+    {"fix",
+     "Apply automated clang-tidy fixes and format sources\n\n"
+     "Usage:\n"
+     "  argo fix [options] [-- <clang-tidy-args...>]\n\n"
+     "Description:\n"
+     "  Runs clang-tidy fix-its and formats modified sources. Refuses to run on a\n"
+     "  dirty Git working tree unless --allow-dirty is specified.\n\n"
+     "Options:\n"
+     "  --allow-dirty                   Allow running with uncommitted VCS changes\n"
+     "  --dry-run                       Report fixes without modifying files\n"
+     "  -j, --jobs <N>                  Maximum parallel clang-tidy jobs\n"
+     "  -- <clang-tidy-args...>         Extra arguments forwarded to clang-tidy\n"
+     "  -h, --help                      Show help for 'fix'\n\n"
+     "Examples:\n"
+     "  argo fix --dry-run\n"
+     "  argo fix --allow-dirty -j 4 -- -checks=modernize-*\n"},
+    {"watch",
+     "Watch project files and re-run a command on changes\n\n"
+     "Usage:\n"
+     "  argo watch [options]\n\n"
+     "Description:\n"
+     "  Monitors project source and manifest files and re-runs the configured\n"
+     "  subaction after a debounce window whenever files change.\n\n"
+     "Options:\n"
+     "  -x, --exec <check|test|build|clippy|fmt>\n"
+     "                                  Subaction to run on change (default: check)\n"
+     "  --debounce <ms>                 Debounce interval in milliseconds (default: 150)\n"
+     "  --once                          Run once and exit (useful for CI/scripting)\n"
+     "  --release                       Run the subaction in Release profile\n"
+     "  -j, --jobs <N>                  Maximum parallel compilation jobs\n"
+     "  -h, --help                      Show help for 'watch'\n\n"
+     "Examples:\n"
+     "  argo watch\n"
+     "  argo watch -x test --debounce 250 -j 8\n"},
+    {"completions",
+     "Generate a shell completion script for bash, zsh, or fish\n\n"
+     "Usage:\n"
+     "  argo completions <bash|zsh|fish>\n\n"
+     "Description:\n"
+     "  Emits a self-contained completion script to stdout for the requested shell.\n\n"
+     "Options:\n"
+     "  <bash|zsh|fish>                 Target shell name (required)\n"
+     "  -h, --help                      Show help for 'completions'\n\n"
+     "Examples:\n"
+     "  argo completions bash > ~/.local/share/bash-completion/completions/argo\n"
+     "  argo completions zsh > ~/.zfunc/_argo\n"
+     "  argo completions fish > ~/.config/fish/completions/argo.fish\n"},
+    {"doc",
+     "Generate static HTML documentation for C++23 modules\n\n"
+     "Usage:\n"
+     "  argo doc [options]\n\n"
+     "Description:\n"
+     "  Parses exported C++23 module declarations and doc comments to emit static\n"
+     "  HTML documentation and a client-side search index.\n\n"
+     "Options:\n"
+     "  --output <dir>                  Output directory (default: target/doc)\n"
+     "  --open                          Open the generated index.html in a browser\n"
+     "  -h, --help                      Show help for 'doc'\n\n"
+     "Examples:\n"
+     "  argo doc\n"
+     "  argo doc --output target/docs --open\n"},
+    {"version",
+     "Print Argo version information\n\n"
+     "Usage:\n"
+     "  argo version\n"
+     "  argo --version | -V\n\n"
+     "Description:\n"
+     "  Prints the Argo version string and exits.\n\n"
+     "Options:\n"
+     "  -h, --help                      Show help for 'version'\n\n"
+     "Examples:\n"
+     "  argo version\n"
+     "  argo -V\n"},
+    {"help",
+     "Show general CLI help or detailed help for a subcommand\n\n"
+     "Usage:\n"
+     "  argo help [subcommand]\n\n"
+     "Description:\n"
+     "  Displays top-level Argo usage when no subcommand is given, or detailed\n"
+     "  Cargo-style help for the specified built-in subcommand.\n\n"
+     "Options:\n"
+     "  [subcommand]                    Built-in Argo subcommand name\n"
+     "  -h, --help                      Show help for 'help'\n\n"
+     "Examples:\n"
+     "  argo help\n"
+     "  argo help fuzz\n"
+     "  argo build --help\n"},
+}};
+
+static_assert(kSubcommandHelp.size() == 33, "kSubcommandHelp must cover all 33 subcommands");
+
+[[nodiscard]] const SubcommandHelpEntry* find_subcommand_help(std::string_view name) noexcept {
+    for (const auto& entry : kSubcommandHelp) {
+        if (entry.name == name) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] bool is_builtin_subcommand(std::string_view name) noexcept {
+    return find_subcommand_help(name) != nullptr;
+}
+
+[[nodiscard]] bool
+has_help_flag_before_passthrough(std::span<const std::string_view> rest) noexcept {
+    for (const std::string_view arg : rest) {
+        if (arg == "--") {
+            return false;
+        }
+        if (arg == "-h" || arg == "--help") {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::expected<Command, std::string>
+parse_help_args(std::span<const std::string_view> rest, GlobalParseState& gstate) {
+    HelpCommand cmd;
+    for (std::size_t i = 0; i < rest.size(); ++i) {
+        if (auto g = try_parse_global_flag(rest, i, gstate)) {
+            if (!*g) {
+                return std::unexpected(g->error());
+            }
+            continue;
+        }
+        const std::string_view arg = rest[i];
+        if (arg.starts_with('-')) {
+            return std::unexpected(std::format("unknown option '{}' for 'help'", arg));
+        }
+        if (cmd.subcommand.has_value()) {
+            return std::unexpected(std::format("unexpected argument '{}' for 'help'", arg));
+        }
+        if (!is_builtin_subcommand(arg)) {
+            return std::unexpected(std::format("unknown command '{}'", arg));
+        }
+        cmd.subcommand = std::string(arg);
+    }
+    return cmd;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1976,8 +2716,10 @@ std::string_view usage_text() noexcept {
            "(--bin/--bins/--example/--tests/...)\n"
            "  run [--release] [-- <args...>]  Build and run a binary or example\n"
            "  check [--release] [-j <N>]      Check compilation without linking\n"
-           "  test [--release] [filter]       Compile and run tests under tests/\n"
-           "  bench [-j <N>] [filter]         Compile (Release) and run benchmarks sequentially\n"
+           "  test [--release] [filter] [-- <args...>]\n"
+           "                                  Compile and run tests under tests/\n"
+           "  bench [-j <N>] [--pin <cpus>] [--repeat <N>] [filter] [-- <args...>]\n"
+           "                                  Compile (Release) and run benchmarks sequentially\n"
            "  fuzz [list|<target>] [--max-time N] [-- <args...>]\n"
            "                                  Build and run libFuzzer targets under fuzz/\n"
            "  fmt [--check] [-- <args...>]    Format C++ sources with clang-format\n"
@@ -2010,6 +2752,13 @@ std::string_view usage_text() noexcept {
            "  help [subcommand]               Show help message\n";
 }
 
+std::expected<std::string_view, std::string> usage_text_for(std::string_view subcmd) {
+    if (const auto* entry = find_subcommand_help(subcmd)) {
+        return entry->text;
+    }
+    return std::unexpected(std::format("unknown command '{}'", subcmd));
+}
+
 std::expected<CliInvocation, std::string> parse_invocation(std::span<const std::string_view> args) {
     GlobalOptions global;
     GlobalParseState gstate{&global, false, false, false, false};
@@ -2033,8 +2782,20 @@ std::expected<CliInvocation, std::string> parse_invocation(std::span<const std::
     const std::string_view subcmd = args[idx];
     const auto rest = args.subspan(idx + 1);
 
-    if (subcmd == "help" || subcmd == "-h" || subcmd == "--help") {
+    if (subcmd == "-h" || subcmd == "--help") {
         return CliInvocation{std::move(global), HelpCommand{}};
+    }
+
+    if (is_builtin_subcommand(subcmd) && has_help_flag_before_passthrough(rest)) {
+        return CliInvocation{std::move(global), HelpCommand{.subcommand = std::string(subcmd)}};
+    }
+
+    if (subcmd == "help") {
+        auto help_cmd = parse_help_args(rest, gstate);
+        if (!help_cmd) {
+            return std::unexpected(std::move(help_cmd.error()));
+        }
+        return CliInvocation{std::move(global), std::move(*help_cmd)};
     }
     if (subcmd == "--version" || subcmd == "-V" || subcmd == "version") {
         for (std::size_t i = 0; i < rest.size(); ++i) {

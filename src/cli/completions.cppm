@@ -72,9 +72,11 @@ constexpr std::array<SubcommandMeta, 33> kSubcommandSpecs = {{
      "--release -j --jobs --timings -F --features --all-features --no-default-features", ""},
     {"clean", "Remove the target/ directory", "", ""},
     {"test", "Compile and run tests under tests/",
-     "--release -j --jobs --timings -F --features --all-features --no-default-features", ""},
+     "--release -j --jobs -F --features --all-features --no-default-features", ""},
     {"bench", "Compile (Release) and run benchmarks sequentially",
-     "-j --jobs -F --features --all-features --no-default-features --pgo-generate --pgo-use", ""},
+     "-j --jobs --pin --repeat -F --features --all-features --no-default-features "
+     "--pgo-generate --pgo-use",
+     ""},
     {"fuzz", "Build and run libFuzzer targets under fuzz/",
      "--list --build-only --max-time --runs --corpus -j --jobs -F --features --all-features "
      "--no-default-features",
@@ -126,9 +128,9 @@ constexpr std::array<SubcommandMeta, 33> kSubcommandSpecs = {{
      ""},
     {"version", "Print version information", "", ""},
     {"help", "Show help message", "",
-     "new init build run check clean test bench compdb install uninstall fmt clippy tree "
-     "add remove update publish search yank deny irim doctor ide fix watch completions doc "
-     "version help"},
+     "new init build run check clean test bench fuzz compdb install uninstall fmt clippy tree "
+     "add remove update fetch metadata publish search yank deny irim doctor ide fix watch "
+     "completions doc version help"},
 }};
 
 [[nodiscard]] std::string to_lower_ascii(std::string_view sv) {
@@ -355,6 +357,10 @@ constexpr std::array<SubcommandMeta, 33> kSubcommandSpecs = {{
                 out += " '--vcs[Version control system]:vcs:(git none)'";
             } else if (flag == "--ide") {
                 out += " '--ide[IDE LSP target]:ide:(auto zed vscode cursor antigravity clion nvim helix none)'";
+            } else if (flag == "--pin") {
+                out += " '--pin[Pin benchmark CPU affinity]:cpu-list:'";
+            } else if (flag == "--repeat") {
+                out += " '--repeat[Repeat benchmark runs]:count:'";
             } else if (flag == "--path" || flag == "--root" || flag == "--output" || flag == "-w" ||
                        flag == "--watch" || flag == "--pgo-generate" || flag == "--pgo-use") {
                 out += std::format(" '{}[Path]:dir:_directories'", flag);
@@ -454,6 +460,14 @@ constexpr std::array<SubcommandMeta, 33> kSubcommandSpecs = {{
                 } else if (flag == "--ide") {
                     out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
                                        "-xa 'auto zed vscode cursor antigravity clion nvim helix none'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--pin") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-r -d 'Pin benchmark CPU affinity'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--repeat") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-r -d 'Repeat benchmark runs'\n",
                                        spec.name, long_opt);
                 } else {
                     out +=

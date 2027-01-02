@@ -4,6 +4,7 @@ import argo.build;
 import argo.cmd.scaffold;
 import argo.fs;
 import argo.process;
+import argo.process.posix;
 import argo.toolchain;
 
 namespace {
@@ -96,6 +97,50 @@ int main() {
             }
         }
         ctx.expect(!saw_main_cpp, "test_project never compiles src/main.cpp");
+
+        // Issue #7.2: bench_project forwards cpu_affinity and repeats execution `bopts.repeat` times
+        const auto bench_mock_proj = tmp->path() / "bench_mock_app";
+        ctx.expect(
+            argo::cmd::new_project(bench_mock_proj, argo::cmd::ProjectKind::Lib).has_value(),
+            "scaffold bench_mock_app");
+        ctx.expect(argo::fs::create_directories(bench_mock_proj / "benches").has_value(),
+                   "create benches/");
+        ctx.expect(argo::fs::write_text_file(bench_mock_proj / "benches" / "b1.cpp",
+                                             "int main() { return 0; }\n")
+                       .has_value(),
+                   "write benches/b1.cpp");
+        FakeProcessRunner bench_fake;
+        argo::build::BenchOptions bopts;
+        bopts.pin_cpus = "0-1";
+        bopts.repeat = 3;
+        const std::vector<std::string> bargs = {"--iters", "100"};
+        const auto bench_res = argo::build::bench_project(
+            bench_mock_proj, "", bargs, fake_tc, bench_fake, 2, argo::build::BuildExecOptions{},
+            bopts);
+        ctx.expect(bench_res.has_value(), "mock bench_project with repeat=3 & pin_cpus succeeds");
+        if (bench_res && bench_res->results.size() == 1) {
+            const auto& br = bench_res->results[0];
+            ctx.expect_eq(br.run_seconds.size(), std::size_t{3}, "bench recorded 3 run samples");
+            ctx.expect(br.min_seconds <= br.median_seconds && br.median_seconds <= br.max_seconds,
+                       "bench stats satisfy min <= median <= max");
+            ctx.expect_eq(br.elapsed_seconds, br.median_seconds,
+                          "elapsed_seconds equals median_seconds");
+        }
+        std::size_t pinned_runs = 0;
+        for (const auto& cmd : bench_fake.recorded) {
+            if (cmd.cpu_affinity.has_value() && *cmd.cpu_affinity == "0-1") {
+                ++pinned_runs;
+            }
+        }
+        ctx.expect_eq(pinned_runs, std::size_t{3},
+                      "bench_project sets CommandSpec::cpu_affinity on all 3 repeated runs");
+
+        argo::build::BenchOptions bad_bopts;
+        bad_bopts.repeat = 0;
+        ctx.expect(!argo::build::bench_project(bench_mock_proj, "", bargs, fake_tc, bench_fake, 2,
+                                               argo::build::BuildExecOptions{}, bad_bopts)
+                        .has_value(),
+                   "bench_project rejects repeat == 0");
     }
 
     // 2. Real Clang 21 end-to-end `argo test` on a binary + module project!
@@ -153,6 +198,179 @@ int main() {
                     ctx.expect_eq(filtered->results[0].name, std::string("pass_test"),
                                   "matched test name is pass_test");
                 }
+            }
+
+            // Issue #5 + Issue #8: test_args forwarding, harness depfile invalidation on header
+            // edits for BOTH tests/ and benches/, and harness .fingerprint invalidation even when
+            // library .fingerprint was already updated by `argo build`!
+            {
+                argo::process::PosixProcessRunner posix_runner;
+                const auto hproj = tmp->path() / "harness_cache_app";
+                ctx.expect(argo::fs::create_directories(hproj / "include").has_value(),
+                           "mkdir harness_cache_app/include");
+                ctx.expect(argo::fs::create_directories(hproj / "src").has_value(),
+                           "mkdir harness_cache_app/src");
+                ctx.expect(argo::fs::create_directories(hproj / "tests").has_value(),
+                           "mkdir harness_cache_app/tests");
+                ctx.expect(argo::fs::create_directories(hproj / "benches").has_value(),
+                           "mkdir harness_cache_app/benches");
+
+                ctx.expect(argo::fs::write_text_file(
+                               hproj / "Argo.toml",
+                               "[package]\n"
+                               "name = \"harness_cache_app\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[build]\n"
+                               "include_dirs = [\"include\"]\n")
+                               .has_value(),
+                           "write harness_cache_app Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               hproj / "src" / "lib.cppm",
+                               "export module harness_cache_app;\n"
+                               "export int lib_zero() { return 0; }\n")
+                               .has_value(),
+                           "write src/lib.cppm");
+
+                const auto hdr = hproj / "include" / "shared_val.hpp";
+                auto write_hdr_val = [&](int v) {
+                    const auto prev = argo::fs::last_write_time(hdr);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    ctx.expect(argo::fs::write_text_file(
+                                   hdr, std::format("#pragma once\n#define SHARED_VAL {}\n", v))
+                                   .has_value(),
+                               std::format("write shared_val.hpp = {}", v));
+                    if (prev) {
+                        const auto cur = argo::fs::last_write_time(hdr);
+                        if (!cur || *cur <= *prev) {
+                            std::error_code ec;
+                            std::filesystem::last_write_time(hdr, *prev + std::chrono::seconds(2),
+                                                             ec);
+                        }
+                    }
+                };
+                write_hdr_val(10);
+
+                // Test binary checks forwarded CLI args (Issue #5) AND macro from shared_val.hpp
+                ctx.expect(argo::fs::write_text_file(
+                               hproj / "tests" / "hdr_test.cpp",
+                               "#include \"shared_val.hpp\"\n"
+                               "import std;\n"
+                               "import harness_cache_app;\n"
+                               "int main(int argc, char** argv) {\n"
+                               "    if (argc != 3 || std::string_view(argv[1]) != \"--expect\") "
+                               "{\n"
+                               "        return 2;\n"
+                               "    }\n"
+                               "    const int expected = std::stoi(argv[2]);\n"
+                               "    return (SHARED_VAL + lib_zero() == expected) ? 0 : 1;\n"
+                               "}\n")
+                               .has_value(),
+                           "write tests/hdr_test.cpp");
+
+                // Bench binary checks SHARED_VAL AND optional EXTRA_BENCH_FLAG macro
+                ctx.expect(argo::fs::write_text_file(
+                               hproj / "benches" / "hdr_bench.cpp",
+                               "#include \"shared_val.hpp\"\n"
+                               "import std;\n"
+                               "import harness_cache_app;\n"
+                               "#ifndef EXTRA_BENCH_FLAG\n"
+                               "#define EXTRA_BENCH_FLAG 0\n"
+                               "#endif\n"
+                               "int main(int argc, char** argv) {\n"
+                               "    if (argc != 2) { return 2; }\n"
+                               "    const int expected = std::stoi(argv[1]);\n"
+                               "    return (SHARED_VAL + EXTRA_BENCH_FLAG + lib_zero() == "
+                               "expected) ? 0 : 1;\n"
+                               "}\n")
+                               .has_value(),
+                           "write benches/hdr_bench.cpp");
+
+                const argo::build::BuildExecOptions default_exec;
+
+                // Issue #5: missing test_args fails, matching test_args passes
+                const auto no_arg_sum = argo::build::test_project(
+                    hproj, BuildProfile::Debug, "", real_tc, posix_runner, 2, default_exec, {});
+                ctx.expect(no_arg_sum.has_value() && no_arg_sum->failed == 1,
+                           "test fails when expected test_args are not forwarded");
+
+                const std::vector<std::string> expect_10 = {"--expect", "10"};
+                const auto t_run1 = argo::build::test_project(
+                    hproj, BuildProfile::Debug, "", real_tc, posix_runner, 2, default_exec,
+                    expect_10);
+                ctx.expect(t_run1.has_value() && t_run1->passed == 1 && t_run1->failed == 0,
+                           "test_project forwards test_args and passes with SHARED_VAL==10");
+
+                const auto test_dep = hproj / "target" / "debug" / "tests" / "harness_cache_app" /
+                                      "obj" / "hdr_test.o.d";
+                const auto test_fp = hproj / "target" / "debug" / "tests" / "harness_cache_app" /
+                                     "obj" / ".fingerprint";
+                ctx.expect(argo::fs::exists(test_dep).value_or(false),
+                           "test harness emitted hdr_test.o.d depfile");
+                ctx.expect(argo::fs::exists(test_fp).value_or(false),
+                           "test harness persisted obj/.fingerprint");
+
+                // Initial bench run with SHARED_VAL==10
+                const std::vector<std::string> b_expect_10 = {"10"};
+                const auto b_run1 = argo::build::bench_project(
+                    hproj, "", b_expect_10, real_tc, posix_runner, 2, default_exec);
+                ctx.expect(b_run1.has_value() && b_run1->passed == 1 && b_run1->failed == 0,
+                           "bench_project passes with SHARED_VAL==10");
+
+                const auto bench_dep = hproj / "target" / "release" / "benches" /
+                                       "harness_cache_app" / "obj" / "hdr_bench.o.d";
+                const auto bench_fp = hproj / "target" / "release" / "benches" /
+                                      "harness_cache_app" / "obj" / ".fingerprint";
+                ctx.expect(argo::fs::exists(bench_dep).value_or(false),
+                           "bench harness emitted hdr_bench.o.d depfile");
+                ctx.expect(argo::fs::exists(bench_fp).value_or(false),
+                           "bench harness persisted obj/.fingerprint");
+
+                // Issue #8a: Edit ONLY include/shared_val.hpp -> 20 (do NOT touch .cpp files!)
+                write_hdr_val(20);
+                const std::vector<std::string> expect_20 = {"--expect", "20"};
+                const auto t_run2 = argo::build::test_project(
+                    hproj, BuildProfile::Debug, "", real_tc, posix_runner, 2, default_exec,
+                    expect_20);
+                ctx.expect(t_run2.has_value() && t_run2->passed == 1 && t_run2->failed == 0,
+                           "editing header recompiles tests/hdr_test.cpp -> SHARED_VAL==20");
+
+                const std::vector<std::string> b_expect_20 = {"20"};
+                const auto b_run2 = argo::build::bench_project(
+                    hproj, "", b_expect_20, real_tc, posix_runner, 2, default_exec);
+                ctx.expect(b_run2.has_value() && b_run2->passed == 1 && b_run2->failed == 0,
+                           "editing header recompiles benches/hdr_bench.cpp -> SHARED_VAL==20");
+
+                // Issue #8b: Switch [profile.release] flags, run `build_project` FIRST so the
+                // library `.fingerprint` is already updated (`built->flags_changed == false`),
+                // then verify `bench_project` STILL recompiles hdr_bench.o via its own
+                // `benches/.../obj/.fingerprint`!
+                ctx.expect(argo::fs::write_text_file(
+                               hproj / "Argo.toml",
+                               "[package]\n"
+                               "name = \"harness_cache_app\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[build]\n"
+                               "include_dirs = [\"include\"]\n\n"
+                               "[profile.release]\n"
+                               "opt_level = 3\n"
+                               "debug = false\n"
+                               "flags = [\"-DEXTRA_BENCH_FLAG=7\"]\n")
+                               .has_value(),
+                           "update [profile.release] flags with -DEXTRA_BENCH_FLAG=7");
+
+                const auto pre_build = argo::build::build_project(
+                    hproj, BuildProfile::Release, real_tc, posix_runner, 2, default_exec);
+                ctx.expect(pre_build.has_value(),
+                           "pre-bench Release build updates library .fingerprint");
+
+                const std::vector<std::string> b_expect_27 = {"27"};
+                const auto b_run3 = argo::build::bench_project(
+                    hproj, "", b_expect_27, real_tc, posix_runner, 2, default_exec);
+                ctx.expect(b_run3.has_value() && b_run3->passed == 1 && b_run3->failed == 0,
+                           "bench_project recompiles harness on flag switch even when library "
+                           ".fingerprint was already updated (20 + 7 == 27)");
             }
         }
     }

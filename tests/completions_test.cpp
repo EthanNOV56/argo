@@ -53,11 +53,11 @@ int main() {
 
     // 4. Key global & subcommand flags + dynamic helpers present across all 3 shells
     {
-        constexpr std::array<std::string_view, 14> kExpectedTokens = {
+        constexpr std::array<std::string_view, 16> kExpectedTokens = {
             "--locked",    "--frozen",  "--offline",      "--toolchain",
             "--workspace", "--timings", "--allow-dirty",  "--debounce",
             "--features",  "--cas",     "--pgo-generate", "--pgo-use",
-            "--vcs",       "--ide",
+            "--vcs",       "--ide",     "--pin",          "--repeat",
         };
         for (const auto tok : kExpectedTokens) {
             ctx.expect(bash_script.find(tok) != std::string::npos,
@@ -84,6 +84,14 @@ int main() {
                        fish_script.find("function __argo_bin_targets") != std::string::npos &&
                        fish_script.find("function __argo_example_targets") != std::string::npos,
                    "Fish includes dynamic workspace/bin/example helper functions");
+
+        // `help` completions list all 33 subcommands including fuzz, fetch, metadata
+        const auto fish_help_pos = fish_script.find("__fish_seen_subcommand_from help");
+        ctx.expect(fish_help_pos != std::string::npos &&
+                       fish_script.find("fuzz", fish_help_pos) != std::string::npos &&
+                       fish_script.find("fetch", fish_help_pos) != std::string::npos &&
+                       fish_script.find("metadata", fish_help_pos) != std::string::npos,
+                   "Fish `help` completion includes fuzz, fetch, metadata");
     }
 
     // 5. Real `bash -n` syntax validation on generated Bash completion script

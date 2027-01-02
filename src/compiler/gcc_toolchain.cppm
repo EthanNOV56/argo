@@ -490,21 +490,62 @@ std::expected<GccConfig, std::string> discover_gcc_config() {
         "/usr/bin/g++",
         "/usr/local/bin/g++",
     };
-    constexpr std::array<std::string_view, 4> kStdCcCandidates = {
+    constexpr std::array<std::string_view, 5> kStdCcCandidates = {
         "/usr/include/c++/15/bits/std.cc",
         "/usr/include/c++/16/bits/std.cc",
         "/usr/include/c++/14/bits/std.cc",
         "/usr/local/include/c++/15/bits/std.cc",
+        "/usr/local/include/c++/16/bits/std.cc",
     };
 
-    bool has_gxx = false;
+    std::optional<std::filesystem::path> generic_bin;
     for (const auto bin : kGenericBins) {
-        if (const auto found = argo::fs::exists(std::filesystem::path(bin)); found && *found) {
-            has_gxx = true;
+        const std::filesystem::path p(bin);
+        if (const auto found = argo::fs::exists(p); found && *found) {
+            generic_bin = p;
             break;
         }
     }
-    if (has_gxx) {
+    if (generic_bin) {
+        // If generic `g++` is a symlink to a versioned compiler (e.g. `g++-16`),
+        // require its matching major-version `bits/std.cc` instead of mismatching
+        // across GCC major versions.
+        std::optional<int> symlink_major;
+        std::error_code ec;
+        if (std::filesystem::is_symlink(*generic_bin, ec) && !ec) {
+            const auto target = std::filesystem::read_symlink(*generic_bin, ec);
+            if (!ec) {
+                const std::string fname = target.filename().string();
+                if (const auto dash = fname.rfind('-'); dash != std::string::npos) {
+                    const std::string_view suffix = std::string_view(fname).substr(dash + 1);
+                    int ver = 0;
+                    const auto [ptr, ferr] =
+                        std::from_chars(suffix.data(), suffix.data() + suffix.size(), ver);
+                    if (ferr == std::errc{} && ptr == suffix.data() + suffix.size() && ver > 0) {
+                        symlink_major = ver;
+                    }
+                }
+            }
+        }
+
+        if (symlink_major) {
+            const std::array<std::filesystem::path, 2> versioned_std = {
+                std::filesystem::path(std::format("/usr/include/c++/{}/bits/std.cc", *symlink_major)),
+                std::filesystem::path(
+                    std::format("/usr/local/include/c++/{}/bits/std.cc", *symlink_major)),
+            };
+            for (const auto& p : versioned_std) {
+                if (const auto found = argo::fs::exists(p); found && *found) {
+                    return GccConfig{"g++", p, detail::detect_fast_linker(),
+                                     /*use_global_std_cache=*/true};
+                }
+            }
+            return std::unexpected(std::format(
+                "found g++ (v{}) at '{}' but matching libstdc++ '/usr/include/c++/{}/bits/std.cc' "
+                "is missing (install libstdc++-{}-dev)",
+                *symlink_major, generic_bin->string(), *symlink_major, *symlink_major));
+        }
+
         for (const auto std_cc : kStdCcCandidates) {
             const std::filesystem::path p(std_cc);
             if (const auto found = argo::fs::exists(p); found && *found) {
@@ -548,11 +589,12 @@ std::string GccToolchain::effective_c_compiler(const CompileOptions& opts) const
 }
 
 std::string GccToolchain::fingerprint(const CompileOptions& opts) const {
+    const std::string pgo_meta = detail::pgo_profile_fingerprint_token(opts.pgo_use);
     std::string payload = std::format(
-        "gcc|{}|{}|{}|O{}|g{}|T{}|pic{}|lto{}|pgog{}|pgou{}|p1184", effective_compiler(opts),
+        "gcc|{}|{}|{}|O{}|g{}|T{}|pic{}|lto{}|pgog{}|pgou{}|pgom{}|p1184", effective_compiler(opts),
         config_.linker, config_.std_cc.string(), opts.opt_level, opts.debug ? 1 : 0,
         opts.target_triple, opts.pic ? 1 : 0, detail::normalize_lto_mode(opts.lto),
-        opts.pgo_generate ? 1 : 0, opts.pgo_use.string());
+        opts.pgo_generate ? 1 : 0, opts.pgo_use.string(), pgo_meta);
     auto append_list = [&](std::string_view tag, std::span<const std::string> items) {
         payload += '|';
         payload += tag;

@@ -8,6 +8,10 @@ module;
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <sched.h>
+#endif
+
 #ifdef __APPLE__
 #include <crt_externs.h>
 #else
@@ -77,6 +81,55 @@ struct SpawnActionsGuard {
     }
 };
 
+#ifdef __linux__
+struct ThreadAffinityGuard {
+    cpu_set_t saved_set{};
+    bool active = false;
+
+    ThreadAffinityGuard() = default;
+    ThreadAffinityGuard(const ThreadAffinityGuard&) = delete;
+    ThreadAffinityGuard& operator=(const ThreadAffinityGuard&) = delete;
+
+    [[nodiscard]] std::expected<void, std::string> apply(std::string_view spec) {
+        const auto cpus = parse_cpu_list(spec);
+        if (!cpus) {
+            return std::unexpected(cpus.error());
+        }
+        cpu_set_t target_set;
+        CPU_ZERO(&target_set);
+        for (const int cpu : *cpus) {
+            if (cpu < 0 || cpu >= CPU_SETSIZE) {
+                return std::unexpected(
+                    std::format("CPU index {} out of range (max {})", cpu, CPU_SETSIZE - 1));
+            }
+            CPU_SET(static_cast<std::size_t>(cpu), &target_set);
+        }
+        CPU_ZERO(&saved_set);
+        if (::sched_getaffinity(0, sizeof(cpu_set_t), &saved_set) != 0) {
+            return std::unexpected(
+                std::format("sched_getaffinity failed: {}", ::strerror(errno)));
+        }
+        if (::sched_setaffinity(0, sizeof(cpu_set_t), &target_set) != 0) {
+            return std::unexpected(
+                std::format("sched_setaffinity('{}') failed: {}", spec, ::strerror(errno)));
+        }
+        active = true;
+        return {};
+    }
+
+    void restore() noexcept {
+        if (active) {
+            (void)::sched_setaffinity(0, sizeof(cpu_set_t), &saved_set);
+            active = false;
+        }
+    }
+
+    ~ThreadAffinityGuard() {
+        restore();
+    }
+};
+#endif
+
 [[nodiscard]] char** host_environ() noexcept {
 #ifdef __APPLE__
     char*** env_ptr = ::_NSGetEnviron();
@@ -144,6 +197,12 @@ std::expected<ProcessResult, std::string> PosixProcessRunner::run(const CommandS
     if (spec.args.empty()) {
         return std::unexpected("cannot execute empty command");
     }
+
+#ifndef __linux__
+    if (spec.cpu_affinity.has_value()) {
+        return std::unexpected("--pin CPU affinity is currently supported on Linux only");
+    }
+#endif
 
     SpawnActionsGuard actions;
     if (const int rc = actions.init(); rc != 0) {
@@ -257,8 +316,18 @@ std::expected<ProcessResult, std::string> PosixProcessRunner::run(const CommandS
     }
 
     pid_t pid = -1;
-    const int spawn_rc =
-        ::posix_spawnp(&pid, argv[0], &actions.actions, nullptr, argv.data(), envp);
+    int spawn_rc = 0;
+    {
+#ifdef __linux__
+        ThreadAffinityGuard affinity_guard;
+        if (spec.cpu_affinity.has_value()) {
+            if (auto aff = affinity_guard.apply(*spec.cpu_affinity); !aff) {
+                return std::unexpected(aff.error());
+            }
+        }
+#endif
+        spawn_rc = ::posix_spawnp(&pid, argv[0], &actions.actions, nullptr, argv.data(), envp);
+    }
     // Parent MUST close write ends immediately so `read()`/`poll()` see EOF on child exit.
     out_write.close_now();
     err_write.close_now();

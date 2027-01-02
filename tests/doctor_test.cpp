@@ -231,7 +231,110 @@ int main() {
         }
     }
 
-    // 6. Live host probe smoke test via PosixProcessRunner
+    // 6. g++ vs std.cc major-version parsing & mismatch warning checks
+    {
+        // Pure version parsers
+        ctx.expect(argo::build::parse_gcc_major_version(
+                       "g++-16 (Ubuntu 16-20260101-0ubuntu1) 16.0.1 20260101 (experimental)") == 16,
+                   "parses GCC 16 from Ubuntu experimental version line");
+        ctx.expect(argo::build::parse_gcc_major_version("g++-15 (Ubuntu 15.2.0-4ubuntu1) 15.2.0") ==
+                       15,
+                   "parses GCC 15 from Ubuntu version line");
+        ctx.expect(argo::build::parse_gcc_major_version("g++ (GCC) 15.2.1 20250808") == 15,
+                   "parses GCC 15 from generic GCC version line");
+        ctx.expect(!argo::build::parse_gcc_major_version("not-a-compiler").has_value(),
+                   "returns nullopt for unparseable GCC version line");
+
+        ctx.expect(argo::build::parse_std_cc_major_version("/usr/include/c++/15/bits/std.cc") == 15,
+                   "parses std.cc major version 15");
+        ctx.expect(argo::build::parse_std_cc_major_version(
+                       "/usr/local/include/c++/16/bits/std.cc") == 16,
+                   "parses std.cc major version 16");
+        ctx.expect(!argo::build::parse_std_cc_major_version("/custom/path/std.cc").has_value(),
+                   "returns nullopt for non-versioned std.cc path");
+
+        // Pure std.cc check evaluation: mismatch -> Warn, match -> Ok
+        const auto mismatch = argo::build::evaluate_std_cc_check(
+            std::filesystem::path("/usr/include/c++/15/bits/std.cc"), 16, /*has_gcc=*/true,
+            /*has_std_cppm=*/true);
+        ctx.expect(mismatch.status == argo::build::DoctorStatus::Warn,
+                   "g++ v16 with std.cc v15 reports DoctorStatus::Warn");
+        ctx.expect_eq(mismatch.detail,
+                      std::string("/usr/include/c++/15/bits/std.cc (version mismatch: g++ is v16, "
+                                  "std.cc is v15)"),
+                      "mismatch detail states g++ and std.cc major versions");
+        ctx.expect_eq(mismatch.hint,
+                      std::string("install libstdc++-16-dev so --toolchain gcc matches g++-16"),
+                      "mismatch hint gives actionable install command");
+
+        const auto matched = argo::build::evaluate_std_cc_check(
+            std::filesystem::path("/usr/include/c++/15/bits/std.cc"), 15, /*has_gcc=*/true,
+            /*has_std_cppm=*/true);
+        ctx.expect(matched.status == argo::build::DoctorStatus::Ok,
+                   "g++ v15 with std.cc v15 reports DoctorStatus::Ok");
+        ctx.expect_eq(matched.detail, std::string("/usr/include/c++/15/bits/std.cc"),
+                      "matched std.cc detail is clean path");
+        ctx.expect(matched.hint.empty(), "matched std.cc emits empty hint");
+
+        const auto missing_16 = argo::build::evaluate_std_cc_check(
+            std::nullopt, 16, /*has_gcc=*/true, /*has_std_cppm=*/false);
+        ctx.expect(missing_16.status == argo::build::DoctorStatus::Missing,
+                   "missing std.cc with g++ only reports Missing");
+        ctx.expect(missing_16.hint.find("libstdc++-16-dev") != std::string::npos,
+                   "missing std.cc hint matches detected g++ major version");
+
+        // End-to-end run_doctor check against mocked g++ whenever host has any std.cc
+        constexpr std::array<std::string_view, 5> kHostStdCc = {
+            "/usr/include/c++/16/bits/std.cc",
+            "/usr/local/include/c++/16/bits/std.cc",
+            "/usr/include/c++/15/bits/std.cc",
+            "/usr/local/include/c++/15/bits/std.cc",
+            "/usr/include/c++/14/bits/std.cc",
+        };
+        std::optional<int> host_std_ver;
+        for (const std::string_view p : kHostStdCc) {
+            if (const auto ex = argo::fs::exists(std::filesystem::path(p)); ex && *ex) {
+                host_std_ver = argo::build::parse_std_cc_major_version(p);
+                break;
+            }
+        }
+        if (host_std_ver) {
+            // Mock a g++ with a guaranteed-different major version (99) -> Warn
+            MockDoctorRunner gcc_mismatch_runner;
+            gcc_mismatch_runner.tools = {
+                {"clang++-21", "Ubuntu clang version 21.1.0\n"},
+                {"g++-16", "g++-16 (Ubuntu 99.0.1) 99.0.1\n"},
+                {"ar", "GNU ar 2.43\n"},
+            };
+            const auto bad_rep = argo::build::run_doctor(
+                gcc_mismatch_runner, std::filesystem::path("/nonexistent_cache"));
+            const auto* bad_std = find_check(bad_rep, "std.cc");
+            ctx.expect(bad_std != nullptr && bad_std->status == argo::build::DoctorStatus::Warn,
+                       "run_doctor emits Warn when mocked g++ version != host std.cc version");
+            if (bad_std != nullptr) {
+                ctx.expect(bad_std->detail.find("version mismatch: g++ is v99") !=
+                               std::string::npos,
+                           "run_doctor std.cc detail reports version mismatch");
+                ctx.expect(bad_std->hint.find("libstdc++-99-dev") != std::string::npos,
+                           "run_doctor std.cc hint suggests matching libstdc++-dev");
+            }
+
+            // Mock a g++ matching the detected host std.cc major version -> Ok
+            MockDoctorRunner gcc_match_runner;
+            gcc_match_runner.tools = {
+                {"clang++-21", "Ubuntu clang version 21.1.0\n"},
+                {"g++", std::format("g++ (Ubuntu {}.1.0) {}.1.0\n", *host_std_ver, *host_std_ver)},
+                {"ar", "GNU ar 2.43\n"},
+            };
+            const auto ok_rep = argo::build::run_doctor(
+                gcc_match_runner, std::filesystem::path("/nonexistent_cache"));
+            const auto* ok_std = find_check(ok_rep, "std.cc");
+            ctx.expect(ok_std != nullptr && ok_std->status == argo::build::DoctorStatus::Ok,
+                       "run_doctor emits Ok when mocked g++ version matches host std.cc version");
+        }
+    }
+
+    // 7. Live host probe smoke test via PosixProcessRunner
     {
         argo::process::PosixProcessRunner live_runner;
         auto tmp = argo::test::TempDir::create("doctor-live");

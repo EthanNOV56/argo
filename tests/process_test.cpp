@@ -183,5 +183,101 @@ int main() {
         }
     }
 
+    // 8. parse_cpu_list: valid singles/lists/ranges/dedup and malformed rejections
+    {
+        const auto single = argo::process::parse_cpu_list("0");
+        ctx.expect(single.has_value() && *single == std::vector<int>{0},
+                   "parse_cpu_list('0') -> {0}");
+
+        const auto list = argo::process::parse_cpu_list("0,2");
+        ctx.expect(list.has_value() && *list == std::vector<int>{0, 2},
+                   "parse_cpu_list('0,2') -> {0, 2}");
+
+        const auto range = argo::process::parse_cpu_list("0-3");
+        ctx.expect(range.has_value() && *range == std::vector<int>{0, 1, 2, 3},
+                   "parse_cpu_list('0-3') -> {0, 1, 2, 3}");
+
+        const auto dedup = argo::process::parse_cpu_list("3,1-2,0,2");
+        ctx.expect(dedup.has_value() && *dedup == std::vector<int>{0, 1, 2, 3},
+                   "parse_cpu_list deduplicates and sorts overlapping entries");
+
+        const auto single_range = argo::process::parse_cpu_list("4-4");
+        ctx.expect(single_range.has_value() && *single_range == std::vector<int>{4},
+                   "parse_cpu_list('4-4') -> {4}");
+
+        const std::array<std::string_view, 9> invalid_specs = {
+            "", "abc", "3-1", "-1", "0-", "0,,2", "0,", ",0", "0-1-2",
+        };
+        for (const std::string_view bad : invalid_specs) {
+            const auto res = argo::process::parse_cpu_list(bad);
+            ctx.expect(!res.has_value(),
+                       std::format("parse_cpu_list rejects malformed '{}'", bad));
+        }
+    }
+
+    // 9. PosixProcessRunner: CPU affinity pinning via CommandSpec::cpu_affinity
+    {
+        argo::process::PosixProcessRunner posix;
+
+#ifdef __linux__
+        auto read_self_cpus_allowed = []() -> std::string {
+            std::ifstream in("/proc/self/status");
+            std::string line;
+            while (std::getline(in, line)) {
+                if (line.starts_with("Cpus_allowed_list:")) {
+                    return line;
+                }
+            }
+            return {};
+        };
+
+        const std::string parent_before = read_self_cpus_allowed();
+
+        argo::process::CommandSpec pinned;
+        pinned.args = {"/bin/sh", "-c", "grep '^Cpus_allowed_list:' /proc/self/status"};
+        pinned.capture_output = true;
+        pinned.cpu_affinity = "0";
+
+        const auto res = posix.run(pinned);
+        ctx.expect(res.has_value(), "PosixProcessRunner with cpu_affinity='0' succeeds on Linux");
+        if (res) {
+            ctx.expect_eq(res->exit_code, 0, "pinned child exits 0");
+            const std::size_t colon = res->output.find(':');
+            std::string_view mask_val = (colon == std::string::npos)
+                                            ? std::string_view{}
+                                            : std::string_view(res->output).substr(colon + 1);
+            while (!mask_val.empty() &&
+                   (mask_val.front() == ' ' || mask_val.front() == '\t')) {
+                mask_val.remove_prefix(1);
+            }
+            while (!mask_val.empty() &&
+                   (mask_val.back() == '\n' || mask_val.back() == '\r' ||
+                    mask_val.back() == ' ')) {
+                mask_val.remove_suffix(1);
+            }
+            ctx.expect_eq(std::string(mask_val), std::string("0"),
+                          "child process starts pinned exclusively to CPU 0");
+        }
+
+        const std::string parent_after = read_self_cpus_allowed();
+        ctx.expect_eq(parent_after, parent_before,
+                      "calling thread CPU affinity is restored after pinned spawn");
+
+        // Invalid cpu_affinity fails cleanly without launching child
+        argo::process::CommandSpec bad_pin;
+        bad_pin.args = {"true"};
+        bad_pin.cpu_affinity = "3-1";
+        ctx.expect(!posix.run(bad_pin).has_value(),
+                   "PosixProcessRunner rejects invalid cpu_affinity '3-1'");
+#else
+        argo::process::CommandSpec unsupported;
+        unsupported.args = {"true"};
+        unsupported.cpu_affinity = "0";
+        const auto res = posix.run(unsupported);
+        ctx.expect(!res.has_value(),
+                   "PosixProcessRunner returns clear error for cpu_affinity on non-Linux");
+#endif
+    }
+
     return ctx.summary();
 }

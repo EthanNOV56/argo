@@ -40,11 +40,23 @@ find_workspace_root(const std::filesystem::path& start_dir);
 
 // Loads the workspace (or standalone package) rooted from `start_dir`,
 // expanding `members` globs, applying `exclude`, resolving `{ workspace = true }`
-// inheritance, validating unique member names, and resolving `default-members`.
+// inheritance, validating unique member names, ordering members topologically
+// by intra-workspace dependencies, and resolving `default-members`.
 [[nodiscard]] std::expected<LoadedWorkspace, std::string>
 load_workspace(const std::filesystem::path& start_dir);
 
-// Selects target workspace member(s) according to Cargo rules:
+// Sorts workspace members in deterministic topological dependency order
+// (dependencies before dependents), breaking ties lexicographically by member
+// name. Inspects each member's `manifest.dependencies` and
+// `manifest.build_dependencies`, matching sibling members by resolved canonical
+// path or by package name (for non-git, non-registry dependencies). Any
+// remaining members in a dependency cycle are appended in deterministic
+// alphabetical order.
+[[nodiscard]] std::vector<const WorkspaceMember*>
+topo_sort_workspace_members(std::span<const WorkspaceMember* const> members);
+
+// Selects target workspace member(s) according to Cargo rules, preserving
+// topological dependency order across multi-member selections:
 // 1. `all_workspace` (`--workspace`) -> all members.
 // 2. Non-empty `requested_pkgs` (`-p`) -> named members (error on unknown).
 // 3. `cwd` inside a specific member directory -> that member.
@@ -165,6 +177,18 @@ canonical_path(const std::filesystem::path& p) {
             std::format("failed to resolve path '{}': {}", p.string(), ec.message()));
     }
     return resolved;
+}
+
+[[nodiscard]] std::filesystem::path normalize_member_path(const std::filesystem::path& p) {
+    if (p.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    auto resolved = std::filesystem::weakly_canonical(p, ec);
+    if (!ec) {
+        return resolved;
+    }
+    return p.lexically_normal();
 }
 
 [[nodiscard]] bool is_path_prefix(const std::filesystem::path& prefix,
@@ -477,12 +501,25 @@ std::expected<LoadedWorkspace, std::string> load_workspace(const std::filesystem
         ws.members.push_back(WorkspaceMember{pkg_name, *member_dir, std::move(*mem)});
     }
 
-    std::ranges::sort(ws.members, [](const WorkspaceMember& a, const WorkspaceMember& b) {
-        return a.name < b.name;
-    });
+    {
+        std::vector<const WorkspaceMember*> member_ptrs;
+        member_ptrs.reserve(ws.members.size());
+        for (const auto& m : ws.members) {
+            member_ptrs.push_back(&m);
+        }
+        const auto ordered_ptrs = topo_sort_workspace_members(member_ptrs);
+
+        std::vector<WorkspaceMember> ordered_members;
+        ordered_members.reserve(ws.members.size());
+        for (const WorkspaceMember* ptr : ordered_ptrs) {
+            const auto idx = static_cast<std::size_t>(ptr - ws.members.data());
+            ordered_members.push_back(std::move(ws.members[idx]));
+        }
+        ws.members = std::move(ordered_members);
+    }
 
     // Resolve explicit `[workspace].default-members` entries (relative path, glob, or package
-    // name).
+    // name), preserving topological member order.
     if (!ws_cfg.default_members.empty()) {
         std::set<std::string, std::less<>> seen_defaults;
         for (const auto& raw_def : ws_cfg.default_members) {
@@ -490,21 +527,15 @@ std::expected<LoadedWorkspace, std::string> load_workspace(const std::filesystem
             bool matched_any = false;
 
             if (const auto it = rel_to_name.find(norm); it != rel_to_name.end()) {
-                if (seen_defaults.insert(it->second).second) {
-                    ws.default_members.push_back(it->second);
-                }
+                seen_defaults.insert(it->second);
                 matched_any = true;
             } else if (seen_names.contains(raw_def)) {
-                if (seen_defaults.insert(raw_def).second) {
-                    ws.default_members.push_back(raw_def);
-                }
+                seen_defaults.insert(raw_def);
                 matched_any = true;
             } else if (has_glob_chars(norm)) {
                 for (const auto& [rel, pkg_name] : rel_to_name) {
                     if (!rel.empty() && match_glob(norm, rel)) {
-                        if (seen_defaults.insert(pkg_name).second) {
-                            ws.default_members.push_back(pkg_name);
-                        }
+                        seen_defaults.insert(pkg_name);
                         matched_any = true;
                     }
                 }
@@ -515,9 +546,127 @@ std::expected<LoadedWorkspace, std::string> load_workspace(const std::filesystem
                     "workspace default-member '{}' does not match any workspace member", raw_def));
             }
         }
+
+        ws.default_members.reserve(seen_defaults.size());
+        for (const auto& m : ws.members) {
+            if (seen_defaults.contains(m.name)) {
+                ws.default_members.push_back(m.name);
+            }
+        }
     }
 
     return ws;
+}
+
+std::vector<const WorkspaceMember*>
+topo_sort_workspace_members(std::span<const WorkspaceMember* const> members) {
+    std::vector<const WorkspaceMember*> nodes;
+    nodes.reserve(members.size());
+    for (const WorkspaceMember* m : members) {
+        if (m != nullptr) {
+            nodes.push_back(m);
+        }
+    }
+
+    const std::size_t n = nodes.size();
+    if (n <= 1) {
+        return nodes;
+    }
+
+    std::map<std::filesystem::path, std::size_t> path_to_idx;
+    std::map<std::string, std::size_t, std::less<>> name_to_idx;
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto norm = normalize_member_path(nodes[i]->root_dir);
+        if (!norm.empty()) {
+            path_to_idx.emplace(norm, i);
+        }
+        name_to_idx.emplace(nodes[i]->name, i);
+    }
+
+    std::vector<std::set<std::size_t>> adj(n);
+    std::vector<std::size_t> in_degree(n, 0);
+
+    auto add_dep_edges = [&](std::size_t dependent_idx,
+                             const std::vector<argo::manifest::Dependency>& deps) {
+        const auto& owner_dir = nodes[dependent_idx]->root_dir;
+        for (const auto& dep : deps) {
+            if (dep.kind == argo::manifest::DependencyKind::Git || !dep.git_url.empty()) {
+                continue;
+            }
+            std::optional<std::size_t> dep_idx;
+            if (!dep.path.empty()) {
+                const auto raw_path = dep.path.is_absolute() ? dep.path : (owner_dir / dep.path);
+                const auto norm_dep = normalize_member_path(raw_path);
+                if (const auto pit = path_to_idx.find(norm_dep); pit != path_to_idx.end()) {
+                    dep_idx = pit->second;
+                }
+            } else if (dep.registry.empty()) {
+                const std::string& target_name =
+                    dep.package_name.empty() ? dep.name : dep.package_name;
+                if (const auto nit = name_to_idx.find(target_name); nit != name_to_idx.end()) {
+                    dep_idx = nit->second;
+                }
+            }
+
+            if (dep_idx.has_value() && *dep_idx != dependent_idx) {
+                if (adj[*dep_idx].insert(dependent_idx).second) {
+                    ++in_degree[dependent_idx];
+                }
+            }
+        }
+    };
+
+    for (std::size_t i = 0; i < n; ++i) {
+        add_dep_edges(i, nodes[i]->manifest.dependencies);
+        add_dep_edges(i, nodes[i]->manifest.build_dependencies);
+    }
+
+    using ReadyEntry = std::pair<std::string_view, std::size_t>;
+    std::priority_queue<ReadyEntry, std::vector<ReadyEntry>, std::greater<>> ready;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (in_degree[i] == 0) {
+            ready.emplace(std::string_view(nodes[i]->name), i);
+        }
+    }
+
+    std::vector<const WorkspaceMember*> ordered;
+    ordered.reserve(n);
+    std::vector<bool> emitted(n, false);
+
+    while (!ready.empty()) {
+        const std::size_t u = ready.top().second;
+        ready.pop();
+        emitted[u] = true;
+        ordered.push_back(nodes[u]);
+
+        for (const std::size_t v : adj[u]) {
+            --in_degree[v];
+            if (in_degree[v] == 0) {
+                ready.emplace(std::string_view(nodes[v]->name), v);
+            }
+        }
+    }
+
+    if (ordered.size() < n) {
+        std::vector<std::size_t> remaining;
+        remaining.reserve(n - ordered.size());
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!emitted[i]) {
+                remaining.push_back(i);
+            }
+        }
+        std::ranges::sort(remaining, [&nodes](std::size_t a, std::size_t b) {
+            if (nodes[a]->name != nodes[b]->name) {
+                return nodes[a]->name < nodes[b]->name;
+            }
+            return a < b;
+        });
+        for (const std::size_t idx : remaining) {
+            ordered.push_back(nodes[idx]);
+        }
+    }
+
+    return ordered;
 }
 
 std::expected<std::vector<const WorkspaceMember*>, std::string>
@@ -525,24 +674,34 @@ select_workspace_members(const LoadedWorkspace& ws, const std::filesystem::path&
                          std::span<const std::string> requested_pkgs, bool all_workspace) {
     std::vector<const WorkspaceMember*> selected;
 
-    if (all_workspace) {
-        selected.reserve(ws.members.size());
+    auto ordered_all = [&ws]() -> std::vector<const WorkspaceMember*> {
+        std::vector<const WorkspaceMember*> ptrs;
+        ptrs.reserve(ws.members.size());
         for (const auto& m : ws.members) {
-            selected.push_back(&m);
+            ptrs.push_back(&m);
         }
-        return selected;
+        return topo_sort_workspace_members(ptrs);
+    };
+
+    if (all_workspace) {
+        return ordered_all();
     }
 
     if (!requested_pkgs.empty()) {
-        std::set<std::string, std::less<>> seen;
+        std::set<std::string, std::less<>> wanted;
         for (const auto& name : requested_pkgs) {
             const auto it = std::ranges::find_if(
                 ws.members, [&name](const WorkspaceMember& m) { return m.name == name; });
             if (it == ws.members.end()) {
                 return std::unexpected(std::format("package '{}' not found in workspace", name));
             }
-            if (seen.insert(name).second) {
-                selected.push_back(&(*it));
+            wanted.insert(name);
+        }
+        const auto all_ordered = ordered_all();
+        selected.reserve(wanted.size());
+        for (const WorkspaceMember* m : all_ordered) {
+            if (wanted.contains(m->name)) {
+                selected.push_back(m);
             }
         }
         return selected;
@@ -583,11 +742,13 @@ select_workspace_members(const LoadedWorkspace& ws, const std::filesystem::path&
     // At workspace root (or outside specific sub-members):
     // 1. Explicit `default-members` if configured.
     if (!ws.default_members.empty()) {
-        for (const auto& def_name : ws.default_members) {
-            const auto it = std::ranges::find_if(
-                ws.members, [&def_name](const WorkspaceMember& m) { return m.name == def_name; });
-            if (it != ws.members.end()) {
-                selected.push_back(&(*it));
+        std::set<std::string, std::less<>> wanted(ws.default_members.begin(),
+                                                  ws.default_members.end());
+        const auto all_ordered = ordered_all();
+        selected.reserve(wanted.size());
+        for (const WorkspaceMember* m : all_ordered) {
+            if (wanted.contains(m->name)) {
+                selected.push_back(m);
             }
         }
         return selected;
@@ -604,11 +765,7 @@ select_workspace_members(const LoadedWorkspace& ws, const std::filesystem::path&
     }
 
     // 3. Otherwise all workspace members.
-    selected.reserve(ws.members.size());
-    for (const auto& m : ws.members) {
-        selected.push_back(&m);
-    }
-    return selected;
+    return ordered_all();
 }
 
 } // namespace argo::build

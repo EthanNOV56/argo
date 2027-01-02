@@ -6,6 +6,7 @@ import argo.build.pkg_config;
 import argo.build.plan;
 import argo.build.script;
 import argo.build.timings;
+import argo.build.workspace;
 import argo.build.xrepo;
 import argo.cas;
 import argo.compdb;
@@ -49,6 +50,7 @@ struct BuildExecOptions {
     std::optional<argo::toolchain::CompileOptions> compile_opts_override = std::nullopt;
     std::map<std::string, std::string> env_overrides = {};
     bool include_binaries = true;
+    bool build_archive_targets = true;
     bool build_examples = false;
     std::string example_filter = {};
     const argo::toolchain::Toolchain* host_toolchain = nullptr;
@@ -56,6 +58,8 @@ struct BuildExecOptions {
     bool write_lockfile = true;
     argo::features::FeatureSelection feature_selection = {};
     bool emit_timings = false;
+    TimingSink* external_timings_sink = nullptr;
+    std::string timing_id_prefix = {};
     std::optional<bool> cas_override = std::nullopt;
     std::optional<std::size_t> cas_max_mb_override = std::nullopt;
     bool pgo_generate = false;
@@ -378,14 +382,6 @@ find_enclosing_workspace(const std::filesystem::path& start_dir) {
             break;
         }
         cur = parent;
-    }
-    return std::nullopt;
-}
-
-[[nodiscard]] std::optional<argo::manifest::WorkspaceConfig>
-find_enclosing_workspace_config(const std::filesystem::path& start_dir) {
-    if (auto ws = find_enclosing_workspace(start_dir)) {
-        return std::move(ws->second);
     }
     return std::nullopt;
 }
@@ -845,26 +841,102 @@ prepare_build_context(const std::filesystem::path& project_dir,
     argo::manifest::ProfileConfig eff_profile =
         (profile == argo::toolchain::BuildProfile::Release) ? root_pkg.manifest.release_profile
                                                             : root_pkg.manifest.dev_profile;
-    if (const auto ws_cfg = find_enclosing_workspace_config(root_pkg.root_dir)) {
+    const auto enc_ws = find_enclosing_workspace(root_pkg.root_dir);
+    if (enc_ws.has_value()) {
         if (profile == argo::toolchain::BuildProfile::Release &&
-            ws_cfg->release_profile.has_value()) {
-            eff_profile = *ws_cfg->release_profile;
+            enc_ws->second.release_profile.has_value()) {
+            eff_profile = *enc_ws->second.release_profile;
         } else if (profile == argo::toolchain::BuildProfile::Debug &&
-                   ws_cfg->dev_profile.has_value()) {
-            eff_profile = *ws_cfg->dev_profile;
+                   enc_ws->second.dev_profile.has_value()) {
+            eff_profile = *enc_ws->second.dev_profile;
         }
     }
 
+    auto is_conflicting_san_flag = [](std::string_view flag) noexcept {
+        return flag.starts_with("-fsanitize=") || flag.starts_with("-fno-sanitize=") ||
+               flag.starts_with("-fsanitize-recover=") ||
+               flag.starts_with("-fno-sanitize-recover") ||
+               flag.starts_with("-fsanitize-address-") ||
+               flag.starts_with("-fsanitize-thread-") ||
+               flag.starts_with("-ftrivial-auto-var-init=") ||
+               flag == "-fno-omit-frame-pointer" ||
+               flag.starts_with("-D_LIBCPP_HARDENING_MODE");
+    };
+
     argo::toolchain::CompileOptions base_opts;
+    bool override_has_sanitizer = false;
     if (exec.compile_opts_override) {
-        base_opts = *exec.compile_opts_override;
+        // Normalize `compile_opts_override` (used by `argo irim` and `argo fuzz`) into a
+        // workspace-uniform base by stripping `root_pkg`'s own manifest `[build]` / profile
+        // entries and re-applying each package's own `[build]` settings uniformly in Step 2.
+        // This guarantees a library crate gets the exact same CompileOptions & fingerprint
+        // whether compiled as the root package or as a dependency of another workspace member.
+        const auto& ov = *exec.compile_opts_override;
+        const auto root_resolved =
+            resolve_compile_options(root_pkg.manifest, profile, root_pkg.root_dir);
+        override_has_sanitizer = std::ranges::any_of(
+            ov.flags, [](const std::string& fl) { return fl.starts_with("-fsanitize="); });
+
+        base_opts.profile = ov.profile;
+        base_opts.opt_level = ov.opt_level;
+        base_opts.debug = ov.debug;
+        base_opts.target_triple = ov.target_triple;
+        base_opts.wrapper = ov.wrapper;
+        base_opts.pic = ov.pic;
+        base_opts.lto = ov.lto;
+        base_opts.pgo_generate = ov.pgo_generate;
+        base_opts.pgo_use = ov.pgo_use;
+
+        for (const auto& fl : eff_profile.flags) {
+            if (!override_has_sanitizer || !is_conflicting_san_flag(fl)) {
+                push_unique_str(base_opts.flags, fl);
+            }
+        }
+        for (const auto& fl : ov.flags) {
+            const bool is_san_override = override_has_sanitizer && is_conflicting_san_flag(fl);
+            if (is_san_override ||
+                std::ranges::find(root_resolved.flags, fl) == root_resolved.flags.end()) {
+                push_unique_str(base_opts.flags, fl);
+            }
+        }
+        for (const auto& inc : ov.include_dirs) {
+            if (std::ranges::find(root_resolved.include_dirs, inc) ==
+                root_resolved.include_dirs.end()) {
+                push_unique_str(base_opts.include_dirs, inc);
+            }
+        }
+        for (const auto& def : ov.defines) {
+            if (std::ranges::find(root_resolved.defines, def) == root_resolved.defines.end()) {
+                push_unique_str(base_opts.defines, def);
+            }
+        }
+        for (const auto& dir : ov.link_dirs) {
+            if (std::ranges::find(root_resolved.link_dirs, dir) == root_resolved.link_dirs.end()) {
+                push_unique_str(base_opts.link_dirs, dir);
+            }
+        }
+        for (const auto& lib : ov.links) {
+            if (std::ranges::find(root_resolved.links, lib) == root_resolved.links.end()) {
+                base_opts.links.push_back(lib);
+            }
+        }
+        base_opts.link_flags = eff_profile.link_flags;
+        for (const auto& lf : ov.link_flags) {
+            if (std::ranges::find(root_resolved.link_flags, lf) ==
+                root_resolved.link_flags.end()) {
+                push_unique_str(base_opts.link_flags, lf);
+            }
+        }
     } else {
-        base_opts.profile = profile;
+        base_opts = argo::toolchain::CompileOptions::for_profile(profile);
         base_opts.opt_level = eff_profile.opt_level;
         base_opts.debug = eff_profile.debug;
         base_opts.flags = eff_profile.flags;
         base_opts.link_flags = eff_profile.link_flags;
         base_opts.lto = eff_profile.lto;
+        if (profile == argo::toolchain::BuildProfile::Release) {
+            push_unique_str(base_opts.defines, "NDEBUG");
+        }
     }
     if (!exec.target_triple.empty()) {
         base_opts.target_triple = exec.target_triple;
@@ -874,6 +946,18 @@ prepare_build_context(const std::filesystem::path& project_dir,
     }
     if (root_pkg.manifest.lib.has_crate_type("cdylib")) {
         base_opts.pic = true;
+    } else if (!base_opts.pic && enc_ws.has_value()) {
+        // Keep `-fPIC` consistent across all members in workspaces that contain a
+        // `cdylib` crate so shared dependency crates never ping-pong fingerprints
+        // between `pic=0` and `pic=1`.
+        if (const auto loaded_ws = load_workspace(enc_ws->first)) {
+            for (const auto& member : loaded_ws->members) {
+                if (member.manifest.lib.has_crate_type("cdylib")) {
+                    base_opts.pic = true;
+                    break;
+                }
+            }
+        }
     }
     if (exec.pgo_generate) {
         base_opts.pgo_generate = true;
@@ -978,23 +1062,20 @@ prepare_build_context(const std::filesystem::path& project_dir,
         std::vector<std::size_t> ordered_deps(reachable.rbegin(), reachable.rend());
 
         argo::toolchain::CompileOptions opts = base_opts;
-        // When `compile_opts_override` is active (e.g. `argo irim`), non-root deps shouldn't
-        // inherit the root package's private `[build]` settings from the override.
-        if (exec.compile_opts_override && p + 1 < pkg_count) {
-            opts.include_dirs.clear();
-            opts.link_dirs.clear();
-            opts.links.clear();
-        }
 
         const auto& own = own_builds[p];
         for (const auto& fl : own.own_flags) {
-            push_unique_str(opts.flags, fl);
+            if (!override_has_sanitizer || !is_conflicting_san_flag(fl)) {
+                push_unique_str(opts.flags, fl);
+            }
         }
         for (const auto& inc : own.include_dirs) {
             push_unique_str(opts.include_dirs, inc);
         }
         for (const auto& def : own.defines) {
-            push_unique_str(opts.defines, def);
+            if (!override_has_sanitizer || !def.starts_with("_LIBCPP_HARDENING_MODE")) {
+                push_unique_str(opts.defines, def);
+            }
         }
         for (const auto& dir : own.link_dirs) {
             push_unique_str(opts.link_dirs, dir);
@@ -1007,10 +1088,7 @@ prepare_build_context(const std::filesystem::path& project_dir,
             }
         }
         for (const auto& lib : own.links) {
-            if (!exec.compile_opts_override ||
-                std::ranges::find(opts.links, lib) == opts.links.end()) {
-                opts.links.push_back(lib);
-            }
+            opts.links.push_back(lib);
         }
 
         for (const std::size_t d : ordered_deps) {
@@ -1019,10 +1097,14 @@ prepare_build_context(const std::filesystem::path& project_dir,
                 push_unique_str(opts.include_dirs, inc);
             }
             for (const auto& def : dep_b.defines) {
-                push_unique_str(opts.defines, def);
+                if (!override_has_sanitizer || !def.starts_with("_LIBCPP_HARDENING_MODE")) {
+                    push_unique_str(opts.defines, def);
+                }
             }
             for (const auto& fl : dep_b.exported_flags) {
-                push_unique_str(opts.flags, fl);
+                if (!override_has_sanitizer || !is_conflicting_san_flag(fl)) {
+                    push_unique_str(opts.flags, fl);
+                }
             }
             for (const auto& dir : dep_b.link_dirs) {
                 push_unique_str(opts.link_dirs, dir);
@@ -1037,6 +1119,11 @@ prepare_build_context(const std::filesystem::path& project_dir,
             for (const auto& lib : dep_b.links) {
                 opts.links.push_back(lib);
             }
+        }
+
+        if (profile == argo::toolchain::BuildProfile::Release &&
+            std::ranges::find(opts.flags, "-UNDEBUG") != opts.flags.end()) {
+            std::erase(opts.defines, "NDEBUG");
         }
 
         if (own.rpath) {
@@ -1215,6 +1302,27 @@ collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::p
     const auto examples_obj_dir = ctx.profile_dir / "examples" / root_pkg.name / "obj";
     for (const auto& ex : ctx.plans.back().examples) {
         add_target_entry(ex.source_path, examples_obj_dir);
+    }
+
+    const auto fuzz_dir = root_dir / "fuzz";
+    if (const auto is_fuzz_dir = argo::fs::is_directory(fuzz_dir); is_fuzz_dir && *is_fuzz_dir) {
+        const auto fuzz_obj_dir = ctx.profile_dir / "fuzz" / root_pkg.name / "obj";
+        std::vector<std::filesystem::path> fuzz_files;
+        std::error_code fec;
+        for (std::filesystem::directory_iterator it(fuzz_dir, fec), end; it != end && !fec;
+             it.increment(fec)) {
+            std::error_code entry_ec;
+            if (!it->is_regular_file(entry_ec) || entry_ec) {
+                continue;
+            }
+            if (it->path().extension() == ".cpp") {
+                fuzz_files.push_back(it->path());
+            }
+        }
+        std::ranges::sort(fuzz_files);
+        for (const auto& ff : fuzz_files) {
+            add_target_entry(ff, fuzz_obj_dir);
+        }
     }
 
     return entries;
@@ -1403,15 +1511,23 @@ resolve_compile_options(const argo::manifest::Manifest& manifest,
                            ? manifest.release_profile
                            : manifest.dev_profile;
 
-    argo::toolchain::CompileOptions opts;
-    opts.profile = profile;
+    argo::toolchain::CompileOptions opts = argo::toolchain::CompileOptions::for_profile(profile);
     opts.opt_level = prof.opt_level;
     opts.debug = prof.debug;
     opts.flags = manifest.build.flags;
     opts.flags.insert(opts.flags.end(), prof.flags.begin(), prof.flags.end());
     opts.link_flags = manifest.build.link_flags;
     opts.link_flags.insert(opts.link_flags.end(), prof.link_flags.begin(), prof.link_flags.end());
-    opts.defines = manifest.build.defines;
+    for (const auto& def : manifest.build.defines) {
+        push_unique_str(opts.defines, def);
+    }
+    if (profile == argo::toolchain::BuildProfile::Release) {
+        if (std::ranges::find(opts.flags, "-UNDEBUG") != opts.flags.end()) {
+            std::erase(opts.defines, "NDEBUG");
+        } else {
+            push_unique_str(opts.defines, "NDEBUG");
+        }
+    }
     opts.lto = prof.lto;
     opts.include_dirs.reserve(manifest.build.include_dirs.size());
     for (const auto& inc : manifest.build.include_dirs) {
@@ -1468,12 +1584,18 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
         return std::unexpected(r.error());
     }
 
-    std::optional<argo::build::TimingSink> timings_sink;
-    if (exec.emit_timings) {
-        timings_sink.emplace();
+    std::optional<argo::build::TimingSink> owned_timings_sink;
+    argo::build::TimingSink* active_timings = exec.external_timings_sink;
+    if (active_timings == nullptr && exec.emit_timings) {
+        owned_timings_sink.emplace();
+        active_timings = &*owned_timings_sink;
     }
 
     const auto& root_pkg = ctx->pkg_graph.back();
+    const std::string timing_prefix =
+        !exec.timing_id_prefix.empty()
+            ? exec.timing_id_prefix
+            : (exec.external_timings_sink != nullptr ? (root_pkg.name + ":") : std::string{});
     const bool cas_requested =
         exec.cas_override.value_or(exec.global_config.cas.value_or(root_pkg.manifest.build.cas));
     const bool cas_enabled = cas_requested && !is_cache_disabled_env();
@@ -1501,16 +1623,17 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
     }
     const bool flags_changed = (pkg_flags_changed.back() != 0);
 
-    const double std_start = timings_sink ? timings_sink->elapsed_ms_since_origin() : 0.0;
+    const double std_start =
+        (active_timings != nullptr) ? active_timings->elapsed_ms_since_origin() : 0.0;
     const auto std_dir = toolchain.resolve_std_dir(ctx->std_dir, ctx->opts);
     const auto std_mod = toolchain.ensure_std_module(std_dir, ctx->opts, runner);
     if (!std_mod) {
         return std::unexpected(std_mod.error());
     }
-    if (timings_sink) {
-        const double std_end = timings_sink->elapsed_ms_since_origin();
-        timings_sink->record(argo::build::TimingEvent{
-            .id = "std",
+    if (active_timings != nullptr) {
+        const double std_end = active_timings->elapsed_ms_since_origin();
+        active_timings->record(argo::build::TimingEvent{
+            .id = timing_prefix + "std",
             .label = "std (module)",
             .package = "std",
             .phase = "std",
@@ -1524,8 +1647,7 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
     auto ws = compile_workspace_parallel(
         ctx->pkg_graph, ctx->plans, ctx->deps_dir, ctx->pcm_dir, ctx->obj_dir, std_mod->pcm,
         ctx->pkg_opts, pkg_flags_changed, /*exclude_root_binaries=*/!exec.include_binaries, jobs,
-        toolchain, runner, timings_sink ? &*timings_sink : nullptr,
-        cas_store ? &*cas_store : nullptr);
+        toolchain, runner, active_timings, cas_store ? &*cas_store : nullptr, timing_prefix);
     if (!ws) {
         return std::unexpected(ws.error());
     }
@@ -1552,7 +1674,8 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
     // linked shared object and links `std.o` once.
     std::optional<std::filesystem::path> staticlib_path;
     std::optional<std::filesystem::path> cdylib_path;
-    const bool want_staticlib = root_pkg.manifest.lib.has_crate_type("staticlib");
+    const bool want_staticlib =
+        exec.build_archive_targets && root_pkg.manifest.lib.has_crate_type("staticlib");
     const bool want_cdylib = root_pkg.manifest.lib.has_crate_type("cdylib");
     if ((want_staticlib || want_cdylib) && !raw_root_lib_objects.empty()) {
         const std::string lib_name = effective_lib_target_name(root_pkg.manifest);
@@ -1575,19 +1698,20 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
             const bool need_ar = flags_changed || any_rebuilt ||
                                  !argo::fs::is_up_to_date(archive_out, staticlib_objs);
             if (need_ar) {
-                const double t0 = timings_sink ? timings_sink->elapsed_ms_since_origin() : 0.0;
+                const double t0 =
+                    (active_timings != nullptr) ? active_timings->elapsed_ms_since_origin() : 0.0;
                 if (auto r = toolchain.archive_standalone_lib(staticlib_objs, archive_out, runner);
                     !r) {
                     return std::unexpected(r.error());
                 }
-                if (timings_sink) {
-                    timings_sink->record(argo::build::TimingEvent{
-                        .id = "staticlib:" + lib_name,
+                if (active_timings != nullptr) {
+                    active_timings->record(argo::build::TimingEvent{
+                        .id = timing_prefix + "staticlib:" + lib_name,
                         .label = std::format("lib{}.a (staticlib)", lib_name),
                         .package = root_pkg.name,
                         .phase = "ar",
                         .start_ms = t0,
-                        .end_ms = timings_sink->elapsed_ms_since_origin(),
+                        .end_ms = active_timings->elapsed_ms_since_origin(),
                         .cache_hit = false,
                         .deps = {},
                     });
@@ -1606,19 +1730,20 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
             const bool need_so =
                 flags_changed || any_rebuilt || !argo::fs::is_up_to_date(so_out, cdylib_objs);
             if (need_so) {
-                const double t0 = timings_sink ? timings_sink->elapsed_ms_since_origin() : 0.0;
+                const double t0 =
+                    (active_timings != nullptr) ? active_timings->elapsed_ms_since_origin() : 0.0;
                 if (auto r = toolchain.link_shared_lib(cdylib_objs, so_out, ctx->opts, runner);
                     !r) {
                     return std::unexpected(r.error());
                 }
-                if (timings_sink) {
-                    timings_sink->record(argo::build::TimingEvent{
-                        .id = "cdylib:" + lib_name,
+                if (active_timings != nullptr) {
+                    active_timings->record(argo::build::TimingEvent{
+                        .id = timing_prefix + "cdylib:" + lib_name,
                         .label = std::format("lib{}.so (cdylib)", lib_name),
                         .package = root_pkg.name,
                         .phase = "link",
                         .start_ms = t0,
-                        .end_ms = timings_sink->elapsed_ms_since_origin(),
+                        .end_ms = active_timings->elapsed_ms_since_origin(),
                         .cache_hit = false,
                         .deps = {},
                     });
@@ -1635,8 +1760,8 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
     if (exec.include_binaries) {
         const auto& root_plan = ctx->plans.back();
 
-        auto link_one_binary = [&ctx, &ws, &lib_objects, &toolchain, &runner, &timings_sink,
-                                flags_changed, &any_rebuilt,
+        auto link_one_binary = [&ctx, &ws, &lib_objects, &toolchain, &runner, active_timings,
+                                &timing_prefix, flags_changed, &any_rebuilt,
                                 &root_pkg](const std::string& bin_name,
                                            const std::filesystem::path& bin_src)
             -> std::expected<std::filesystem::path, std::string> {
@@ -1650,19 +1775,20 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
             const bool need_link =
                 flags_changed || any_rebuilt || !argo::fs::is_up_to_date(exe_path, link_inputs);
             if (need_link) {
-                const double t0 = timings_sink ? timings_sink->elapsed_ms_since_origin() : 0.0;
+                const double t0 =
+                    (active_timings != nullptr) ? active_timings->elapsed_ms_since_origin() : 0.0;
                 if (auto r = toolchain.link_executable(link_inputs, exe_path, ctx->opts, runner);
                     !r) {
                     return std::unexpected(r.error());
                 }
-                if (timings_sink) {
-                    timings_sink->record(argo::build::TimingEvent{
-                        .id = "link:" + bin_name,
+                if (active_timings != nullptr) {
+                    active_timings->record(argo::build::TimingEvent{
+                        .id = timing_prefix + "link:" + bin_name,
                         .label = std::format("{} (link)", bin_name),
                         .package = root_pkg.name,
                         .phase = "link",
                         .start_ms = t0,
-                        .end_ms = timings_sink->elapsed_ms_since_origin(),
+                        .end_ms = active_timings->elapsed_ms_since_origin(),
                         .cache_hit = false,
                         .deps = {},
                     });
@@ -1734,8 +1860,8 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
     }
 
     std::optional<std::filesystem::path> timings_html_path;
-    if (timings_sink) {
-        const auto events = timings_sink->snapshot();
+    if (owned_timings_sink) {
+        const auto events = owned_timings_sink->snapshot();
         const argo::build::TimingMetadata meta{
             .profile = std::string(profile_dir_name(profile)),
             .toolchain = exec.toolchain_name,
@@ -1902,11 +2028,13 @@ run_example(const std::filesystem::path& project_dir, argo::toolchain::BuildProf
     return res->exit_code;
 }
 
-std::expected<void, std::string> check_project(const std::filesystem::path& project_dir,
-                                               argo::toolchain::BuildProfile profile,
-                                               const argo::toolchain::Toolchain& toolchain,
-                                               argo::process::ProcessRunner& runner,
-                                               std::size_t jobs, const BuildExecOptions& exec) {
+namespace {
+
+[[nodiscard]] std::expected<void, std::string>
+check_project_impl(const std::filesystem::path& project_dir, argo::toolchain::BuildProfile profile,
+                   const argo::toolchain::Toolchain& toolchain,
+                   argo::process::ProcessRunner& runner, std::size_t jobs,
+                   const BuildExecOptions& exec, bool syntax_check_sources) {
     auto ctx = prepare_build_context(project_dir, profile, exec, toolchain, runner, jobs);
     if (!ctx) {
         return std::unexpected(ctx.error());
@@ -1961,24 +2089,26 @@ std::expected<void, std::string> check_project(const std::filesystem::path& proj
             collect_transitive_mappings(plan.ordered_modules[i].imports, deps_state->known_modules,
                                         plan, local_mod_index, ctx->pcm_dir, bmi_ext);
     }
-    std::vector<std::vector<argo::toolchain::ModuleMapping>> src_mappings(plan.sources.size());
-    for (std::size_t s = 0; s < plan.sources.size(); ++s) {
-        src_mappings[s] =
-            collect_transitive_mappings(plan.sources[s].imports, deps_state->known_modules, plan,
-                                        local_mod_index, ctx->pcm_dir, bmi_ext);
+    std::vector<std::vector<argo::toolchain::ModuleMapping>> src_mappings;
+    if (syntax_check_sources) {
+        src_mappings.resize(plan.sources.size());
+        for (std::size_t s = 0; s < plan.sources.size(); ++s) {
+            src_mappings[s] =
+                collect_transitive_mappings(plan.sources[s].imports, deps_state->known_modules,
+                                            plan, local_mod_index, ctx->pcm_dir, bmi_ext);
+        }
     }
 
     const PackagePlan* plan_ptr = &plan;
     const DependencyBuildState* deps_ptr = &*deps_state;
     const std::vector<std::filesystem::path>* pcms_ptr = &mod_pcms;
     const std::vector<std::vector<argo::toolchain::ModuleMapping>>* mod_maps_ptr = &mod_mappings;
-    const std::vector<std::vector<argo::toolchain::ModuleMapping>>* src_maps_ptr = &src_mappings;
     const argo::toolchain::CompileOptions* opts_ptr = &ctx->opts;
     const argo::toolchain::Toolchain* tc_ptr = &toolchain;
     argo::process::ProcessRunner* runner_ptr = &runner;
 
     std::vector<argo::pool::Task> tasks;
-    tasks.reserve(mod_count + plan.sources.size());
+    tasks.reserve(mod_count + (syntax_check_sources ? plan.sources.size() : std::size_t{0}));
     for (std::size_t i = 0; i < mod_count; ++i) {
         std::vector<std::string> deps;
         for (const auto& imp : plan.ordered_modules[i].imports) {
@@ -2006,22 +2136,26 @@ std::expected<void, std::string> check_project(const std::filesystem::path& proj
             },
         });
     }
-    for (std::size_t s = 0; s < plan.sources.size(); ++s) {
-        std::vector<std::string> deps;
-        for (const auto& imp : plan.sources[s].imports) {
-            if (local_mod_index.contains(imp)) {
-                deps.push_back("pcm:" + imp);
+    if (syntax_check_sources) {
+        const std::vector<std::vector<argo::toolchain::ModuleMapping>>* src_maps_ptr =
+            &src_mappings;
+        for (std::size_t s = 0; s < plan.sources.size(); ++s) {
+            std::vector<std::string> deps;
+            for (const auto& imp : plan.sources[s].imports) {
+                if (local_mod_index.contains(imp)) {
+                    deps.push_back("pcm:" + imp);
+                }
             }
+            tasks.push_back(argo::pool::Task{
+                .id = std::format("check:{}", s),
+                .deps = std::move(deps),
+                .work = [plan_ptr, src_maps_ptr, opts_ptr, tc_ptr, runner_ptr,
+                         s]() -> std::expected<void, std::string> {
+                    return tc_ptr->check_source(plan_ptr->sources[s].source_path,
+                                                (*src_maps_ptr)[s], *opts_ptr, *runner_ptr);
+                },
+            });
         }
-        tasks.push_back(argo::pool::Task{
-            .id = std::format("check:{}", s),
-            .deps = std::move(deps),
-            .work = [plan_ptr, src_maps_ptr, opts_ptr, tc_ptr, runner_ptr,
-                     s]() -> std::expected<void, std::string> {
-                return tc_ptr->check_source(plan_ptr->sources[s].source_path, (*src_maps_ptr)[s],
-                                            *opts_ptr, *runner_ptr);
-            },
-        });
     }
 
     if (auto r = argo::pool::run_dag_parallel(tasks, jobs); !r) {
@@ -2036,6 +2170,17 @@ std::expected<void, std::string> check_project(const std::filesystem::path& proj
         }
     }
     return {};
+}
+
+} // namespace
+
+std::expected<void, std::string> check_project(const std::filesystem::path& project_dir,
+                                               argo::toolchain::BuildProfile profile,
+                                               const argo::toolchain::Toolchain& toolchain,
+                                               argo::process::ProcessRunner& runner,
+                                               std::size_t jobs, const BuildExecOptions& exec) {
+    return check_project_impl(project_dir, profile, toolchain, runner, jobs, exec,
+                              /*syntax_check_sources=*/true);
 }
 
 std::expected<void, std::string> check_project(const std::filesystem::path& project_dir,
@@ -2061,7 +2206,9 @@ generate_compdb(const std::filesystem::path& project_dir, argo::toolchain::Build
                 std::size_t jobs, const BuildExecOptions& exec) {
     BuildExecOptions check_exec = exec;
     check_exec.sync_compdb = false;
-    if (auto r = check_project(project_dir, profile, toolchain, runner, jobs, check_exec); !r) {
+    if (auto r = check_project_impl(project_dir, profile, toolchain, runner, jobs, check_exec,
+                                    /*syntax_check_sources=*/false);
+        !r) {
         return std::unexpected(r.error());
     }
     auto ctx = prepare_build_context(project_dir, profile, exec, toolchain, runner, jobs);
@@ -2101,7 +2248,9 @@ generate_workspace_compdb(std::span<const std::filesystem::path> member_dirs,
         BuildExecOptions check_exec = exec;
         check_exec.sync_compdb = false;
         for (const auto& dir : member_dirs) {
-            if (auto r = check_project(dir, profile, toolchain, runner, jobs, check_exec); !r) {
+            if (auto r = check_project_impl(dir, profile, toolchain, runner, jobs, check_exec,
+                                            /*syntax_check_sources=*/false);
+                !r) {
                 return std::unexpected(r.error());
             }
         }

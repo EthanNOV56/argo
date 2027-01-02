@@ -212,6 +212,7 @@ fuzz_project(const std::filesystem::path& project_dir, std::string_view target_n
 
     BuildExecOptions fuzz_exec = exec;
     fuzz_exec.include_binaries = false;
+    fuzz_exec.build_archive_targets = false;
     fuzz_exec.profile_subdir_override = "fuzz";
     fuzz_exec.sync_compdb = false;
     fuzz_exec.compile_opts_override =
@@ -257,17 +258,45 @@ fuzz_project(const std::filesystem::path& project_dir, std::string_view target_n
 
     const auto obj_path = fuzz_obj_dir / (selected->name + ".o");
     const auto exe_path = fuzz_pkg_dir / selected->name;
-    const auto compile_inputs =
-        collect_input_paths(selected->source_path, deps->imports, pcm_by_mod);
+    auto compile_inputs = collect_input_paths(selected->source_path, deps->imports, pcm_by_mod);
     const auto fuzz_compile_opts = with_target_include_dirs(built->effective_opts, project_dir);
 
-    const bool need_compile =
-        built->flags_changed || !argo::fs::is_up_to_date(obj_path, compile_inputs);
+    const std::string harness_fp = toolchain.fingerprint(fuzz_compile_opts);
+    const auto dir_fp_path = fuzz_obj_dir / ".fingerprint";
+    const auto prev_dir_fp = argo::fs::read_text_file(dir_fp_path);
+    const bool dir_flags_changed = (!prev_dir_fp || *prev_dir_fp != harness_fp);
+
+    auto target_fp_path = obj_path;
+    target_fp_path += ".fp";
+    const auto prev_target_fp = argo::fs::read_text_file(target_fp_path);
+    const bool harness_flags_changed =
+        dir_flags_changed || (!prev_target_fp || *prev_target_fp != harness_fp);
+
+    const auto depfile = depfile_path_for(obj_path);
+    const auto hdr_check = inspect_header_deps(depfile, selected->source_path);
+    if (hdr_check.status == HeaderDepStatus::Valid) {
+        compile_inputs.insert(compile_inputs.end(), hdr_check.headers.begin(),
+                              hdr_check.headers.end());
+    }
+    const bool deps_invalid = (hdr_check.status != HeaderDepStatus::Valid);
+
+    const bool need_compile = harness_flags_changed || built->flags_changed || deps_invalid ||
+                              !argo::fs::is_up_to_date(obj_path, compile_inputs);
     if (need_compile) {
+        if (const auto dep_parent = depfile.parent_path(); !dep_parent.empty()) {
+            if (auto mk = argo::fs::create_directories(dep_parent); !mk) {
+                return std::unexpected(mk.error());
+            }
+        }
+        auto compile_opts = fuzz_compile_opts;
+        compile_opts.depfile = depfile;
         if (auto r = toolchain.compile_source(selected->source_path, obj_path, built->modules,
-                                              fuzz_compile_opts, runner);
+                                              compile_opts, runner);
             !r) {
             return std::unexpected(r.error());
+        }
+        if (auto w = argo::fs::write_text_file_atomic(target_fp_path, harness_fp); !w) {
+            return std::unexpected(w.error());
         }
     }
 
@@ -278,8 +307,8 @@ fuzz_project(const std::filesystem::path& project_dir, std::string_view target_n
         link_objs.push_back(obj);
     }
 
-    const bool need_link =
-        need_compile || built->flags_changed || !argo::fs::is_up_to_date(exe_path, link_objs);
+    const bool need_link = need_compile || harness_flags_changed || built->flags_changed ||
+                           !argo::fs::is_up_to_date(exe_path, link_objs);
     if (need_link) {
         if (auto r = toolchain.link_executable(link_objs, exe_path, built->effective_opts, runner);
             !r) {
@@ -287,11 +316,34 @@ fuzz_project(const std::filesystem::path& project_dir, std::string_view target_n
         }
     }
 
-    const auto corpus_dir =
-        fopts.corpus_dir.value_or(project_dir / "fuzz" / "corpus" / selected->name);
+    if (dir_flags_changed) {
+        if (auto w = argo::fs::write_text_file_atomic(dir_fp_path, harness_fp); !w) {
+            return std::unexpected(w.error());
+        }
+    }
+
+    bool has_positional_extra_corpus = false;
+    std::filesystem::path corpus_dir;
+    if (fopts.corpus_dir.has_value()) {
+        corpus_dir = *fopts.corpus_dir;
+    } else {
+        for (const auto& extra : fopts.extra_args) {
+            if (!extra.empty() && !extra.starts_with('-')) {
+                has_positional_extra_corpus = true;
+                corpus_dir = std::filesystem::path(extra);
+                break;
+            }
+        }
+        if (!has_positional_extra_corpus) {
+            corpus_dir = project_dir / "fuzz" / "corpus" / selected->name;
+        }
+    }
+
     const auto artifact_dir = built->profile_dir / "fuzz" / "artifacts" / selected->name;
-    if (auto r = argo::fs::create_directories(corpus_dir); !r) {
-        return std::unexpected(r.error());
+    if (!has_positional_extra_corpus) {
+        if (auto r = argo::fs::create_directories(corpus_dir); !r) {
+            return std::unexpected(r.error());
+        }
     }
     if (auto r = argo::fs::create_directories(artifact_dir); !r) {
         return std::unexpected(r.error());
@@ -322,7 +374,9 @@ fuzz_project(const std::filesystem::path& project_dir, std::string_view target_n
     argo::process::CommandSpec spec;
     spec.args.reserve(std::size_t{5} + fopts.extra_args.size());
     spec.args.push_back(exe_path.string());
-    spec.args.push_back(corpus_dir.string());
+    if (!has_positional_extra_corpus) {
+        spec.args.push_back(corpus_dir.string());
+    }
     spec.args.push_back("-artifact_prefix=" + artifact_prefix);
     if (fopts.max_total_time) {
         spec.args.push_back(std::format("-max_total_time={}", *fopts.max_total_time));

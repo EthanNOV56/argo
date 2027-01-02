@@ -148,11 +148,15 @@ int main() {
                                (*sel_cwd)[0]->name == "core-lib",
                            "selection inside member dir picks that member");
 
-                // Selection 3: --workspace -> all 3 members
+                // Selection 3: --workspace -> all 3 members in topological order
+                // (`app-cli` depends on `core-lib` via workspace inheritance, so `core-lib` precedes `app-cli`)
                 const auto sel_all =
                     argo::build::select_workspace_members(*loaded, ws_root, {}, true);
-                ctx.expect(sel_all.has_value() && sel_all->size() == 3,
-                           "--workspace selects all 3 members");
+                ctx.expect(sel_all.has_value() && sel_all->size() == 3 &&
+                               (*sel_all)[0]->name == "bench-helper" &&
+                               (*sel_all)[1]->name == "core-lib" &&
+                               (*sel_all)[2]->name == "app-cli",
+                           "--workspace selects all 3 members in topological order");
 
                 // Selection 4: -p bench-helper -p core-lib
                 const std::vector<std::string> req_pkgs{"bench-helper", "core-lib"};
@@ -162,6 +166,15 @@ int main() {
                                (*sel_p)[0]->name == "bench-helper" &&
                                (*sel_p)[1]->name == "core-lib",
                            "-p selects requested packages");
+
+                // Selection 4b: -p app-cli -p core-lib orders core-lib before app-cli
+                const std::vector<std::string> req_dep_pkgs{"app-cli", "core-lib"};
+                const auto sel_p_topo =
+                    argo::build::select_workspace_members(*loaded, ws_root, req_dep_pkgs, false);
+                ctx.expect(sel_p_topo.has_value() && sel_p_topo->size() == 2 &&
+                               (*sel_p_topo)[0]->name == "core-lib" &&
+                               (*sel_p_topo)[1]->name == "app-cli",
+                           "-p multi-package selection preserves topological order");
 
                 // Selection 5: unknown -p fails
                 const std::vector<std::string> bad_pkg{"nonexistent"};
@@ -274,6 +287,188 @@ int main() {
                     }
                 }
             }
+        }
+    }
+
+    // 7. Topological workspace member ordering (`app -> lib, ffi`, build-deps,
+    //    default-members, `-p`, transitive deps, external deps ignored, cycle fallback)
+    {
+        auto tmp = argo::test::TempDir::create("workspace_topo_order");
+        ctx.expect(tmp.has_value(), "TempDir created for topological order test");
+        if (tmp) {
+            const auto ws_root = tmp->path();
+            write_file_checked(ctx, ws_root / "Argo.toml",
+                               "[workspace]\n"
+                               "members = [\"crates/*\"]\n"
+                               "default-members = [\"crates/app\", \"crates/lib\", \"crates/ffi\"]\n");
+
+            // `"app" < "ffi" < "lib" < "z-codegen"`, yet `app` depends on `lib`, `ffi`,
+            // and build-depends on `z-codegen` (plus external deps outside workspace).
+            write_file_checked(ctx, ws_root / "crates/app/Argo.toml",
+                               "[package]\n"
+                               "name = \"app\"\n"
+                               "version = \"0.1.0\"\n"
+                               "[dependencies]\n"
+                               "lib = { path = \"../lib\" }\n"
+                               "ffi = { path = \"../ffi\" }\n"
+                               "ext-pkg = { path = \"../../../ext-pkg\" }\n"
+                               "remote-git = { git = \"https://example.com/remote.git\" }\n"
+                               "reg-dep = { version = \"^1.0\", registry = \"corp\" }\n"
+                               "[build-dependencies]\n"
+                               "z-codegen = { path = \"../z-codegen\" }\n");
+
+            write_file_checked(ctx, ws_root / "crates/lib/Argo.toml",
+                               "[package]\n"
+                               "name = \"lib\"\n"
+                               "version = \"0.1.0\"\n");
+
+            write_file_checked(ctx, ws_root / "crates/ffi/Argo.toml",
+                               "[package]\n"
+                               "name = \"ffi\"\n"
+                               "version = \"0.1.0\"\n");
+
+            write_file_checked(ctx, ws_root / "crates/z-codegen/Argo.toml",
+                               "[package]\n"
+                               "name = \"z-codegen\"\n"
+                               "version = \"0.1.0\"\n");
+
+            const auto loaded = argo::build::load_workspace(ws_root);
+            ctx.expect(loaded.has_value(), "topo workspace loads cleanly");
+            if (loaded) {
+                ctx.expect_eq(loaded->members.size(), std::size_t{4}, "4 workspace members");
+                if (loaded->members.size() == 4) {
+                    ctx.expect_eq(loaded->members[0].name, std::string("ffi"),
+                                  "topo[0] == ffi (lexicographically first leaf)");
+                    ctx.expect_eq(loaded->members[1].name, std::string("lib"),
+                                  "topo[1] == lib");
+                    ctx.expect_eq(loaded->members[2].name, std::string("z-codegen"),
+                                  "topo[2] == z-codegen (build-dep before dependent)");
+                    ctx.expect_eq(loaded->members[3].name, std::string("app"),
+                                  "topo[3] == app (dependent last despite 'app' < 'ffi' < 'lib')");
+                }
+
+                // Default-members selection (`app`, `lib`, `ffi`) preserves topo order: ffi, lib, app
+                const auto sel_def = argo::build::select_workspace_members(*loaded, ws_root);
+                ctx.expect(sel_def.has_value() && sel_def->size() == 3 &&
+                               (*sel_def)[0]->name == "ffi" && (*sel_def)[1]->name == "lib" &&
+                               (*sel_def)[2]->name == "app",
+                           "default-members preserves topological order ffi, lib, app");
+
+                // `--workspace` preserves topo order: ffi, lib, z-codegen, app
+                const auto sel_all =
+                    argo::build::select_workspace_members(*loaded, ws_root, {}, true);
+                ctx.expect(sel_all.has_value() && sel_all->size() == 4 &&
+                               (*sel_all)[0]->name == "ffi" && (*sel_all)[1]->name == "lib" &&
+                               (*sel_all)[2]->name == "z-codegen" && (*sel_all)[3]->name == "app",
+                           "--workspace preserves topological order");
+
+                // `-p app -p lib -p ffi` preserves topo order: ffi, lib, app
+                const std::vector<std::string> req_pkgs{"app", "lib", "ffi"};
+                const auto sel_p =
+                    argo::build::select_workspace_members(*loaded, ws_root, req_pkgs, false);
+                ctx.expect(sel_p.has_value() && sel_p->size() == 3 &&
+                               (*sel_p)[0]->name == "ffi" && (*sel_p)[1]->name == "lib" &&
+                               (*sel_p)[2]->name == "app",
+                           "-p app -p lib -p ffi preserves topological order ffi, lib, app");
+            }
+        }
+    }
+
+    // 8. Direct `topo_sort_workspace_members` (name-matched local deps, self-edge ignored,
+    //    git/registry deps ignored, and cycle fallback without dropping members)
+    {
+        argo::build::WorkspaceMember m_app;
+        m_app.name = "a-app";
+        m_app.root_dir = "/ws/a-app";
+        {
+            argo::manifest::Dependency d_self;
+            d_self.name = "a-app";
+            d_self.kind = argo::manifest::DependencyKind::Registry;
+            m_app.manifest.dependencies.push_back(d_self);
+
+            argo::manifest::Dependency d_mid;
+            d_mid.name = "m-mid";
+            d_mid.kind = argo::manifest::DependencyKind::Registry; // no git/registry -> matches sibling
+            m_app.manifest.dependencies.push_back(d_mid);
+        }
+
+        argo::build::WorkspaceMember m_mid;
+        m_mid.name = "m-mid";
+        m_mid.root_dir = "/ws/m-mid";
+        {
+            argo::manifest::Dependency d_base;
+            d_base.name = "z-base";
+            d_base.kind = argo::manifest::DependencyKind::Path;
+            d_base.path = "../z-base";
+            m_mid.manifest.dependencies.push_back(d_base);
+        }
+
+        argo::build::WorkspaceMember m_base;
+        m_base.name = "z-base";
+        m_base.root_dir = "/ws/z-base";
+        {
+            // Explicit git / named-registry deps matching sibling names must NOT add workspace edges
+            argo::manifest::Dependency d_git;
+            d_git.name = "a-app";
+            d_git.kind = argo::manifest::DependencyKind::Git;
+            d_git.git_url = "https://example.com/a-app.git";
+            m_base.manifest.dependencies.push_back(d_git);
+
+            argo::manifest::Dependency d_reg;
+            d_reg.name = "m-mid";
+            d_reg.kind = argo::manifest::DependencyKind::Registry;
+            d_reg.registry = "private";
+            m_base.manifest.dependencies.push_back(d_reg);
+        }
+
+        const std::array<const argo::build::WorkspaceMember*, 3> chain_in = {&m_app, &m_mid,
+                                                                             &m_base};
+        const auto chain_out = argo::build::topo_sort_workspace_members(chain_in);
+        ctx.expect_eq(chain_out.size(), std::size_t{3}, "chain topo sort keeps all 3 members");
+        if (chain_out.size() == 3) {
+            ctx.expect_eq(chain_out[0]->name, std::string("z-base"), "chain[0] == z-base");
+            ctx.expect_eq(chain_out[1]->name, std::string("m-mid"), "chain[1] == m-mid");
+            ctx.expect_eq(chain_out[2]->name, std::string("a-app"), "chain[2] == a-app");
+        }
+
+        // Cycle fallback: leaf `c-leaf` emitted first, then cyclic `{b-cyc, a-cyc}` appended alphabetically
+        argo::build::WorkspaceMember cyc_a;
+        cyc_a.name = "a-cyc";
+        cyc_a.root_dir = "/ws/a-cyc";
+        {
+            argo::manifest::Dependency d;
+            d.name = "b-cyc";
+            d.kind = argo::manifest::DependencyKind::Path;
+            d.path = "../b-cyc";
+            cyc_a.manifest.dependencies.push_back(d);
+        }
+
+        argo::build::WorkspaceMember cyc_b;
+        cyc_b.name = "b-cyc";
+        cyc_b.root_dir = "/ws/b-cyc";
+        {
+            argo::manifest::Dependency d;
+            d.name = "a-cyc";
+            d.kind = argo::manifest::DependencyKind::Path;
+            d.path = "../a-cyc";
+            cyc_b.manifest.dependencies.push_back(d);
+        }
+
+        argo::build::WorkspaceMember cyc_leaf;
+        cyc_leaf.name = "c-leaf";
+        cyc_leaf.root_dir = "/ws/c-leaf";
+
+        const std::array<const argo::build::WorkspaceMember*, 3> cyc_in = {&cyc_b, &cyc_a,
+                                                                           &cyc_leaf};
+        const auto cyc_out = argo::build::topo_sort_workspace_members(cyc_in);
+        ctx.expect_eq(cyc_out.size(), std::size_t{3}, "cycle fallback drops zero members");
+        if (cyc_out.size() == 3) {
+            ctx.expect_eq(cyc_out[0]->name, std::string("c-leaf"),
+                          "acyclic leaf emitted before cyclic members");
+            ctx.expect_eq(cyc_out[1]->name, std::string("a-cyc"),
+                          "remaining cyclic members appended alphabetically [1]");
+            ctx.expect_eq(cyc_out[2]->name, std::string("b-cyc"),
+                          "remaining cyclic members appended alphabetically [2]");
         }
     }
 

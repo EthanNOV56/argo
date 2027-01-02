@@ -59,6 +59,20 @@ int main() {
         ctx.expect(fp_debug != fp_release, "different CompileOptions yield different fingerprints");
         ctx.expect_eq(tc.fingerprint(debug_opts), fp_debug, "fingerprint is deterministic");
 
+        // Default Release profile defines NDEBUG, while Debug does not
+        ctx.expect(has_arg(release_opts.defines, "NDEBUG"),
+                   "CompileOptions::for_profile(Release) defines NDEBUG by default");
+        ctx.expect(!has_arg(debug_opts.defines, "NDEBUG"),
+                   "CompileOptions::for_profile(Debug) does not define NDEBUG");
+        const auto rel_src_args =
+            tc.source_compile_args("src/main.cpp", "target/release/main.o", std_only, release_opts);
+        const auto dbg_src_args =
+            tc.source_compile_args("src/main.cpp", "target/debug/main.o", std_only, debug_opts);
+        ctx.expect(has_arg(rel_src_args, "-DNDEBUG"),
+                   "Release compile args include -DNDEBUG by default");
+        ctx.expect(!has_arg(dbg_src_args, "-DNDEBUG"),
+                   "Debug compile args omit -DNDEBUG by default");
+
         // std_fingerprint ignores warning/include/define/link flags so projects share std.pcm!
         auto warn_opts = debug_opts;
         warn_opts.flags = {"-Wall", "-Wextra"};
@@ -188,6 +202,7 @@ int main() {
             const auto& cmd = fake.recorded[0].args;
             ctx.expect(has_arg(cmd, "-O2"), "passes custom -O2");
             ctx.expect(has_arg(cmd, "-g"), "passes -g when debug == true");
+            ctx.expect(has_arg(cmd, "-DNDEBUG"), "Release base passes -DNDEBUG");
             ctx.expect(has_arg(cmd, "-fmodule-file=std=/cache/std.pcm"),
                        "passes -fmodule-file=std=<pcm>");
             ctx.expect(has_arg(cmd, "-c"), "passes -c");
@@ -459,8 +474,52 @@ int main() {
                    "pgo_generate invalidates fingerprint");
         ctx.expect(tc.fingerprint(pgo_use_opts) != tc.fingerprint(release_opts),
                    "pgo_use invalidates fingerprint");
+        ctx.expect(tc.fingerprint(pgo_gen_opts) != tc.fingerprint(pgo_use_opts),
+                   "switching pgo_generate -> pgo_use changes fingerprint");
         ctx.expect_eq(tc.std_fingerprint(pgo_gen_opts), tc.std_fingerprint(release_opts),
                       "pgo_generate does not invalidate std_fingerprint");
+
+        // Issue #8: Modifying pgo_use file contents or mtime at the SAME path invalidates
+        // toolchain.fingerprint(opts) automatically.
+        const auto prof_file = tmp->path() / "merged.profdata";
+        ctx.expect(argo::fs::write_text_file(prof_file, "PROF_DATA_V1").has_value(),
+                   "write initial merged.profdata");
+        auto real_pgo_opts = release_opts;
+        real_pgo_opts.pgo_use = prof_file;
+        const auto fp_pgo_v1 = tc.fingerprint(real_pgo_opts);
+        ctx.expect(fp_pgo_v1 != tc.fingerprint(pgo_gen_opts),
+                   "real pgo_use fingerprint differs from pgo_generate");
+
+        // Overwrite with same byte length at the exact same path
+        ctx.expect(argo::fs::write_text_file(prof_file, "PROF_DATA_V2").has_value(),
+                   "overwrite merged.profdata with different contents");
+        const auto fp_pgo_v2 = tc.fingerprint(real_pgo_opts);
+        ctx.expect(fp_pgo_v2 != fp_pgo_v1,
+                   "modifying pgo_use file contents at same path changes fingerprint");
+
+        // Bump mtime without changing file contents
+        {
+            std::error_code ec;
+            const auto old_t = std::filesystem::last_write_time(prof_file, ec);
+            ctx.expect(!ec, "read profdata mtime");
+            std::filesystem::last_write_time(prof_file, old_t + std::chrono::seconds(5), ec);
+            ctx.expect(!ec, "bump profdata mtime");
+            const auto fp_pgo_v2_touched = tc.fingerprint(real_pgo_opts);
+            ctx.expect(fp_pgo_v2_touched != fp_pgo_v2,
+                       "modifying pgo_use file mtime at same path changes fingerprint");
+        }
+
+        // Directory-based PGO profile (GCC .gcda dir) also invalidates on content changes
+        const auto gcda_dir = tmp->path() / "gcda_dir";
+        ctx.expect(argo::fs::create_directories(gcda_dir).has_value(), "create gcda_dir");
+        ctx.expect(argo::fs::write_text_file(gcda_dir / "a.gcda", "GCDA_1").has_value(),
+                   "write a.gcda v1");
+        const auto dir_tok_1 = argo::toolchain::detail::pgo_profile_fingerprint_token(gcda_dir);
+        ctx.expect(argo::fs::write_text_file(gcda_dir / "a.gcda", "GCDA_2").has_value(),
+                   "write a.gcda v2");
+        const auto dir_tok_2 = argo::toolchain::detail::pgo_profile_fingerprint_token(gcda_dir);
+        ctx.expect(dir_tok_1 != dir_tok_2,
+                   "modifying file inside PGO profile directory changes fingerprint token");
 
         // Verify exact emitted flags on compile_source, link_executable, link_shared_lib
         auto full_opts = release_opts;

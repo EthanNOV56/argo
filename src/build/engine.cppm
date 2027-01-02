@@ -48,6 +48,26 @@ struct WorkspaceBuildResult {
     std::size_t cas_misses = 0;
 };
 
+enum class HeaderDepStatus {
+    Valid,          // Depfile exists, parsed cleanly, and every recorded header exists on disk (may be empty if TU has no #include).
+    MissingDepfile, // Depfile does not exist on disk.
+    Invalidated,    // Depfile unreadable or at least one recorded header is missing/deleted on disk.
+};
+
+struct HeaderDepCheck {
+    HeaderDepStatus status = HeaderDepStatus::MissingDepfile;
+    std::vector<std::filesystem::path> headers = {};
+};
+
+// Returns the sibling Makefile depfile path (`<artifact_path>.d`) emitted by `-MMD -MF`.
+[[nodiscard]] std::filesystem::path depfile_path_for(const std::filesystem::path& artifact_path);
+
+// Inspects `depfile_path` and validates every recorded header dependency on disk,
+// excluding `source_file` itself. Returns a 3-state result so callers distinguish
+// a missing depfile from an invalidated (corrupted/deleted-header) depfile.
+[[nodiscard]] HeaderDepCheck inspect_header_deps(const std::filesystem::path& depfile_path,
+                                                 const std::filesystem::path& source_file);
+
 // Collects BMI file paths of all dependencies of a unit (for timestamp checking).
 [[nodiscard]] std::vector<std::filesystem::path>
 collect_input_paths(const std::filesystem::path& source_path, std::span<const std::string> imports,
@@ -79,7 +99,8 @@ collect_input_paths(const std::filesystem::path& source_path, std::span<const st
     std::span<const argo::toolchain::CompileOptions> pkg_opts,
     std::span<const std::uint8_t> pkg_flags_changed, bool exclude_root_binaries, std::size_t jobs,
     const argo::toolchain::Toolchain& toolchain, argo::process::ProcessRunner& runner,
-    argo::build::TimingSink* timings = nullptr, argo::cas::CasStore* cas = nullptr);
+    argo::build::TimingSink* timings = nullptr, argo::cas::CasStore* cas = nullptr,
+    std::string_view timing_id_prefix = {});
 
 [[nodiscard]] std::expected<WorkspaceBuildResult, std::string> compile_workspace_parallel(
     std::span<const ResolvedPackage> pkg_graph, std::span<const PackagePlan> plans,
@@ -88,7 +109,7 @@ collect_input_paths(const std::filesystem::path& source_path, std::span<const st
     const argo::toolchain::CompileOptions& opts, bool flags_changed, bool exclude_root_binaries,
     std::size_t jobs, const argo::toolchain::Toolchain& toolchain,
     argo::process::ProcessRunner& runner, argo::build::TimingSink* timings = nullptr,
-    argo::cas::CasStore* cas = nullptr);
+    argo::cas::CasStore* cas = nullptr, std::string_view timing_id_prefix = {});
 
 // Compiles a package's `.cppm` modules (BMI + `.o`), `.cpp` sources (`.o`),
 // and `.c` C17 sources (`.o`) concurrently using `argo::pool::run_dag_parallel`.
@@ -356,12 +377,6 @@ struct CasRuntimeContext {
     }
 };
 
-[[nodiscard]] std::filesystem::path depfile_path_for(const std::filesystem::path& artifact_path) {
-    auto p = artifact_path;
-    p += ".d";
-    return p;
-}
-
 [[nodiscard]] std::vector<argo::cas::CasDepInput>
 make_cas_dep_bmis(std::span<const argo::toolchain::ModuleMapping> mappings) {
     std::vector<argo::cas::CasDepInput> out;
@@ -370,68 +385,6 @@ make_cas_dep_bmis(std::span<const argo::toolchain::ModuleMapping> mappings) {
         out.push_back(argo::cas::CasDepInput{m.name, m.pcm});
     }
     return out;
-}
-
-enum class HeaderDepStatus {
-    Valid,          // Depfile exists, parsed cleanly, and every recorded header exists on disk (may be empty if TU has no #include).
-    MissingDepfile, // Depfile does not exist on disk.
-    Invalidated,    // Depfile unreadable or at least one recorded header is missing/deleted on disk.
-};
-
-struct HeaderDepCheck {
-    HeaderDepStatus status = HeaderDepStatus::MissingDepfile;
-    std::vector<std::filesystem::path> headers = {};
-};
-
-// Inspects `depfile_path` and validates every recorded header dependency on disk,
-// excluding `source_file` itself. Returns a 3-state result so callers distinguish
-// a missing depfile from an invalidated (corrupted/deleted-header) depfile.
-[[nodiscard]] HeaderDepCheck inspect_header_deps(const std::filesystem::path& depfile_path,
-                                                 const std::filesystem::path& source_file) {
-    std::error_code exist_ec;
-    if (!std::filesystem::exists(depfile_path, exist_ec)) {
-        if (exist_ec) {
-            return HeaderDepCheck{HeaderDepStatus::Invalidated, {}};
-        }
-        return HeaderDepCheck{HeaderDepStatus::MissingDepfile, {}};
-    }
-
-    const auto raw = argo::fs::read_text_file(depfile_path);
-    if (!raw) {
-        return HeaderDepCheck{HeaderDepStatus::Invalidated, {}};
-    }
-
-    const auto parsed = argo::cas::parse_makefile_depfile(*raw);
-    if (parsed.empty()) {
-        const bool has_non_ws = std::ranges::any_of(*raw, [](char ch) {
-            return ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n';
-        });
-        if (has_non_ws && raw->find(':') == std::string::npos) {
-            return HeaderDepCheck{HeaderDepStatus::Invalidated, {}};
-        }
-    }
-
-    std::error_code src_ec;
-    const auto norm_src = std::filesystem::weakly_canonical(source_file, src_ec);
-
-    std::vector<std::filesystem::path> headers;
-    headers.reserve(parsed.size());
-    for (const auto& h : parsed) {
-        std::error_code ec;
-        if (!std::filesystem::is_regular_file(h, ec) || ec) {
-            return HeaderDepCheck{HeaderDepStatus::Invalidated, {}};
-        }
-        const auto norm_h = std::filesystem::weakly_canonical(h, ec);
-        if ((!src_ec && !ec && norm_h == norm_src) || h == source_file) {
-            continue;
-        }
-        headers.push_back(h);
-    }
-
-    std::ranges::sort(headers);
-    const auto dup = std::ranges::unique(headers);
-    headers.erase(dup.begin(), dup.end());
-    return HeaderDepCheck{HeaderDepStatus::Valid, std::move(headers)};
 }
 
 [[nodiscard]] std::expected<void, std::string>
@@ -978,6 +931,60 @@ void append_c_source_tasks(const PackagePlan& plan, const PackageCompileLayout& 
 // Public API implementations
 // ---------------------------------------------------------------------------
 
+std::filesystem::path depfile_path_for(const std::filesystem::path& artifact_path) {
+    auto p = artifact_path;
+    p += ".d";
+    return p;
+}
+
+HeaderDepCheck inspect_header_deps(const std::filesystem::path& depfile_path,
+                                   const std::filesystem::path& source_file) {
+    std::error_code exist_ec;
+    if (!std::filesystem::exists(depfile_path, exist_ec)) {
+        if (exist_ec) {
+            return HeaderDepCheck{HeaderDepStatus::Invalidated, {}};
+        }
+        return HeaderDepCheck{HeaderDepStatus::MissingDepfile, {}};
+    }
+
+    const auto raw = argo::fs::read_text_file(depfile_path);
+    if (!raw) {
+        return HeaderDepCheck{HeaderDepStatus::Invalidated, {}};
+    }
+
+    const auto parsed = argo::cas::parse_makefile_depfile(*raw);
+    if (parsed.empty()) {
+        const bool has_non_ws = std::ranges::any_of(*raw, [](char ch) {
+            return ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n';
+        });
+        if (has_non_ws && raw->find(':') == std::string::npos) {
+            return HeaderDepCheck{HeaderDepStatus::Invalidated, {}};
+        }
+    }
+
+    std::error_code src_ec;
+    const auto norm_src = std::filesystem::weakly_canonical(source_file, src_ec);
+
+    std::vector<std::filesystem::path> headers;
+    headers.reserve(parsed.size());
+    for (const auto& h : parsed) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(h, ec) || ec) {
+            return HeaderDepCheck{HeaderDepStatus::Invalidated, {}};
+        }
+        const auto norm_h = std::filesystem::weakly_canonical(h, ec);
+        if ((!src_ec && !ec && norm_h == norm_src) || h == source_file) {
+            continue;
+        }
+        headers.push_back(h);
+    }
+
+    std::ranges::sort(headers);
+    const auto dup = std::ranges::unique(headers);
+    headers.erase(dup.begin(), dup.end());
+    return HeaderDepCheck{HeaderDepStatus::Valid, std::move(headers)};
+}
+
 std::vector<std::filesystem::path>
 collect_input_paths(const std::filesystem::path& source_path, std::span<const std::string> imports,
                     const std::map<std::string, std::filesystem::path, std::less<>>& pcm_by_mod) {
@@ -1035,7 +1042,8 @@ std::expected<WorkspaceBuildResult, std::string> compile_workspace_parallel(
     std::span<const argo::toolchain::CompileOptions> pkg_opts,
     std::span<const std::uint8_t> pkg_flags_changed, bool exclude_root_binaries, std::size_t jobs,
     const argo::toolchain::Toolchain& toolchain, argo::process::ProcessRunner& runner,
-    argo::build::TimingSink* timings, argo::cas::CasStore* cas) {
+    argo::build::TimingSink* timings, argo::cas::CasStore* cas,
+    std::string_view timing_id_prefix) {
     const std::size_t pkg_count = pkg_graph.size();
     if (pkg_opts.size() != pkg_count || pkg_flags_changed.size() != pkg_count) {
         return std::unexpected(
@@ -1073,7 +1081,7 @@ std::expected<WorkspaceBuildResult, std::string> compile_workspace_parallel(
                                                  &external_mod_imports));
         pkg_mod_to_pcm_tasks[p] = external_mod_to_pcm_task;
 
-        const std::string prefix = std::format("p{}:", p);
+        const std::string prefix = std::format("{}p{}:", timing_id_prefix, p);
         for (std::size_t i = 0; i < plans[p].ordered_modules.size(); ++i) {
             const auto& mod = plans[p].ordered_modules[i];
             const auto& name = mod.module_name;
@@ -1155,7 +1163,7 @@ std::expected<WorkspaceBuildResult, std::string> compile_workspace_parallel(
     for (std::size_t p = 0; p < pkg_count; ++p) {
         const bool is_root = (p + 1 == pkg_count);
         const bool excl_bins = !is_root || exclude_root_binaries;
-        const std::string prefix = std::format("p{}:", p);
+        const std::string prefix = std::format("{}p{}:", timing_id_prefix, p);
         const auto& pkg_name = pkg_graph[p].name;
         const bool p_flags_changed = (pkg_flags_changed[p] != 0);
 
@@ -1266,12 +1274,12 @@ std::expected<WorkspaceBuildResult, std::string> compile_workspace_parallel(
     const argo::toolchain::CompileOptions& opts, bool flags_changed, bool exclude_root_binaries,
     std::size_t jobs, const argo::toolchain::Toolchain& toolchain,
     argo::process::ProcessRunner& runner, argo::build::TimingSink* timings,
-    argo::cas::CasStore* cas) {
+    argo::cas::CasStore* cas, std::string_view timing_id_prefix) {
     std::vector<argo::toolchain::CompileOptions> per_pkg_opts(pkg_graph.size(), opts);
     std::vector<std::uint8_t> per_pkg_flags(pkg_graph.size(), flags_changed ? 1U : 0U);
     return compile_workspace_parallel(pkg_graph, plans, deps_dir, root_pcm_dir, root_obj_dir,
                                       std_pcm, per_pkg_opts, per_pkg_flags, exclude_root_binaries,
-                                      jobs, toolchain, runner, timings, cas);
+                                      jobs, toolchain, runner, timings, cas, timing_id_prefix);
 }
 
 std::expected<CompiledPackage, std::string> compile_package_parallel(

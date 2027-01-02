@@ -4,6 +4,7 @@ import argo.build.fuzz;
 import argo.build.ops;
 import argo.cmd.scaffold;
 import argo.fs;
+import argo.manifest;
 import argo.process;
 import argo.process.posix;
 import argo.toolchain;
@@ -239,6 +240,63 @@ int main() {
             }
             ctx.expect(!ran_fuzzer_exe, "build_only does not execute the fuzzer binary");
         }
+
+        // Issue #4.3: Positional corpus arg in extra_args takes precedence over default in-tree
+        // `fuzz/corpus/<target>` (neither creates nor prepends in-tree corpus dir)
+        {
+            const auto corpus_proj = tmp->path() / "corpus_prec_app";
+            ctx.expect(
+                argo::cmd::new_project(corpus_proj, argo::cmd::ProjectKind::Lib).has_value(),
+                "scaffold corpus_prec_app");
+            ctx.expect(argo::fs::create_directories(corpus_proj / "fuzz").has_value(),
+                       "create fuzz/");
+            ctx.expect(argo::fs::write_text_file(
+                           corpus_proj / "fuzz" / "fuzz_p.cpp",
+                           "import std;\n"
+                           "extern \"C\" int LLVMFuzzerTestOneInput("
+                           "const std::uint8_t*, std::size_t) { return 0; }\n")
+                           .has_value(),
+                       "write fuzz_p.cpp");
+
+            const auto ext_corpus = tmp->path() / "external_corpus_dir";
+            FakeProcessRunner pos_fake;
+            FuzzOptions pos_opts;
+            pos_opts.extra_args = {"-max_len=64", ext_corpus.string()};
+            const auto pos_res =
+                fuzz_project(corpus_proj, "fuzz_p", pos_opts, clang_tc, pos_fake);
+            ctx.expect(pos_res.has_value(), "fuzz_project with positional corpus succeeds");
+            if (pos_res) {
+                ctx.expect_eq(pos_res->corpus_dir.string(), ext_corpus.string(),
+                              "FuzzRunResult::corpus_dir reports user positional corpus");
+                const auto default_in_tree = corpus_proj / "fuzz" / "corpus" / "fuzz_p";
+                ctx.expect(!argo::fs::exists(default_in_tree).value_or(false),
+                           "default in-tree fuzz/corpus/<target> is NOT created");
+
+                const auto& exec_args = pos_fake.recorded.back().args;
+                const bool has_in_tree =
+                    std::ranges::find(exec_args, default_in_tree.string()) != exec_args.end();
+                ctx.expect(!has_in_tree,
+                           "default in-tree corpus dir is NOT prepended to fuzzer argv");
+                ctx.expect_eq(count_flag(exec_args, ext_corpus.string()), std::size_t{1},
+                              "user positional corpus appears exactly once in fuzzer argv");
+            }
+
+            // When extra_args has only `-flag` args (no positional corpus), default in-tree dir IS
+            // created and prepended
+            FakeProcessRunner flag_only_fake;
+            FuzzOptions flag_only_opts;
+            flag_only_opts.extra_args = {"-max_len=64"};
+            const auto flag_only_res =
+                fuzz_project(corpus_proj, "fuzz_p", flag_only_opts, clang_tc, flag_only_fake);
+            ctx.expect(flag_only_res.has_value(), "fuzz_project with flag-only extra_args ok");
+            if (flag_only_res) {
+                const auto default_in_tree = corpus_proj / "fuzz" / "corpus" / "fuzz_p";
+                ctx.expect_eq(flag_only_res->corpus_dir.string(), default_in_tree.string(),
+                              "flag-only extra_args still uses default in-tree corpus");
+                ctx.expect(argo::fs::is_directory(default_in_tree).value_or(false),
+                           "flag-only extra_args creates default in-tree corpus dir");
+            }
+        }
     }
 
     // 4. Real Clang 21 end-to-end libFuzzer test
@@ -320,6 +378,168 @@ int main() {
                 ctx.expect(corpus_is_dir.has_value() && *corpus_is_dir, "corpus dir exists");
                 const auto artifact_is_dir = argo::fs::is_directory(res->artifact_dir);
                 ctx.expect(artifact_is_dir.has_value() && *artifact_is_dir, "artifact dir exists");
+            }
+
+            // Issue #8: Fuzz harness emits .o.d depfile + obj/.fingerprint, recompiles on header
+            // edits and flag changes even when library .fingerprint was already updated!
+            {
+                class CountingPosixRunner final : public argo::process::ProcessRunner {
+                  public:
+                    std::mutex mtx;
+                    std::vector<argo::process::CommandSpec> recorded;
+                    argo::process::PosixProcessRunner inner;
+
+                    [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
+                    run(const argo::process::CommandSpec& spec) override {
+                        {
+                            std::scoped_lock lock(mtx);
+                            recorded.push_back(spec);
+                        }
+                        return inner.run(spec);
+                    }
+                };
+
+                const auto fhdr_proj = tmp->path() / "fuzz_hdr_cache_pkg";
+                ctx.expect(argo::fs::create_directories(fhdr_proj / "include").has_value(),
+                           "mkdir fuzz_hdr_cache_pkg/include");
+                ctx.expect(argo::fs::create_directories(fhdr_proj / "src").has_value(),
+                           "mkdir fuzz_hdr_cache_pkg/src");
+                ctx.expect(argo::fs::create_directories(fhdr_proj / "fuzz").has_value(),
+                           "mkdir fuzz_hdr_cache_pkg/fuzz");
+
+                ctx.expect(argo::fs::write_text_file(
+                               fhdr_proj / "Argo.toml",
+                               "[package]\n"
+                               "name = \"fuzz_hdr_cache_pkg\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[build]\n"
+                               "include_dirs = [\"include\"]\n")
+                               .has_value(),
+                           "write fuzz_hdr_cache_pkg Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               fhdr_proj / "src" / "lib.cppm",
+                               "export module fuzz_hdr_cache_pkg;\n"
+                               "export int f_helper() { return 1; }\n")
+                               .has_value(),
+                           "write src/lib.cppm");
+
+                const auto fhdr = fhdr_proj / "include" / "fuzz_cfg.hpp";
+                auto write_fhdr = [&](int val) {
+                    const auto prev = argo::fs::last_write_time(fhdr);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    ctx.expect(argo::fs::write_text_file(
+                                   fhdr, std::format("#pragma once\n#define FUZZ_CFG_VAL {}\n", val))
+                                   .has_value(),
+                               std::format("write fuzz_cfg.hpp = {}", val));
+                    if (prev) {
+                        const auto cur = argo::fs::last_write_time(fhdr);
+                        if (!cur || *cur <= *prev) {
+                            std::error_code ec;
+                            std::filesystem::last_write_time(fhdr, *prev + std::chrono::seconds(2),
+                                                             ec);
+                        }
+                    }
+                };
+                write_fhdr(1);
+
+                ctx.expect(argo::fs::write_text_file(
+                               fhdr_proj / "fuzz" / "fuzz_hdr.cpp",
+                               "#include \"fuzz_cfg.hpp\"\n"
+                               "import std;\n"
+                               "import fuzz_hdr_cache_pkg;\n"
+                               "extern \"C\" int LLVMFuzzerTestOneInput("
+                               "const std::uint8_t*, std::size_t) {\n"
+                               "    volatile int x = FUZZ_CFG_VAL + f_helper();\n"
+                               "    (void)x;\n"
+                               "    return 0;\n"
+                               "}\n")
+                               .has_value(),
+                           "write fuzz/fuzz_hdr.cpp");
+
+                auto count_fuzz_hdr_compiles = [](const std::vector<argo::process::CommandSpec>& cmds) {
+                    std::size_t n = 0;
+                    for (const auto& c : cmds) {
+                        for (const auto& a : c.args) {
+                            if (a.ends_with("fuzz_hdr.cpp")) {
+                                ++n;
+                                break;
+                            }
+                        }
+                    }
+                    return n;
+                };
+
+                FuzzOptions bo;
+                bo.build_only = true;
+
+                // Run 1: initial build emits .o.d and obj/.fingerprint
+                CountingPosixRunner r1;
+                const auto res1 = fuzz_project(fhdr_proj, "fuzz_hdr", bo, real_tc, r1, 2);
+                ctx.expect(res1.has_value(), "fuzz_hdr initial build succeeds");
+                ctx.expect_eq(count_fuzz_hdr_compiles(r1.recorded), std::size_t{1},
+                              "initial fuzz build compiles fuzz_hdr.cpp once");
+                const auto fuzz_obj_dir = fhdr_proj / "target" / "fuzz" / "fuzz" /
+                                          "fuzz_hdr_cache_pkg" / "obj";
+                ctx.expect(argo::fs::exists(fuzz_obj_dir / "fuzz_hdr.o.d").value_or(false),
+                           "fuzz harness emitted fuzz_hdr.o.d depfile");
+                ctx.expect(argo::fs::exists(fuzz_obj_dir / ".fingerprint").value_or(false),
+                           "fuzz harness persisted obj/.fingerprint");
+
+                // Run 2: immediate repeat build compiles 0 times
+                CountingPosixRunner r2;
+                const auto res2 = fuzz_project(fhdr_proj, "fuzz_hdr", bo, real_tc, r2, 2);
+                ctx.expect(res2.has_value(), "fuzz_hdr no-op repeat succeeds");
+                ctx.expect_eq(count_fuzz_hdr_compiles(r2.recorded), std::size_t{0},
+                              "no-op repeat does not recompile fuzz_hdr.cpp");
+
+                // Run 3: edit ONLY include/fuzz_cfg.hpp -> MUST recompile fuzz_hdr.cpp!
+                write_fhdr(2);
+                CountingPosixRunner r3;
+                const auto res3 = fuzz_project(fhdr_proj, "fuzz_hdr", bo, real_tc, r3, 2);
+                ctx.expect(res3.has_value(), "fuzz_hdr rebuild after header edit succeeds");
+                ctx.expect_eq(count_fuzz_hdr_compiles(r3.recorded), std::size_t{1},
+                              "header edit forces recompilation of fuzz_hdr.cpp");
+
+                // Run 4: switch [build] flags, update library `.fingerprint` first via
+                // `build_project_artifacts`, then verify `fuzz_project` STILL recompiles
+                // `fuzz_hdr.cpp` via `fuzz/.../obj/.fingerprint`!
+                ctx.expect(argo::fs::write_text_file(
+                               fhdr_proj / "Argo.toml",
+                               "[package]\n"
+                               "name = \"fuzz_hdr_cache_pkg\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[build]\n"
+                               "include_dirs = [\"include\"]\n"
+                               "flags = [\"-DFUZZ_FLAG_SWITCH=1\"]\n")
+                               .has_value(),
+                           "update fuzz_hdr_cache_pkg flags");
+
+                const auto updated_manifest = argo::manifest::load_manifest(fhdr_proj);
+                ctx.expect(updated_manifest.has_value(), "reload updated manifest");
+                if (updated_manifest) {
+                    const auto base_opts = argo::build::resolve_compile_options(
+                        *updated_manifest, BuildProfile::Debug, fhdr_proj);
+                    argo::build::BuildExecOptions pre_exec;
+                    pre_exec.include_binaries = false;
+                    pre_exec.build_archive_targets = false;
+                    pre_exec.profile_subdir_override = "fuzz";
+                    pre_exec.sync_compdb = false;
+                    pre_exec.compile_opts_override =
+                        build_fuzz_compile_options(base_opts, real_tc.stdlib_name());
+                    const auto pre_lib = argo::build::build_project_artifacts(
+                        fhdr_proj, BuildProfile::Debug, real_tc, real_runner, 2, pre_exec);
+                    ctx.expect(pre_lib.has_value(),
+                               "pre-fuzz library build updates library .fingerprint");
+                }
+
+                CountingPosixRunner r4;
+                const auto res4 = fuzz_project(fhdr_proj, "fuzz_hdr", bo, real_tc, r4, 2);
+                ctx.expect(res4.has_value(), "fuzz_hdr rebuild after flag switch succeeds");
+                ctx.expect_eq(count_fuzz_hdr_compiles(r4.recorded), std::size_t{1},
+                              "flag switch recompiles fuzz_hdr.cpp even when lib .fingerprint was "
+                              "already updated");
             }
         }
     }

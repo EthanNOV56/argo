@@ -21,6 +21,12 @@ export namespace argo::process {
 // Quotes every argument with `shell_quote` and joins them with single spaces.
 [[nodiscard]] std::string join_shell_command(std::span<const std::string> args);
 
+// Parses a Linux-style CPU affinity list (e.g. "0", "0,2", "0-3", "0,2-5,7")
+// into a sorted, deduplicated vector of non-negative CPU indices.
+// Rejects empty or malformed specifications (e.g. "", "abc", "3-1", "-1").
+[[nodiscard]] std::expected<std::vector<int>, std::string>
+parse_cpu_list(std::string_view spec);
+
 struct CommandSpec {
     std::vector<std::string> args;
     std::optional<std::filesystem::path> working_dir;
@@ -35,6 +41,10 @@ struct CommandSpec {
     // (and populate `ProcessResult::output` as `stdout_output + stderr_output`
     // for backward compatibility).
     bool capture_stderr_separately = false;
+    // Optional Linux-style CPU affinity list (e.g. "0", "0,2", "0-3").
+    // When set, `PosixProcessRunner` pins the spawned child process to the
+    // requested CPU(s) on Linux via `sched_setaffinity`.
+    std::optional<std::string> cpu_affinity = std::nullopt;
 };
 
 struct ProcessResult {
@@ -101,6 +111,93 @@ std::string shell_quote(std::string_view arg) {
 std::string join_shell_command(std::span<const std::string> args) {
     return args | std::views::transform(shell_quote) | std::views::join_with(' ') |
            std::ranges::to<std::string>();
+}
+
+std::expected<std::vector<int>, std::string> parse_cpu_list(std::string_view spec) {
+    if (spec.empty()) {
+        return std::unexpected("CPU affinity list cannot be empty");
+    }
+
+    auto parse_nonneg_int = [](std::string_view tok) -> std::expected<int, std::string> {
+        if (tok.empty()) {
+            return std::unexpected("empty CPU index");
+        }
+        for (const char c : tok) {
+            if (c < '0' || c > '9') {
+                return std::unexpected(
+                    std::format("invalid CPU index '{}' (expected non-negative integer)", tok));
+            }
+        }
+        int val = 0;
+        const char* const begin = tok.data();
+        const char* const end = tok.data() + tok.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, val);
+        if (ec != std::errc{} || ptr != end || val < 0) {
+            return std::unexpected(std::format("CPU index '{}' is out of range", tok));
+        }
+        return val;
+    };
+
+    std::vector<int> cpus;
+    std::size_t pos = 0;
+    while (true) {
+        const std::size_t comma = spec.find(',', pos);
+        const std::string_view item =
+            (comma == std::string_view::npos) ? spec.substr(pos) : spec.substr(pos, comma - pos);
+        if (item.empty()) {
+            return std::unexpected(
+                std::format("invalid CPU affinity list '{}': empty entry", spec));
+        }
+
+        const std::size_t dash = item.find('-');
+        if (dash == std::string_view::npos) {
+            auto cpu = parse_nonneg_int(item);
+            if (!cpu) {
+                return std::unexpected(
+                    std::format("invalid CPU affinity list '{}': {}", spec, cpu.error()));
+            }
+            cpus.push_back(*cpu);
+        } else {
+            if (item.find('-', dash + 1) != std::string_view::npos) {
+                return std::unexpected(
+                    std::format("invalid CPU range '{}' in '{}'", item, spec));
+            }
+            const std::string_view lhs = item.substr(0, dash);
+            const std::string_view rhs = item.substr(dash + 1);
+            auto lo = parse_nonneg_int(lhs);
+            if (!lo) {
+                return std::unexpected(
+                    std::format("invalid CPU range '{}' in '{}': {}", item, spec, lo.error()));
+            }
+            auto hi = parse_nonneg_int(rhs);
+            if (!hi) {
+                return std::unexpected(
+                    std::format("invalid CPU range '{}' in '{}': {}", item, spec, hi.error()));
+            }
+            if (*lo > *hi) {
+                return std::unexpected(
+                    std::format("invalid CPU range '{}' in '{}': start > end", item, spec));
+            }
+            constexpr int kMaxCpuRangeSpan = 65536;
+            if ((*hi - *lo) > kMaxCpuRangeSpan) {
+                return std::unexpected(
+                    std::format("CPU range '{}' in '{}' exceeds maximum span", item, spec));
+            }
+            for (int c = *lo; c <= *hi; ++c) {
+                cpus.push_back(c);
+            }
+        }
+
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+
+    std::ranges::sort(cpus);
+    const auto dup = std::ranges::unique(cpus);
+    cpus.erase(dup.begin(), dup.end());
+    return cpus;
 }
 
 std::expected<ProcessResult, std::string> StdSystemRunner::run(const CommandSpec& spec) {

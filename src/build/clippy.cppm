@@ -7,8 +7,8 @@ import argo.process;
 
 // ---------------------------------------------------------------------------
 // Public API (exported from `argo.build.clippy`)
-// Parallel static analysis via `clang-tidy-21` / `clang-tidy` using an
-// up-to-date `compile_commands.json` database.
+// Parallel static analysis via `clang-tidy` using an up-to-date
+// `compile_commands.json` database.
 // ---------------------------------------------------------------------------
 
 export namespace argo::build {
@@ -37,11 +37,14 @@ struct ClippySummary {
 
 // Collects C++ translation units to lint under `project_dir`:
 // - Always includes `src/` (`.cppm`, `.cpp`).
-// - When `all_targets == true`, also includes `tests/`, `benches/`, and `examples/`.
+// - When `all_targets == true`, also includes `tests/`, `benches/`, `examples/`,
+//   and direct `.cpp` harnesses under `fuzz/` (non-recursive, ignoring
+//   `fuzz/corpus/` and `fuzz/artifacts/`).
 [[nodiscard]] std::expected<std::vector<std::filesystem::path>, std::string>
 collect_clippy_files(const std::filesystem::path& project_dir, bool all_targets = false);
 
-// Probes `clang-tidy-21` then `clang-tidy` through `runner`.
+// Probes `clang-tidy-22`, `clang-tidy-21`, `clang-tidy-20`, `clang-tidy-19`,
+// then `clang-tidy` through `runner`.
 [[nodiscard]] std::expected<std::string, std::string>
 discover_clang_tidy(argo::process::ProcessRunner& runner);
 
@@ -124,6 +127,33 @@ collect_clippy_files(const std::filesystem::path& project_dir, bool all_targets)
             files->insert(files->end(), std::make_move_iterator(extra->begin()),
                           std::make_move_iterator(extra->end()));
         }
+
+        // Non-recursive scan of `fuzz/` for direct `.cpp` harnesses, ignoring
+        // `fuzz/corpus/` and `fuzz/artifacts/` subdirectories (matching
+        // `discover_fuzz_targets`).
+        const auto fuzz_dir = project_dir / "fuzz";
+        const auto is_fuzz_dir = argo::fs::is_directory(fuzz_dir);
+        if (!is_fuzz_dir) {
+            return std::unexpected(is_fuzz_dir.error());
+        }
+        if (*is_fuzz_dir) {
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(fuzz_dir, ec), end; it != end && !ec;
+                 it.increment(ec)) {
+                std::error_code entry_ec;
+                if (!it->is_regular_file(entry_ec) || entry_ec) {
+                    continue;
+                }
+                const auto& entry_path = it->path();
+                if (entry_path.extension() == ".cpp") {
+                    files->push_back(entry_path);
+                }
+            }
+            if (ec) {
+                return std::unexpected(std::format("failed to scan fuzz directory '{}': {}",
+                                                   fuzz_dir.string(), ec.message()));
+            }
+        }
     }
 
     std::ranges::sort(*files);
@@ -133,7 +163,9 @@ collect_clippy_files(const std::filesystem::path& project_dir, bool all_targets)
 }
 
 std::expected<std::string, std::string> discover_clang_tidy(argo::process::ProcessRunner& runner) {
-    constexpr std::array<std::string_view, 2> kCandidates = {"clang-tidy-21", "clang-tidy"};
+    constexpr std::array<std::string_view, 5> kCandidates = {
+        "clang-tidy-22", "clang-tidy-21", "clang-tidy-20", "clang-tidy-19", "clang-tidy",
+    };
     for (const std::string_view candidate : kCandidates) {
         argo::process::CommandSpec probe;
         probe.args = {std::string(candidate), "--version"};
@@ -143,8 +175,9 @@ std::expected<std::string, std::string> discover_clang_tidy(argo::process::Proce
             return std::string(candidate);
         }
     }
-    return std::unexpected("clang-tidy not found (tried 'clang-tidy-21' and 'clang-tidy'); "
-                           "install clang-tidy to use 'argo clippy'");
+    return std::unexpected(
+        "clang-tidy not found (tried 'clang-tidy-22', 'clang-tidy-21', 'clang-tidy-20', "
+        "'clang-tidy-19', and 'clang-tidy'); install clang-tidy to use 'argo clippy'");
 }
 
 std::expected<ClippySummary, std::string>

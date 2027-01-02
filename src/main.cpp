@@ -461,7 +461,15 @@ struct Dispatcher {
         return 0;
     }
 
-    [[nodiscard]] Result<int> operator()(const argo::cli::HelpCommand&) const {
+    [[nodiscard]] Result<int> operator()(const argo::cli::HelpCommand& cmd) const {
+        if (cmd.subcommand.has_value()) {
+            const auto text = argo::cli::usage_text_for(*cmd.subcommand);
+            if (!text) {
+                return std::unexpected(text.error());
+            }
+            std::print("{}", *text);
+            return 0;
+        }
         std::print("{}", argo::cli::usage_text());
         return 0;
     }
@@ -522,12 +530,23 @@ struct Dispatcher {
             return std::unexpected(lk.error());
         }
 
+        std::optional<argo::build::TimingSink> shared_timings;
+        if (cmd.timings) {
+            shared_timings.emplace();
+        }
+        std::size_t total_cas_hits = 0;
+        std::size_t total_cas_misses = 0;
+
         for (const auto* member : *members) {
             auto exec = make_exec_options(*ws, *cfg, tc_name);
             exec.include_binaries = true;
             exec.build_examples = cmd.examples || cmd.all_targets || cmd.example.has_value();
             exec.example_filter = cmd.example.value_or("");
             exec.emit_timings = cmd.timings;
+            if (shared_timings) {
+                exec.external_timings_sink = &*shared_timings;
+                exec.timing_id_prefix = member->name + ":";
+            }
             exec.sync_compdb = !ws->is_workspace;
 
             reporter.status("Compiling", std::format("{} v{} ({})", member->name,
@@ -547,9 +566,8 @@ struct Dispatcher {
             if (built->cdylib_path) {
                 reporter.status("Linking", built->cdylib_path->string());
             }
-            if (built->timings_html_path) {
-                reporter.status("Timings", built->timings_html_path->string());
-            }
+            total_cas_hits += built->cas_hits;
+            total_cas_misses += built->cas_misses;
             if (built->cas_hits > 0 || built->cas_misses > 0) {
                 reporter.status("CAS", std::format("{} hit(s), {} miss(es)", built->cas_hits,
                                                    built->cas_misses));
@@ -557,6 +575,22 @@ struct Dispatcher {
             if (cmd.tests || cmd.all_targets) {
                 reporter.detail("test targets checked via build");
             }
+        }
+        if (shared_timings) {
+            const argo::build::TimingMetadata meta{
+                .profile = std::string(argo::build::profile_dir_name(cmd.profile)),
+                .toolchain = tc_name,
+                .jobs = jobs,
+                .generated_at = {},
+                .cas_hits = total_cas_hits,
+                .cas_misses = total_cas_misses,
+            };
+            const auto written = argo::build::write_timings_artifacts(
+                ws->root_dir / "target" / "argo-timings", shared_timings->snapshot(), meta);
+            if (!written) {
+                return std::unexpected(written.error());
+            }
+            reporter.status("Timings", written->html_path.string());
         }
         sync_workspace_compdb_if_present(*ws, *cfg, **tc, tc_name, cmd.profile, jobs);
 
@@ -686,7 +720,8 @@ struct Dispatcher {
         int total_failed = 0;
         for (const auto* member : *members) {
             const auto summary = argo::build::test_project(member->root_dir, cmd.profile,
-                                                           cmd.filter, **tc, runner, jobs, exec);
+                                                           cmd.filter, **tc, runner, jobs, exec,
+                                                           cmd.test_args);
             if (!summary) {
                 return std::unexpected(summary.error());
             }
@@ -732,19 +767,30 @@ struct Dispatcher {
         }
         auto exec = make_exec_options(*ws, *cfg, tc_name);
         exec.sync_compdb = !ws->is_workspace;
+        const argo::build::BenchOptions bopts{
+            .pin_cpus = cmd.pin_cpus,
+            .repeat = cmd.repeat,
+        };
 
         int total_passed = 0;
         int total_failed = 0;
         for (const auto* member : *members) {
             reporter.status("Benchmarking", member->name);
             const auto summary = argo::build::bench_project(
-                member->root_dir, cmd.filter, cmd.bench_args, **tc, runner, jobs, exec);
+                member->root_dir, cmd.filter, cmd.bench_args, **tc, runner, jobs, exec, bopts);
             if (!summary) {
                 return std::unexpected(summary.error());
             }
             for (const auto& br : summary->results) {
-                std::println("     Bench `{}` ... {} ({:.3f}s)", br.name,
-                             br.passed ? "ok" : "FAILED", br.elapsed_seconds);
+                if (cmd.repeat > 1 && br.run_seconds.size() > 1) {
+                    std::println(
+                        "     Bench `{}` ... {} (median {:.3f}s; min {:.3f}s, max {:.3f}s, N={})",
+                        br.name, br.passed ? "ok" : "FAILED", br.median_seconds, br.min_seconds,
+                        br.max_seconds, br.run_seconds.size());
+                } else {
+                    std::println("     Bench `{}` ... {} ({:.3f}s)", br.name,
+                                 br.passed ? "ok" : "FAILED", br.elapsed_seconds);
+                }
             }
             total_passed += summary->passed;
             total_failed += summary->failed;
@@ -870,6 +916,9 @@ struct Dispatcher {
             return std::unexpected(tc.error());
         }
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
+        if (auto lk = sync_workspace_lockfile(*ws, *cfg, /*include_dev=*/cmd.all_targets); !lk) {
+            return std::unexpected(lk.error());
+        }
         auto exec = make_exec_options(*ws, *cfg, tc_name);
         if (cmd.all_targets) {
             exec.include_dev = true;
@@ -1732,6 +1781,7 @@ struct Dispatcher {
                           : cmd.tsan_only ? argo::build::IrimMode::Tsan
                                           : argo::build::IrimMode::Both;
 
+        int total_passed = 0;
         int total_failed = 0;
         for (const auto* member : *members) {
             const auto base_opts = argo::build::resolve_compile_options(
@@ -1756,9 +1806,12 @@ struct Dispatcher {
                     std::println("     [{}] `{}` ... {}", pass.name, r.name,
                                  r.passed ? "ok" : "FAILED");
                 }
+                total_passed += summary->passed;
                 total_failed += summary->failed;
             }
         }
+        std::println("irim result: {}. {} passed; {} failed", total_failed == 0 ? "ok" : "FAILED",
+                     total_passed, total_failed);
         return total_failed == 0 ? 0 : 1;
     }
 
@@ -1954,7 +2007,7 @@ struct Dispatcher {
                 return (*this)(argo::cli::CheckCommand{cmd.profile, cmd.jobs});
             }
             if (cmd.subaction == "test") {
-                return (*this)(argo::cli::TestCommand{cmd.profile, cmd.jobs, {}});
+                return (*this)(argo::cli::TestCommand{cmd.profile, cmd.jobs, {}, {}});
             }
             if (cmd.subaction == "build") {
                 argo::cli::BuildCommand bc;
@@ -2095,17 +2148,136 @@ struct Dispatcher {
                 }
             }
             if (total == 0) {
+                if (ws->is_workspace && !global.workspace && global.packages.empty()) {
+                    std::vector<std::pair<std::string, std::vector<std::string>>> other_targets;
+                    for (const auto& ws_member : ws->members) {
+                        const auto targets = argo::build::discover_fuzz_targets(ws_member.root_dir);
+                        if (!targets) {
+                            return std::unexpected(targets.error());
+                        }
+                        if (!targets->empty()) {
+                            std::vector<std::string> names;
+                            names.reserve(targets->size());
+                            for (const auto& t : *targets) {
+                                names.push_back(t.name);
+                            }
+                            other_targets.emplace_back(ws_member.name, std::move(names));
+                        }
+                    }
+                    if (!other_targets.empty()) {
+                        std::println(
+                            "(no fuzz targets found in the selected package; other workspace "
+                            "members have fuzz targets:)");
+                        for (const auto& [pkg_name, names] : other_targets) {
+                            for (const auto& tname : names) {
+                                std::println("  {}: {}", pkg_name, tname);
+                            }
+                        }
+                        std::println(
+                            "hint: pass '--workspace' or '-p <pkg>' (e.g. '-p {}') to list or run "
+                            "them",
+                            other_targets.front().first);
+                        return 0;
+                    }
+                }
                 std::println("(no fuzz targets found under fuzz/)");
             }
             return 0;
         }
 
-        if (members->size() != 1) {
-            return std::unexpected(
-                "multiple workspace members selected; pass '-p <pkg>' to choose one for 'argo "
-                "fuzz'");
+        const argo::build::WorkspaceMember* member = nullptr;
+        if (members->size() == 1) {
+            member = members->front();
+        } else {
+            std::vector<std::pair<const argo::build::WorkspaceMember*,
+                                  std::vector<argo::build::FuzzTarget>>>
+                members_with_targets;
+            for (const auto* m : *members) {
+                auto targets = argo::build::discover_fuzz_targets(m->root_dir);
+                if (!targets) {
+                    return std::unexpected(targets.error());
+                }
+                if (!targets->empty()) {
+                    members_with_targets.emplace_back(m, std::move(*targets));
+                }
+            }
+
+            if (!cmd.target.empty()) {
+                std::vector<const argo::build::WorkspaceMember*> owners;
+                for (const auto& [m, targets] : members_with_targets) {
+                    for (const auto& t : targets) {
+                        if (t.name == cmd.target) {
+                            owners.push_back(m);
+                            break;
+                        }
+                    }
+                }
+                if (owners.empty()) {
+                    if (members_with_targets.empty()) {
+                        return std::unexpected(std::format(
+                            "fuzz target '{}' not found (no fuzz targets exist in the selected "
+                            "workspace members)",
+                            cmd.target));
+                    }
+                    std::string avail;
+                    for (const auto& [m, targets] : members_with_targets) {
+                        for (const auto& t : targets) {
+                            if (!avail.empty()) {
+                                avail += ", ";
+                            }
+                            avail += std::format("{}:{}", m->name, t.name);
+                        }
+                    }
+                    return std::unexpected(std::format(
+                        "fuzz target '{}' not found in any selected workspace member "
+                        "(available: {})",
+                        cmd.target, avail));
+                }
+                if (owners.size() > 1) {
+                    std::string pkg_list;
+                    for (std::size_t i = 0; i < owners.size(); ++i) {
+                        if (i > 0) {
+                            pkg_list += ", ";
+                        }
+                        pkg_list += owners[i]->name;
+                    }
+                    return std::unexpected(std::format(
+                        "fuzz target '{}' exists in multiple workspace members ({}); pass "
+                        "'-p <pkg>' to disambiguate",
+                        cmd.target, pkg_list));
+                }
+                member = owners.front();
+            } else {
+                if (members_with_targets.empty()) {
+                    return std::unexpected(
+                        "no fuzz targets found in any selected workspace member; create a "
+                        "libFuzzer harness at <pkg>/fuzz/<name>.cpp");
+                }
+                if (members_with_targets.size() > 1) {
+                    std::string cand;
+                    for (std::size_t i = 0; i < members_with_targets.size(); ++i) {
+                        if (i > 0) {
+                            cand += ", ";
+                        }
+                        const auto& [m, targets] = members_with_targets[i];
+                        cand += m->name;
+                        cand += " (";
+                        for (std::size_t j = 0; j < targets.size(); ++j) {
+                            if (j > 0) {
+                                cand += ", ";
+                            }
+                            cand += targets[j].name;
+                        }
+                        cand += ")";
+                    }
+                    return std::unexpected(std::format(
+                        "multiple workspace members contain fuzz targets: {}; specify a target "
+                        "name or pass '-p <pkg>'",
+                        cand));
+                }
+                member = members_with_targets.front().first;
+            }
         }
-        const auto* member = members->front();
 
         const auto cfg = load_config(ws->root_dir);
         if (!cfg) {

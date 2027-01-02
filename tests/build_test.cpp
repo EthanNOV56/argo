@@ -288,6 +288,152 @@ int main() {
                 ctx.expect_eq(rel_opts.link_flags[1], std::string("-Wl,--gc-sections"),
                               "release link_flags[1]");
             }
+            ctx.expect(std::ranges::find(rel_opts.defines, "NDEBUG") != rel_opts.defines.end(),
+                       "resolve_compile_options(Release) defines NDEBUG by default");
+            ctx.expect(std::ranges::find(dev_opts.defines, "NDEBUG") == dev_opts.defines.end(),
+                       "resolve_compile_options(Debug) does not define NDEBUG");
+
+            // Issue #7.1: `-UNDEBUG` in [profile.release].flags or [build].flags opts out of NDEBUG
+            argo::manifest::Manifest undef_prof = m;
+            undef_prof.release_profile.flags.push_back("-UNDEBUG");
+            const auto rel_undef_prof =
+                argo::build::resolve_compile_options(undef_prof, BuildProfile::Release, proj_dir);
+            ctx.expect(std::ranges::find(rel_undef_prof.defines, "NDEBUG") ==
+                           rel_undef_prof.defines.end(),
+                       "resolve_compile_options removes NDEBUG when [profile.release].flags has "
+                       "-UNDEBUG");
+
+            argo::manifest::Manifest undef_build = m;
+            undef_build.build.flags.push_back("-UNDEBUG");
+            const auto rel_undef_build =
+                argo::build::resolve_compile_options(undef_build, BuildProfile::Release, proj_dir);
+            ctx.expect(std::ranges::find(rel_undef_build.defines, "NDEBUG") ==
+                           rel_undef_build.defines.end(),
+                       "resolve_compile_options removes NDEBUG when [build].flags has -UNDEBUG");
+        }
+
+        // Issue #2: Shared external TimingSink across multiple builds preserves unique event IDs
+        // and does not overwrite per-member argo-timing.html
+        {
+            const auto t_proj_a = tmp->path() / "timing_a";
+            const auto t_proj_b = tmp->path() / "timing_b";
+            ctx.expect(argo::cmd::new_project(t_proj_a, argo::cmd::ProjectKind::Lib).has_value(),
+                       "scaffold timing_a");
+            ctx.expect(argo::cmd::new_project(t_proj_b, argo::cmd::ProjectKind::Bin).has_value(),
+                       "scaffold timing_b");
+
+            argo::build::TimingSink shared_sink;
+            FakeProcessRunner t_fake;
+
+            argo::build::BuildExecOptions exec_a;
+            exec_a.emit_timings = true;
+            exec_a.external_timings_sink = &shared_sink;
+            exec_a.timing_id_prefix = "timing_a:";
+            const auto res_a = argo::build::build_project(t_proj_a, BuildProfile::Debug, fake_tc,
+                                                          t_fake, 2, exec_a);
+            ctx.expect(res_a.has_value(), "timing_a build succeeds");
+            if (res_a) {
+                ctx.expect(!res_a->timings_html_path.has_value(),
+                           "external_timings_sink suppresses per-member HTML emission (a)");
+            }
+
+            argo::build::BuildExecOptions exec_b;
+            exec_b.emit_timings = true;
+            exec_b.external_timings_sink = &shared_sink;
+            exec_b.timing_id_prefix = "timing_b:";
+            const auto res_b = argo::build::build_project(t_proj_b, BuildProfile::Debug, fake_tc,
+                                                          t_fake, 2, exec_b);
+            ctx.expect(res_b.has_value(), "timing_b build succeeds");
+            if (res_b) {
+                ctx.expect(!res_b->timings_html_path.has_value(),
+                           "external_timings_sink suppresses per-member HTML emission (b)");
+            }
+
+            const auto events = shared_sink.snapshot();
+            std::set<std::string> ids;
+            bool saw_a_std = false;
+            bool saw_b_std = false;
+            bool saw_a_unit = false;
+            bool saw_b_unit = false;
+            bool any_dup = false;
+            for (const auto& ev : events) {
+                if (!ids.insert(ev.id).second) {
+                    any_dup = true;
+                }
+                if (ev.id == "timing_a:std") {
+                    saw_a_std = true;
+                }
+                if (ev.id == "timing_b:std") {
+                    saw_b_std = true;
+                }
+                if (ev.id.starts_with("timing_a:p0:")) {
+                    saw_a_unit = true;
+                }
+                if (ev.id.starts_with("timing_b:p0:")) {
+                    saw_b_unit = true;
+                }
+            }
+            ctx.expect(!any_dup, "shared TimingSink has zero duplicate event IDs across members");
+            ctx.expect(saw_a_std && saw_b_std, "shared TimingSink prefixes std events per member");
+            ctx.expect(saw_a_unit && saw_b_unit,
+                       "shared TimingSink records prefixed compile events from both members");
+            ctx.expect(!argo::fs::exists(t_proj_a / "target" / "argo-timings" / "argo-timing.html")
+                            .value_or(false),
+                       "external_timings_sink does not write per-member argo-timing.html");
+        }
+
+        // Issue #6.2: generate_compdb includes direct fuzz/*.cpp while ignoring fuzz/corpus &
+        // artifacts, AND ensures BMIs without spawning a redundant `-fsyntax-only` pass on src/*.cpp
+        {
+            const auto fcomp_proj = tmp->path() / "compdb_fuzz_proj";
+            ctx.expect(argo::cmd::new_project(fcomp_proj, argo::cmd::ProjectKind::Lib).has_value(),
+                       "scaffold compdb_fuzz_proj");
+            ctx.expect(argo::fs::write_text_file(fcomp_proj / "src" / "helper.cpp",
+                                                 "int helper_val() { return 42; }\n")
+                           .has_value(),
+                       "write src/helper.cpp");
+            ctx.expect(argo::fs::create_directories(fcomp_proj / "fuzz" / "corpus").has_value(),
+                       "mkdir fuzz/corpus");
+            ctx.expect(argo::fs::create_directories(fcomp_proj / "fuzz" / "artifacts").has_value(),
+                       "mkdir fuzz/artifacts");
+            ctx.expect(argo::fs::write_text_file(fcomp_proj / "fuzz" / "fuzz_target.cpp",
+                                                 "int main() { return 0; }\n")
+                           .has_value(),
+                       "write fuzz/fuzz_target.cpp");
+            ctx.expect(argo::fs::write_text_file(fcomp_proj / "fuzz" / "corpus" / "seed.cpp",
+                                                 "int x = 0;\n")
+                           .has_value(),
+                       "write fuzz/corpus/seed.cpp");
+            ctx.expect(argo::fs::write_text_file(fcomp_proj / "fuzz" / "artifacts" / "crash.cpp",
+                                                 "int y = 0;\n")
+                           .has_value(),
+                       "write fuzz/artifacts/crash.cpp");
+
+            FakeProcessRunner fc_fake;
+            const auto out_db = fcomp_proj / "compile_commands.json";
+            const auto gen = argo::build::generate_compdb(fcomp_proj, BuildProfile::Debug, out_db,
+                                                          fake_tc, fc_fake, 2);
+            ctx.expect(gen.has_value(), "generate_compdb succeeds with fuzz targets");
+            bool saw_syntax_only = false;
+            for (const auto& cmd : fc_fake.recorded) {
+                if (std::ranges::find(cmd.args, "-fsyntax-only") != cmd.args.end()) {
+                    saw_syntax_only = true;
+                }
+            }
+            ctx.expect(!saw_syntax_only,
+                       "generate_compdb spawns 0 -fsyntax-only commands on src/*.cpp");
+            if (gen) {
+                const auto txt = argo::fs::read_text_file(*gen);
+                ctx.expect(txt.has_value(), "compdb readable");
+                if (txt) {
+                    ctx.expect(txt->contains("fuzz/fuzz_target.cpp"),
+                               "compdb contains direct fuzz/fuzz_target.cpp");
+                    ctx.expect(!txt->contains("fuzz/corpus/seed.cpp"),
+                               "compdb ignores fuzz/corpus/seed.cpp");
+                    ctx.expect(!txt->contains("fuzz/artifacts/crash.cpp"),
+                               "compdb ignores fuzz/artifacts/crash.cpp");
+                }
+            }
         }
     }
 
@@ -1208,6 +1354,210 @@ int main() {
                     ctx.expect(!on_clean_deleted.has_value(),
                                "CAS ON post-clean build fails when config.h is deleted");
                 }
+            }
+
+            // 11. Issue #3: `argo irim` incremental repeat runs compile ZERO unchanged files
+            //     across a multi-member workspace (staticlib + cdylib + bin) AND skip redundant
+            //     standalone `ar rcs` when `build_archive_targets == false`!
+            {
+                class CountingPosixRunner final : public argo::process::ProcessRunner {
+                  public:
+                    std::mutex mtx;
+                    std::vector<argo::process::CommandSpec> recorded;
+                    argo::process::PosixProcessRunner inner;
+
+                    [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
+                    run(const argo::process::CommandSpec& spec) override {
+                        {
+                            std::scoped_lock lock(mtx);
+                            recorded.push_back(spec);
+                        }
+                        return inner.run(spec);
+                    }
+                };
+
+                const auto irim_ws = tmp->path() / "irim_inc_ws";
+                const auto lib_dir = irim_ws / "crates" / "my-lib";
+                const auto ffi_dir = irim_ws / "crates" / "my-ffi";
+                const auto app_dir = irim_ws / "crates" / "my-app";
+
+                ctx.expect(argo::fs::create_directories(lib_dir / "src").has_value(),
+                           "mkdir my-lib/src");
+                ctx.expect(argo::fs::create_directories(lib_dir / "tests").has_value(),
+                           "mkdir my-lib/tests");
+                ctx.expect(argo::fs::create_directories(ffi_dir / "src").has_value(),
+                           "mkdir my-ffi/src");
+                ctx.expect(argo::fs::create_directories(ffi_dir / "tests").has_value(),
+                           "mkdir my-ffi/tests");
+                ctx.expect(argo::fs::create_directories(app_dir / "src").has_value(),
+                           "mkdir my-app/src");
+                ctx.expect(argo::fs::create_directories(app_dir / "tests").has_value(),
+                           "mkdir my-app/tests");
+
+                ctx.expect(argo::fs::write_text_file(
+                               irim_ws / "Argo.toml",
+                               "[workspace]\n"
+                               "members = [\"crates/my-lib\", \"crates/my-ffi\", "
+                               "\"crates/my-app\"]\n\n"
+                               "[workspace.package]\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n")
+                               .has_value(),
+                           "write irim_ws Argo.toml");
+
+                ctx.expect(argo::fs::write_text_file(
+                               lib_dir / "Argo.toml",
+                               "[package]\n"
+                               "name = \"my-lib\"\n"
+                               "version = { workspace = true }\n"
+                               "edition = { workspace = true }\n\n"
+                               "[lib]\n"
+                               "crate-type = [\"staticlib\"]\n\n"
+                               "[build]\n"
+                               "flags = [\"-DLIB_EXTRA=1\"]\n")
+                               .has_value(),
+                           "write my-lib Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               lib_dir / "src" / "calc.hpp",
+                               "#pragma once\nint my_lib_calc(int x);\n")
+                               .has_value(),
+                           "write my-lib/src/calc.hpp");
+                ctx.expect(argo::fs::write_text_file(
+                               lib_dir / "src" / "calc.cpp",
+                               "#include \"calc.hpp\"\n"
+                               "int my_lib_calc(int x) { return x + LIB_EXTRA; }\n")
+                               .has_value(),
+                           "write my-lib/src/calc.cpp");
+                ctx.expect(argo::fs::write_text_file(
+                               lib_dir / "tests" / "lib_test.cpp",
+                               "#include \"calc.hpp\"\n"
+                               "int main() { return my_lib_calc(41) == 42 ? 0 : 1; }\n")
+                               .has_value(),
+                           "write my-lib/tests/lib_test.cpp");
+
+                ctx.expect(argo::fs::write_text_file(
+                               ffi_dir / "Argo.toml",
+                               "[package]\n"
+                               "name = \"my-ffi\"\n"
+                               "version = { workspace = true }\n"
+                               "edition = { workspace = true }\n\n"
+                               "[lib]\n"
+                               "crate-type = [\"cdylib\"]\n\n"
+                               "[dependencies]\n"
+                               "my-lib = { path = \"../my-lib\" }\n")
+                               .has_value(),
+                           "write my-ffi Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               ffi_dir / "src" / "ffi.cpp",
+                               "#include \"../../my-lib/src/calc.hpp\"\n"
+                               "extern \"C\" int ffi_val() { return my_lib_calc(9); }\n")
+                               .has_value(),
+                           "write my-ffi/src/ffi.cpp");
+                ctx.expect(argo::fs::write_text_file(
+                               ffi_dir / "tests" / "ffi_test.cpp",
+                               "extern \"C\" int ffi_val();\n"
+                               "int main() { return ffi_val() == 10 ? 0 : 1; }\n")
+                               .has_value(),
+                           "write my-ffi/tests/ffi_test.cpp");
+
+                ctx.expect(argo::fs::write_text_file(
+                               app_dir / "Argo.toml",
+                               "[package]\n"
+                               "name = \"my-app\"\n"
+                               "version = { workspace = true }\n"
+                               "edition = { workspace = true }\n\n"
+                               "[dependencies]\n"
+                               "my-lib = { path = \"../my-lib\" }\n\n"
+                               "[build]\n"
+                               "flags = [\"-DAPP_EXTRA=2\"]\n")
+                               .has_value(),
+                           "write my-app Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               app_dir / "src" / "main.cpp",
+                               "#include \"../../my-lib/src/calc.hpp\"\n"
+                               "int main() { return my_lib_calc(APP_EXTRA) == 3 ? 0 : 1; }\n")
+                               .has_value(),
+                           "write my-app/src/main.cpp");
+                ctx.expect(argo::fs::write_text_file(
+                               app_dir / "tests" / "app_test.cpp",
+                               "#include \"../../my-lib/src/calc.hpp\"\n"
+                               "int main() { return my_lib_calc(APP_EXTRA) == 3 ? 0 : 1; }\n")
+                               .has_value(),
+                           "write my-app/tests/app_test.cpp");
+
+                auto run_irim_workspace_pass = [&](argo::process::ProcessRunner& runr) {
+                    const auto loaded = argo::build::load_workspace(irim_ws);
+                    ctx.expect(loaded.has_value(), "load irim_ws workspace");
+                    if (!loaded) {
+                        return;
+                    }
+                    for (const auto& member : loaded->members) {
+                        const auto base_opts = argo::build::resolve_compile_options(
+                            member.manifest, BuildProfile::Debug, member.root_dir);
+                        const auto passes = argo::build::build_irim_passes(
+                            base_opts, argo::build::IrimMode::StrictAsanUbsan);
+                        ctx.expect_eq(passes.size(), std::size_t{1}, "1 asan irim pass");
+                        const auto& pass = passes.front();
+
+                        argo::build::BuildExecOptions exec;
+                        exec.target_root_override = irim_ws / "target";
+                        exec.lockfile_dir = irim_ws;
+                        exec.write_lockfile = false;
+                        exec.profile_subdir_override = pass.target_subdir;
+                        exec.compile_opts_override = pass.opts;
+                        exec.env_overrides =
+                            std::map<std::string, std::string>(pass.env.begin(), pass.env.end());
+
+                        const auto sum = argo::build::test_project(
+                            member.root_dir, BuildProfile::Debug, "", real_tc, runr, 2, exec);
+                        ctx.expect(sum.has_value(),
+                                   sum ? ("irim test_project ok for " + member.name)
+                                       : ("irim test_project failed for " + member.name + ": " +
+                                          sum.error()));
+                        if (sum) {
+                            ctx.expect_eq(sum->passed, 1, "1 test passed for " + member.name);
+                            ctx.expect_eq(sum->failed, 0, "0 tests failed for " + member.name);
+                        }
+                    }
+                };
+
+                // Run 1: cold irim pass across all 3 workspace members
+                CountingPosixRunner run1_counter;
+                run_irim_workspace_pass(run1_counter);
+
+                // Verify standalone `ar rcs` for my-lib was skipped (`build_archive_targets=false`)
+                bool saw_standalone_ar = false;
+                for (const auto& cmd : run1_counter.recorded) {
+                    if (cmd.args.size() >= 2 && cmd.args[0] == "ar" && cmd.args[1] == "rcs") {
+                        saw_standalone_ar = true;
+                    }
+                }
+                ctx.expect(!saw_standalone_ar,
+                           "test_project skips redundant standalone `ar rcs` for staticlib");
+                ctx.expect(!argo::fs::exists(irim_ws / "target" / "irim-asan" / "libmy_lib.a")
+                                .value_or(false),
+                           "libmy_lib.a is not created during test_project/irim");
+                ctx.expect(argo::fs::exists(irim_ws / "target" / "irim-asan" / "libmy_ffi.so")
+                               .value_or(false),
+                           "cdylib libmy_ffi.so IS still built during test_project/irim");
+
+                // Run 2: immediate repeat irim pass MUST run ZERO compile/link/archive commands!
+                CountingPosixRunner run2_counter;
+                run_irim_workspace_pass(run2_counter);
+
+                std::size_t run2_compile_or_ar_cmds = 0;
+                for (const auto& cmd : run2_counter.recorded) {
+                    if (cmd.args.empty()) {
+                        continue;
+                    }
+                    const auto& argv0 = cmd.args[0];
+                    if (argv0.contains("clang") || argv0 == "ar") {
+                        ++run2_compile_or_ar_cmds;
+                    }
+                }
+                ctx.expect_eq(run2_compile_or_ar_cmds, std::size_t{0},
+                              "repeat irim run executes ZERO compiler/linker/ar commands across "
+                              "workspace members");
             }
         }
     }

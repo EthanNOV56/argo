@@ -44,6 +44,7 @@ int main() {
     using argo::cli::UninstallCommand;
     using argo::cli::UpdateCommand;
     using argo::cli::usage_text;
+    using argo::cli::usage_text_for;
     using argo::cli::VersionCommand;
     using argo::cli::WatchCommand;
     using argo::cli::YankCommand;
@@ -64,14 +65,16 @@ int main() {
     for (const std::string_view flag : {"help", "-h", "--help"}) {
         const std::array<std::string_view, 1> args{flag};
         const auto res = parse_args(args);
-        ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res),
-                   "help flag -> HelpCommand");
+        ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res) &&
+                       !std::get<HelpCommand>(*res).subcommand.has_value(),
+                   "help flag -> HelpCommand{nullopt}");
     }
     {
         const std::array<std::string_view, 2> args{"help", "build"};
         const auto res = parse_args(args);
-        ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res),
-                   "help <subcmd> -> HelpCommand");
+        ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res) &&
+                       std::get<HelpCommand>(*res).subcommand == std::optional<std::string>{"build"},
+                   "help build -> HelpCommand{\"build\"}");
     }
     for (const std::string_view flag : {"--version", "-V", "version"}) {
         const std::array<std::string_view, 1> args{flag};
@@ -892,6 +895,261 @@ int main() {
                        help.find("completions") != std::string_view::npos &&
                        help.find("doc") != std::string_view::npos,
                    "usage_text documents all new flags and subcommands");
+    }
+
+    // 13. Issue #1: Subcommand -h/--help, `argo help <subcommand>`, and `usage_text_for`
+    {
+        constexpr std::array<std::string_view, 33> kAll33 = {
+            "new",     "init",   "build",   "run",      "check",  "clean",   "test",
+            "bench",   "fuzz",   "compdb",  "install",  "uninstall", "fmt",  "clippy",
+            "tree",    "add",    "remove",  "update",   "fetch",  "metadata", "publish",
+            "search",  "yank",   "deny",    "irim",     "doctor", "ide",     "fix",
+            "watch",   "completions", "doc", "version", "help",
+        };
+        for (const std::string_view sub : kAll33) {
+            for (const std::string_view hf : {"--help", "-h"}) {
+                const std::array<std::string_view, 2> args{sub, hf};
+                const auto res = parse_args(args);
+                ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res) &&
+                               std::get<HelpCommand>(*res).subcommand ==
+                                   std::optional<std::string>{std::string(sub)},
+                           std::format("argo {} {} -> HelpCommand{{{}}}", sub, hf, sub));
+            }
+            {
+                const std::array<std::string_view, 2> args{"help", sub};
+                const auto res = parse_args(args);
+                ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res) &&
+                               std::get<HelpCommand>(*res).subcommand ==
+                                   std::optional<std::string>{std::string(sub)},
+                           std::format("argo help {} -> HelpCommand{{{}}}", sub, sub));
+            }
+            const auto doc = usage_text_for(sub);
+            ctx.expect(doc.has_value() && !doc->empty() &&
+                           doc->find("Usage:") != std::string_view::npos &&
+                           doc->find("Options:") != std::string_view::npos &&
+                           doc->find("Examples:") != std::string_view::npos,
+                       std::format("usage_text_for({}) returns structured Cargo-style help", sub));
+        }
+
+        // Help after flags / positional args (and before `--`)
+        {
+            const std::array<std::string_view, 3> args{"test", "--release", "--help"};
+            const auto res = parse_args(args);
+            ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res) &&
+                           std::get<HelpCommand>(*res).subcommand ==
+                               std::optional<std::string>{"test"},
+                       "test --release --help -> HelpCommand{\"test\"}");
+        }
+        {
+            const std::array<std::string_view, 3> args{"fuzz", "fuzz_toml", "-h"};
+            const auto res = parse_args(args);
+            ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res) &&
+                           std::get<HelpCommand>(*res).subcommand ==
+                               std::optional<std::string>{"fuzz"},
+                       "fuzz fuzz_toml -h -> HelpCommand{\"fuzz\"}");
+        }
+        {
+            const std::array<std::string_view, 4> args{"test", "--help", "--", "--foo"};
+            const auto res = parse_args(args);
+            ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res) &&
+                           std::get<HelpCommand>(*res).subcommand ==
+                               std::optional<std::string>{"test"},
+                       "test --help -- --foo -> HelpCommand{\"test\"}");
+        }
+        {
+            const std::array<std::string_view, 4> args{"-v", "clippy", "--all-targets", "-h"};
+            const auto inv = parse_invocation(args);
+            ctx.expect(inv.has_value() && inv->global.verbosity == Verbosity::Verbose &&
+                           std::holds_alternative<HelpCommand>(inv->command) &&
+                           std::get<HelpCommand>(inv->command).subcommand ==
+                               std::optional<std::string>{"clippy"},
+                       "-v clippy --all-targets -h preserves global flags and yields HelpCommand");
+        }
+
+        // `argo help` error handling & external plugin non-interference
+        {
+            const std::array<std::string_view, 2> args{"help", "bogus"};
+            const auto res = parse_args(args);
+            ctx.expect(!res.has_value() && res.error() == "unknown command 'bogus'",
+                       "argo help bogus returns unknown command error");
+        }
+        {
+            const std::array<std::string_view, 3> args{"help", "build", "extra"};
+            ctx.expect(!parse_args(args).has_value(),
+                       "argo help build extra rejects extra positional arg");
+        }
+        {
+            const std::array<std::string_view, 2> args{"help", "--bogus"};
+            ctx.expect(!parse_args(args).has_value(), "argo help --bogus rejects unknown option");
+        }
+        {
+            const std::array<std::string_view, 2> args{"bogus", "--help"};
+            const auto res = parse_args(args);
+            ctx.expect(!res.has_value() && res.error() == "unknown command 'bogus'",
+                       "unknown subcommand --help returns unknown command for plugin fallback");
+        }
+        {
+            const auto bad = usage_text_for("bogus");
+            ctx.expect(!bad.has_value() && bad.error() == "unknown command 'bogus'",
+                       "usage_text_for(\"bogus\") returns unknown command error");
+        }
+
+        // Subcommand help text content checks
+        {
+            const auto fuzz_help = usage_text_for("fuzz");
+            ctx.expect(fuzz_help.has_value() &&
+                           fuzz_help->find("list") != std::string_view::npos &&
+                           fuzz_help->find("--list") != std::string_view::npos &&
+                           fuzz_help->find("--build-only") != std::string_view::npos &&
+                           fuzz_help->find("--max-time") != std::string_view::npos &&
+                           fuzz_help->find("--runs") != std::string_view::npos &&
+                           fuzz_help->find("--corpus") != std::string_view::npos &&
+                           fuzz_help->find("-j") != std::string_view::npos &&
+                           fuzz_help->find("libFuzzer") != std::string_view::npos,
+                       "usage_text_for(\"fuzz\") documents all fuzz flags");
+        }
+        {
+            const auto test_help = usage_text_for("test");
+            ctx.expect(test_help.has_value() &&
+                           test_help->find("-- <args...>") != std::string_view::npos,
+                       "usage_text_for(\"test\") documents -- <args...>");
+        }
+        {
+            const auto bench_help = usage_text_for("bench");
+            ctx.expect(bench_help.has_value() &&
+                           bench_help->find("--pin") != std::string_view::npos &&
+                           bench_help->find("--repeat") != std::string_view::npos &&
+                           bench_help->find("-- <args...>") != std::string_view::npos,
+                       "usage_text_for(\"bench\") documents --pin, --repeat, -- <args...>");
+        }
+        {
+            const auto clippy_help = usage_text_for("clippy");
+            ctx.expect(clippy_help.has_value() &&
+                           clippy_help->find("--all-targets") != std::string_view::npos &&
+                           clippy_help->find("src/") != std::string_view::npos &&
+                           clippy_help->find("tests/") != std::string_view::npos &&
+                           clippy_help->find("benches/") != std::string_view::npos &&
+                           clippy_help->find("fuzz/") != std::string_view::npos,
+                       "usage_text_for(\"clippy\") documents --all-targets coverage");
+        }
+        {
+            const auto build_help = usage_text_for("build");
+            ctx.expect(build_help.has_value() &&
+                           build_help->find("--timings") != std::string_view::npos &&
+                           build_help->find("--pgo-generate") != std::string_view::npos &&
+                           build_help->find("--pgo-use") != std::string_view::npos &&
+                           build_help->find("--cas") != std::string_view::npos,
+                       "usage_text_for(\"build\") documents timings, PGO, and CAS");
+        }
+
+        // `-h`/`--help` AFTER `--` must be forwarded to child, NOT trigger HelpCommand
+        {
+            const std::array<std::string_view, 3> args{"run", "--", "--help"};
+            const auto res = parse_args(args);
+            ctx.expect(res.has_value() && std::holds_alternative<RunCommand>(*res) &&
+                           std::get<RunCommand>(*res).program_args ==
+                               std::vector<std::string>{"--help"},
+                       "run -- --help forwards --help to child binary");
+        }
+        {
+            const std::array<std::string_view, 3> args{"bench", "--", "--help"};
+            const auto res = parse_args(args);
+            ctx.expect(res.has_value() && std::holds_alternative<BenchCommand>(*res) &&
+                           std::get<BenchCommand>(*res).bench_args ==
+                               std::vector<std::string>{"--help"},
+                       "bench -- --help forwards --help to benchmark binary");
+        }
+        {
+            const std::array<std::string_view, 4> args{"fuzz", "fuzz_toml", "--", "--help"};
+            const auto res = parse_args(args);
+            ctx.expect(res.has_value() && std::holds_alternative<FuzzCommand>(*res) &&
+                           std::get<FuzzCommand>(*res).target == "fuzz_toml" &&
+                           std::get<FuzzCommand>(*res).extra_args ==
+                               std::vector<std::string>{"--help"},
+                       "fuzz target -- --help forwards --help to libFuzzer");
+        }
+    }
+
+    // 14. Issue #5: `argo test -- <args...>` passthrough
+    {
+        const std::array<std::string_view, 4> args{"test", "--", "--foo", "--help"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "test -- --foo --help succeeds without triggering help");
+        if (res) {
+            const auto* cmd = std::get_if<TestCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->filter.empty() &&
+                           cmd->test_args == std::vector<std::string>{"--foo", "--help"},
+                       "test captures --foo --help in test_args");
+        }
+    }
+    {
+        const std::array<std::string_view, 8> args{"test", "--release", "-j4",    "parser",
+                                                   "--",   "--nocapture", "-q",    "--locked"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value(), "test with filter and passthrough global-like args succeeds");
+        if (inv) {
+            ctx.expect(inv->global.verbosity == Verbosity::Normal && !inv->global.locked,
+                       "test passthrough does not parse global flags after --");
+            const auto* cmd = std::get_if<TestCommand>(&inv->command);
+            ctx.expect(cmd != nullptr && cmd->profile == BuildProfile::Release &&
+                           cmd->jobs == std::size_t{4} && cmd->filter == "parser" &&
+                           cmd->test_args ==
+                               std::vector<std::string>{"--nocapture", "-q", "--locked"},
+                       "test parses profile, jobs, filter, and verbatim test_args");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"test", "--"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::holds_alternative<TestCommand>(*res) &&
+                       std::get<TestCommand>(*res).test_args.empty(),
+                   "test -- with no trailing args yields empty test_args");
+    }
+
+    // 15. Issue #7: `argo bench --pin <cpu-list>` and `--repeat <N>`
+    {
+        const std::array<std::string_view, 7> args{"bench", "--pin", "0-3", "--repeat",
+                                                   "5",     "--",    "--foo"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "bench --pin 0-3 --repeat 5 -- --foo succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<BenchCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->pin_cpus == std::optional<std::string>{"0-3"} &&
+                           cmd->repeat == std::size_t{5} &&
+                           cmd->bench_args == std::vector<std::string>{"--foo"},
+                       "bench parses --pin, --repeat, and bench_args");
+        }
+    }
+    {
+        const std::array<std::string_view, 6> args{"bench", "--pin=0,2-5,7", "--repeat=3",
+                                                   "parse", "--",            "--iters"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "bench --pin=... --repeat=... with filter succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<BenchCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->pin_cpus == std::optional<std::string>{"0,2-5,7"} &&
+                           cmd->repeat == std::size_t{3} && cmd->filter == "parse" &&
+                           cmd->bench_args == std::vector<std::string>{"--iters"},
+                       "bench parses equals-form --pin and --repeat");
+        }
+    }
+    {
+        const std::array<std::string_view, 1> args{"bench"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && !std::get<BenchCommand>(*res).pin_cpus.has_value() &&
+                       std::get<BenchCommand>(*res).repeat == std::size_t{1},
+                   "bench defaults to pin_cpus=nullopt and repeat=1");
+    }
+    for (const std::string_view bad_pin :
+         {"abc", "0,abc", "", "0,", ",0", "0,,2", "-3", "0-", "0-1-2", "5-2", "0 1"}) {
+        const std::array<std::string_view, 3> args{"bench", "--pin", bad_pin};
+        ctx.expect(!parse_args(args).has_value(),
+                   std::format("bench rejects invalid --pin '{}'", bad_pin));
+    }
+    for (const std::string_view bad_rep : {"0", "-1", "abc", ""}) {
+        const std::array<std::string_view, 3> args{"bench", "--repeat", bad_rep};
+        ctx.expect(!parse_args(args).has_value(),
+                   std::format("bench rejects invalid --repeat '{}'", bad_rep));
     }
 
     return ctx.summary();
