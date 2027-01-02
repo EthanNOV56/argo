@@ -235,19 +235,39 @@ fuzz_project(const std::filesystem::path& project_dir, std::string_view target_n
         pcm_by_mod.emplace(mod.name, mod.pcm);
     }
 
-    const auto scan_cache_path = built->profile_dir / ".scan_cache";
-    auto scan_cache = load_scan_cache(scan_cache_path);
-    const auto deps = scan_file_cached(selected->source_path, &scan_cache);
-    if (!deps) {
-        return std::unexpected(deps.error());
-    }
-    save_scan_cache(scan_cache_path, scan_cache);
+    const std::string& edition = manifest->package.edition;
+    const bool supports_modules = argo::manifest::edition_supports_modules(edition);
+    const bool supports_import_std = argo::manifest::edition_supports_import_std(edition);
+    const int ed_yr = argo::manifest::edition_year_short(edition);
+    const std::string ed_str =
+        edition.empty() ? std::to_string(ed_yr) : edition;
 
-    for (const auto& imp : deps->imports) {
-        if (!pcm_by_mod.contains(imp)) {
-            return std::unexpected(std::format("'{}' imports unknown module '{}'",
-                                               selected->source_path.string(), imp));
+    std::vector<std::filesystem::path> compile_inputs;
+    if (!supports_modules) {
+        compile_inputs.push_back(selected->source_path);
+    } else {
+        const auto scan_cache_path = built->profile_dir / ".scan_cache";
+        auto scan_cache = load_scan_cache(scan_cache_path);
+        const auto deps = scan_file_cached(selected->source_path, &scan_cache);
+        if (!deps) {
+            return std::unexpected(deps.error());
         }
+        save_scan_cache(scan_cache_path, scan_cache);
+
+        for (const auto& imp : deps->imports) {
+            if (!supports_import_std && (imp == "std" || imp == "std.compat")) {
+                return std::unexpected(std::format(
+                    "package '{}' uses edition \"{}\" (C++{}), which does not include "
+                    "standard library 'import std;' (introduced in C++23); use standard "
+                    "headers (#include) or set edition = \"23\"",
+                    manifest->package.name, ed_str, ed_yr));
+            }
+            if (!pcm_by_mod.contains(imp)) {
+                return std::unexpected(std::format("'{}' imports unknown module '{}'",
+                                                   selected->source_path.string(), imp));
+            }
+        }
+        compile_inputs = collect_input_paths(selected->source_path, deps->imports, pcm_by_mod);
     }
 
     const auto fuzz_pkg_dir = built->profile_dir / "fuzz" / manifest->package.name;
@@ -258,7 +278,6 @@ fuzz_project(const std::filesystem::path& project_dir, std::string_view target_n
 
     const auto obj_path = fuzz_obj_dir / (selected->name + ".o");
     const auto exe_path = fuzz_pkg_dir / selected->name;
-    auto compile_inputs = collect_input_paths(selected->source_path, deps->imports, pcm_by_mod);
     const auto fuzz_compile_opts = with_target_include_dirs(built->effective_opts, project_dir);
 
     const std::string harness_fp = toolchain.fingerprint(fuzz_compile_opts);

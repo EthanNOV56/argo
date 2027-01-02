@@ -743,5 +743,180 @@ int main() {
         }
     }
 
+    // 10. Multi-edition C++ standards on GCC: C++17 omits -fmodules/-fmodule-mapper,
+    //     C++20 keeps -fmodules, C++26 std_fingerprint differs from C++23, and
+    //     ensure_std_module rejects < C++23
+    {
+        auto opts_17 = debug_opts;
+        opts_17.cxx_standard = "c++17";
+        auto opts_20 = debug_opts;
+        opts_20.cxx_standard = "c++20";
+        auto opts_26 = debug_opts;
+        opts_26.cxx_standard = "c++26";
+
+        ctx.expect(tc.std_fingerprint(opts_26) != tc.std_fingerprint(debug_opts),
+                   "GCC std_fingerprint distinguishes c++26 from c++23");
+        ctx.expect(tc.fingerprint(opts_17) != tc.fingerprint(debug_opts),
+                   "GCC fingerprint distinguishes c++17 from c++23");
+        ctx.expect(tc.fingerprint(opts_20) != tc.fingerprint(opts_26),
+                   "GCC fingerprint distinguishes c++20 from c++26");
+
+        // C++17 source_compile_args: -std=c++17 and NO -fmodules / NO -fmodule-mapper=
+        const auto args_17 = tc.source_compile_args("src/legacy.cpp", "obj/legacy.o", {}, opts_17);
+        ctx.expect(has_arg(args_17, "-std=c++17"), "GCC c++17 source_compile_args emits -std=c++17");
+        ctx.expect(!has_arg(args_17, "-fmodules"),
+                   "GCC c++17 source_compile_args omits -fmodules");
+        ctx.expect(!has_arg_prefix(args_17, "-fmodule-mapper="),
+                   "GCC c++17 source_compile_args omits -fmodule-mapper=");
+
+        // C++20 source_compile_args & module_compile_args: -std=c++20 + -fmodules
+        const auto args_20 = tc.source_compile_args("src/mod.cpp", "obj/mod.o", {}, opts_20);
+        ctx.expect(has_arg(args_20, "-std=c++20"), "GCC c++20 source_compile_args emits -std=c++20");
+        ctx.expect(has_arg(args_20, "-fmodules"), "GCC c++20 source_compile_args passes -fmodules");
+        ctx.expect(has_arg_prefix(args_20, "-fmodule-mapper="),
+                   "GCC c++20 source_compile_args passes -fmodule-mapper=");
+
+        const auto mod_args_20 =
+            tc.module_compile_args("src/m.cppm", "pcm/m.gcm", {}, opts_20);
+        ctx.expect(has_arg(mod_args_20, "-std=c++20") && has_arg(mod_args_20, "-fmodules"),
+                   "GCC c++20 module_compile_args passes -std=c++20 and -fmodules");
+
+        // compile_source & check_source for c++17 vs c++20 (and skipping empty ModuleMapping)
+        const std::array<ModuleMapping, 2> mixed_empty{
+            ModuleMapping{"std", {}},
+            ModuleMapping{"demo", tmp->path() / "std_cache" / "demo.gcm"},
+        };
+        FakeProcessRunner ed_fake;
+        const auto obj17 = tmp->path() / "ed17" / "legacy.o";
+        const auto obj20 = tmp->path() / "ed20" / "mod.o";
+        ctx.expect(tc.compile_source("src/legacy.cpp", obj17, {}, opts_17, ed_fake).has_value(),
+                   "GCC compile_source c++17 succeeds");
+        ctx.expect(tc.check_source("src/legacy.cpp", {}, opts_17, ed_fake).has_value(),
+                   "GCC check_source c++17 succeeds");
+        ctx.expect(
+            tc.compile_source("src/mod.cpp", obj20, mixed_empty, opts_20, ed_fake).has_value(),
+            "GCC compile_source c++20 succeeds");
+        ctx.expect(tc.check_source("src/mod.cpp", mixed_empty, opts_20, ed_fake).has_value(),
+                   "GCC check_source c++20 succeeds");
+        ctx.expect_eq(ed_fake.recorded.size(), std::size_t{4}, "4 GCC multi-edition commands");
+        if (ed_fake.recorded.size() == 4) {
+            // c++17 compile_source
+            ctx.expect(has_arg(ed_fake.recorded[0].args, "-std=c++17"),
+                       "GCC compile_source c++17 passes -std=c++17");
+            ctx.expect(!has_arg(ed_fake.recorded[0].args, "-fmodules") &&
+                           !has_arg_prefix(ed_fake.recorded[0].args, "-fmodule-mapper="),
+                       "GCC compile_source c++17 omits -fmodules and -fmodule-mapper=");
+            const auto map17_exists = argo::fs::exists(tmp->path() / "ed17" / "legacy.o.map");
+            ctx.expect(map17_exists && !*map17_exists,
+                       "GCC compile_source c++17 does not write a .map file");
+
+            // c++17 check_source
+            ctx.expect(has_arg(ed_fake.recorded[1].args, "-std=c++17"),
+                       "GCC check_source c++17 passes -std=c++17");
+            ctx.expect(!has_arg(ed_fake.recorded[1].args, "-fmodules") &&
+                           !has_arg_prefix(ed_fake.recorded[1].args, "-fmodule-mapper="),
+                       "GCC check_source c++17 omits -fmodules and -fmodule-mapper=");
+
+            // c++20 compile_source: has -std=c++20 + -fmodules, skips empty std mapping in .map
+            ctx.expect(has_arg(ed_fake.recorded[2].args, "-std=c++20") &&
+                           has_arg(ed_fake.recorded[2].args, "-fmodules"),
+                       "GCC compile_source c++20 passes -std=c++20 and -fmodules");
+            ctx.expect(ed_fake.captured_mappers[2].find("std ") == std::string::npos,
+                       "GCC mapper skips ModuleMapping with empty pcm path");
+            ctx.expect(ed_fake.captured_mappers[2].find("demo ") != std::string::npos,
+                       "GCC mapper preserves non-empty ModuleMapping");
+
+            // c++20 check_source
+            ctx.expect(has_arg(ed_fake.recorded[3].args, "-std=c++20") &&
+                           has_arg(ed_fake.recorded[3].args, "-fmodules"),
+                       "GCC check_source c++20 passes -std=c++20 and -fmodules");
+        }
+
+        // ensure_std_module rejects < c++23 and passes -std=c++26 for c++26
+        FakeProcessRunner std_fake;
+        std_fake.create_fake_gcm_and_obj = true;
+        std_fake.fake_gcm_bytes = "STD26_GCM";
+        ctx.expect(!tc.ensure_std_module(tmp->path() / "gstd17", opts_17, std_fake).has_value(),
+                   "GCC ensure_std_module rejects c++17");
+        ctx.expect(!tc.ensure_std_module(tmp->path() / "gstd20", opts_20, std_fake).has_value(),
+                   "GCC ensure_std_module rejects c++20");
+        ctx.expect_eq(std_fake.recorded.size(), std::size_t{0},
+                      "rejected GCC ensure_std_module runs 0 commands");
+        ctx.expect(tc.ensure_std_module(tmp->path() / "gstd26", opts_26, std_fake).has_value(),
+                   "GCC ensure_std_module succeeds for c++26");
+        if (std_fake.recorded.size() == 1) {
+            ctx.expect(has_arg(std_fake.recorded[0].args, "-std=c++26"),
+                       "GCC ensure_std_module passes -std=c++26");
+        }
+
+        // Clang-only -Wdangling flag family is translated to GCC's -Wdangling-pointer
+        {
+            auto dang_opts = opts_17;
+            dang_opts.flags = {
+                "-ftrivial-auto-var-init=zero",
+                "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE",
+                "-Wdangling",
+                "-Wno-dangling",
+                "-Werror=dangling",
+            };
+            const auto dang_cpp = tc.source_compile_args("src/a.cpp", "obj/a.o", {}, dang_opts);
+            const auto dang_c = tc.c_source_compile_args("src/a.c", "obj/a.o", dang_opts);
+            ctx.expect(!has_arg(dang_cpp, "-Wdangling") &&
+                           has_arg(dang_cpp, "-Wdangling-pointer"),
+                       "GCC source_compile_args translates -Wdangling to -Wdangling-pointer");
+            ctx.expect(!has_arg(dang_cpp, "-Wno-dangling") &&
+                           has_arg(dang_cpp, "-Wno-dangling-pointer"),
+                       "GCC source_compile_args translates -Wno-dangling to -Wno-dangling-pointer");
+            ctx.expect(!has_arg(dang_cpp, "-Werror=dangling") &&
+                           has_arg(dang_cpp, "-Werror=dangling-pointer"),
+                       "GCC source_compile_args translates -Werror=dangling");
+            ctx.expect(!has_arg(dang_c, "-Wdangling") && has_arg(dang_c, "-Wdangling-pointer"),
+                       "GCC c_source_compile_args translates -Wdangling to -Wdangling-pointer");
+        }
+
+        // Optional real-GCC check compiling a plain C++17 source with NO -fmodules
+        // and default scaffold [profile.dev] flags (including -Wdangling)
+        if (auto discovered = argo::toolchain::discover_gcc_config()) {
+            discovered->use_global_std_cache = false;
+            const GccToolchain real_tc(*discovered);
+            argo::process::PosixProcessRunner real_runner;
+
+            const auto ed_dir = tmp->path() / "real_gcc_ed17";
+            ctx.expect(argo::fs::create_directories(ed_dir).has_value(),
+                       "create real GCC c++17 dir");
+            const auto src17 = ed_dir / "plain17.cpp";
+            const auto obj17_real = ed_dir / "plain17.o";
+            const auto exe17_real = ed_dir / "plain17";
+            ctx.expect(argo::fs::write_text_file(
+                           src17, "#include <optional>\n"
+                                  "#if __cplusplus != 201703L\n"
+                                  "#error expected C++17\n"
+                                  "#endif\n"
+                                  "int main() { std::optional<int> v = 7; return *v == 7 ? 0 : 1; }\n")
+                           .has_value(),
+                       "write real GCC plain17.cpp");
+            auto real_opts_17 = opts_17;
+            real_opts_17.flags = {
+                "-ftrivial-auto-var-init=zero",
+                "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE",
+                "-Wdangling",
+            };
+            ctx.expect(real_tc.check_source(src17, {}, real_opts_17, real_runner).has_value(),
+                       "real GCC check_source succeeds on plain C++17 with scaffold flags");
+            ctx.expect(
+                real_tc.compile_source(src17, obj17_real, {}, real_opts_17, real_runner)
+                    .has_value(),
+                "real GCC compile_source succeeds on plain C++17 without -fmodules");
+            const std::array<std::filesystem::path, 1> link17{obj17_real};
+            ctx.expect(
+                real_tc.link_executable(link17, exe17_real, real_opts_17, real_runner).has_value(),
+                "real GCC link_executable succeeds on plain C++17");
+            const auto run17 = real_runner.run(
+                argo::process::CommandSpec{{exe17_real.string()}, std::nullopt, true});
+            ctx.expect(run17.has_value() && run17->exit_code == 0,
+                       "real GCC plain C++17 binary exits 0");
+        }
+    }
+
     return ctx.summary();
 }

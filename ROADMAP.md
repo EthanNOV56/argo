@@ -10,6 +10,8 @@ This roadmap outlines Argo's near-term priorities on Linux/macOS and a concrete,
 
 Argo's primary production target today is Linux (`x86_64` / `aarch64`) and macOS with Clang 21+ (`libc++` + `lld`). Active work in `v0.1.x` focuses on deepening module developer experience, incremental soundness, and built-in safety/performance guardrails:
 
+- **Multi-Edition C++ Support (`11` / `14` / `17` / `20` / `23` / `26`, default `23`)**
+  - Delivered per-package `[package].edition` (and `[workspace.package].edition`) selection plus `argo new`/`argo init --edition <ver>` scaffolding across C++11–C++26, automatically gating module scanning and `import std;` by edition while supporting mixed-edition workspaces (e.g., C++23 applications linking C++11/14/17 header+source crates).
 - **C++23 Module UX & Incremental Correctness**
   - Zero-config `import std;` caching with canonicalized host/target fingerprints (including hybrid x86 `-march=native` canonicalization).
   - Sound incremental rebuilds combining Early-Cutoff BMI restat, `-MMD -MF` header depfiles across `src/`, `tests/`, `benches/`, and `examples/`, and optional module-aware CAS (`--cas`).
@@ -74,6 +76,7 @@ Once the Phase 2 Windows portability layer is in place, native MSVC support adds
   - **BMI Compilation & Consumption**: Compile `std.ixx` and user module interfaces with `/interface /ifcOutput <mod>.ifc` and pass transitive dependencies via `/reference <mod>=<path>.ifc`, preserving Early-Cutoff restat on `.ifc` outputs.
   - **Header Dependency Tracking**: Emit `/sourceDependencies <obj>.dep.json` and add a JSON header-dependency parser alongside Argo's existing Makefile `.d` parser for incremental invalidation across `src/`, `tests/`, `benches/`, and `examples/`.
 - **Flag, Lint & CRT Translation Layer**
+  - Map `[package].edition` (`11`/`14`/`17`/`20`/`23`/`26`) to MSVC `/std:c++*` flags (`/std:c++14`, `/std:c++17`, `/std:c++20`, `/std:c++23preview` / `/std:c++latest`).
   - Translate portable `[lints]` presets and common `[profile.*]` settings to MSVC flags (`/W4`, `/external:I`, `/external:W0`, `/O2`, `/Zi`, `/permissive-`, `/WX`).
   - Enforce CRT linkage consistency across workspace crates and native C/C++ dependencies (`/MD` vs `/MDd` vs `/MT`).
   - Support target-gated `[profile]` and `[build]` flag sections in `Argo.toml` so cross-platform projects can express compiler-specific tuning cleanly without breaking portability.

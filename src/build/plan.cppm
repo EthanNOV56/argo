@@ -88,6 +88,7 @@ struct DualScanContext {
     std::string scan_deps_bin = {};
     argo::process::ProcessRunner* runner = nullptr;
     std::string defines_fingerprint = {};
+    std::string cxx_standard = "c++23";
 };
 
 // Persistent `(mtime_ns, byte_size) -> ModuleDeps` cache (v2) keyed by
@@ -122,11 +123,16 @@ scan_file_cached(const std::filesystem::path& file, ScanCache* cache,
 // Scans `project_dir / "src"`, validates module declarations & imports against
 // `external_mods`, discovers `examples/*.cpp`, `benches/*.cpp`, and explicit
 // manifest target overrides, and returns a topologically sorted `PackagePlan`.
+// Honors the package's C++ edition (or `edition_override` when non-empty):
+// - Editions `< 20` (`"11"`, `"14"`, `"17"`) reject `.cppm`/`.ixx` files and
+//   skip module scanning on `.cpp`/`.cc`/`.cxx` files.
+// - Edition `"20"` allows named modules but rejects `import std;`/`std.compat`.
 [[nodiscard]] std::expected<PackagePlan, std::string>
 plan_package_build(const std::filesystem::path& project_dir,
                    const std::set<std::string, std::less<>>& external_mods,
                    ScanCache* cache = nullptr, const DualScanContext* dual_ctx = nullptr,
-                   const argo::manifest::Manifest* manifest_override = nullptr);
+                   const argo::manifest::Manifest* manifest_override = nullptr,
+                   std::string_view edition_override = {});
 
 // Pre-plans every package in `pkg_graph` in topological order BEFORE invoking
 // the compiler, so missing imports, duplicate modules, internal-partition leaks,
@@ -212,19 +218,64 @@ struct ScannedPackage {
     std::vector<BinaryTarget> extra_bins;
 };
 
+[[nodiscard]] bool is_module_source_file(const std::filesystem::path& file) noexcept {
+    const auto ext = file.extension();
+    return ext == ".cppm" || ext == ".ixx";
+}
+
+[[nodiscard]] bool is_std_module_import(std::string_view mod_name) noexcept {
+    return mod_name == "std" || mod_name == "std.compat";
+}
+
 [[nodiscard]] std::expected<ScannedPackage, std::string>
 scan_package_sources(const std::filesystem::path& src_dir,
                      std::span<const std::filesystem::path> files,
                      const std::set<std::string, std::less<>>& external_mods, ScanCache* cache,
-                     const DualScanContext* dual_ctx) {
+                     const DualScanContext* dual_ctx, std::string_view pkg_name,
+                     std::string_view edition) {
     ScannedPackage scanned;
     const auto main_cpp = src_dir / "main.cpp";
     const auto bin_dir = src_dir / "bin";
+    const bool supports_modules = argo::manifest::edition_supports_modules(edition);
+    const bool supports_import_std = argo::manifest::edition_supports_import_std(edition);
+    const int ed_yr = argo::manifest::edition_year_short(edition);
+    const std::string ed_str =
+        edition.empty() ? std::to_string(ed_yr) : std::string(edition);
+
+    if (!supports_modules) {
+        for (const auto& file : files) {
+            if (is_module_source_file(file)) {
+                return std::unexpected(std::format(
+                    "package '{}' uses edition \"{}\" (C++{}), which does not support C++ "
+                    "modules (found '{}'); set edition = \"20\" or higher",
+                    pkg_name, ed_str, ed_yr, file.string()));
+            }
+            if (file == main_cpp) {
+                scanned.has_main = true;
+            } else if (file.parent_path() == bin_dir && file.extension() == ".cpp") {
+                scanned.extra_bins.push_back(BinaryTarget{file.stem().string(), file});
+            }
+            scanned.sources.push_back(SourceUnit{file, {}, std::nullopt});
+        }
+        return scanned;
+    }
 
     for (const auto& file : files) {
         auto deps = scan_file_cached(file, cache, dual_ctx);
         if (!deps) {
             return std::unexpected(deps.error());
+        }
+
+        if (!supports_import_std) {
+            for (const auto& imp : deps->imports) {
+                if (is_std_module_import(imp)) {
+                    return std::unexpected(std::format(
+                        "package '{}' uses edition \"{}\" (C++{}), which does not include "
+                        "standard library 'import std;' (introduced in C++23); use standard "
+                        "headers (#include) or set edition = \"23\"",
+                        pkg_name, ed_str, ed_yr));
+                }
+            }
         }
 
         if (deps->exported_module) {
@@ -657,7 +708,7 @@ scan_file_cached(const std::filesystem::path& file, ScanCache* cache,
     if (dual_ctx != nullptr && dual_ctx->runner != nullptr) {
         auto res = argo::scanner::scan_file_dual_engine(
             file, *text, dual_ctx->mode, dual_ctx->compiler, dual_ctx->extra_compile_flags,
-            dual_ctx->scan_deps_bin, *dual_ctx->runner);
+            dual_ctx->scan_deps_bin, *dual_ctx->runner, dual_ctx->cxx_standard);
         if (!res) {
             return std::unexpected(res.error());
         }
@@ -899,8 +950,8 @@ resolve_explicit_sources(const std::filesystem::path& project_dir,
         }
 
         if (!all_repo_files) {
-            constexpr std::array<std::string_view, 5> kAllExts{".cppm", ".cpp", ".cc", ".cxx",
-                                                               ".c"};
+            constexpr std::array<std::string_view, 6> kAllExts{".cppm", ".ixx", ".cpp", ".cc",
+                                                               ".cxx", ".c"};
             auto listed = argo::fs::list_files_recursive(project_dir, kAllExts);
             if (!listed) {
                 return std::unexpected(listed.error());
@@ -941,7 +992,8 @@ std::expected<PackagePlan, std::string>
 plan_package_build(const std::filesystem::path& project_dir,
                    const std::set<std::string, std::less<>>& external_mods, ScanCache* cache,
                    const DualScanContext* dual_ctx,
-                   const argo::manifest::Manifest* manifest_override) {
+                   const argo::manifest::Manifest* manifest_override,
+                   std::string_view edition_override) {
     const auto src_dir = project_dir / "src";
     std::optional<argo::manifest::Manifest> loaded_manifest;
     const argo::manifest::Manifest* active_manifest = manifest_override;
@@ -967,6 +1019,17 @@ plan_package_build(const std::filesystem::path& project_dir,
         return PackagePlan{};
     }
 
+    const std::string eff_edition =
+        !edition_override.empty()
+            ? std::string(edition_override)
+            : ((active_manifest != nullptr && !active_manifest->package.edition.empty())
+                   ? active_manifest->package.edition
+                   : std::string("23"));
+    const std::string pkg_name =
+        (active_manifest != nullptr && !active_manifest->package.name.empty())
+            ? active_manifest->package.name
+            : project_dir.filename().string();
+
     std::vector<std::filesystem::path> files;
     std::vector<std::filesystem::path> c_files;
 
@@ -978,7 +1041,7 @@ plan_package_build(const std::filesystem::path& project_dir,
         files = std::move(resolved->first);
         c_files = std::move(resolved->second);
     } else {
-        constexpr std::array<std::string_view, 2> kExts{".cppm", ".cpp"};
+        constexpr std::array<std::string_view, 5> kExts{".cppm", ".ixx", ".cpp", ".cc", ".cxx"};
         auto listed = argo::fs::list_files_recursive(src_dir, kExts);
         if (!listed) {
             return std::unexpected(listed.error());
@@ -998,7 +1061,8 @@ plan_package_build(const std::filesystem::path& project_dir,
             std::format("no C/C++ source files found in '{}'", src_dir.string()));
     }
 
-    auto scanned = scan_package_sources(src_dir, files, external_mods, cache, dual_ctx);
+    auto scanned =
+        scan_package_sources(src_dir, files, external_mods, cache, dual_ctx, pkg_name, eff_edition);
     if (!scanned) {
         return std::unexpected(scanned.error());
     }
@@ -1056,7 +1120,15 @@ plan_all_packages(std::span<const ResolvedPackage> pkg_graph, ScanCache* cache,
     plans.reserve(pkg_graph.size());
 
     for (std::size_t i = 0; i < pkg_graph.size(); ++i) {
-        auto plan = plan_package_build(pkg_graph[i].root_dir, external_mods, cache, dual_ctx,
+        DualScanContext pkg_dual;
+        const DualScanContext* pkg_dual_ptr = nullptr;
+        if (dual_ctx != nullptr) {
+            pkg_dual = *dual_ctx;
+            pkg_dual.cxx_standard =
+                argo::manifest::edition_to_cxx_standard(pkg_graph[i].manifest.package.edition);
+            pkg_dual_ptr = &pkg_dual;
+        }
+        auto plan = plan_package_build(pkg_graph[i].root_dir, external_mods, cache, pkg_dual_ptr,
                                        &pkg_graph[i].manifest);
         if (!plan) {
             if (i + 1 < pkg_graph.size()) {

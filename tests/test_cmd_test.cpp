@@ -510,6 +510,119 @@ int main() {
                 ctx.expect(no_match.has_value() && no_match->empty(),
                            "build_bench_targets with unmatched filter returns empty vector");
             }
+
+            // Multi-Edition C++17 `test_project` & `build_test_targets` (real Clang 21):
+            // compiles & runs traditional C++17 library + tests (including legacy `import`/
+            // `module` identifiers) WITHOUT building `std.pcm`, and C++20 tests cleanly reject
+            // `import std;`.
+            if (auto ed17_cfg = argo::toolchain::discover_clang_config()) {
+                ed17_cfg->use_global_std_cache = false;
+                const ClangToolchain ed17_tc(std::move(*ed17_cfg));
+                RecordingPosixRunner ed17_runner;
+
+                const auto ed17_proj = tmp->path() / "ed17_test_pkg";
+                ctx.expect(argo::fs::create_directories(ed17_proj / "include").has_value(),
+                           "mkdir ed17_test_pkg/include");
+                ctx.expect(argo::fs::create_directories(ed17_proj / "src").has_value(),
+                           "mkdir ed17_test_pkg/src");
+                ctx.expect(argo::fs::create_directories(ed17_proj / "tests").has_value(),
+                           "mkdir ed17_test_pkg/tests");
+
+                ctx.expect(argo::fs::write_text_file(
+                               ed17_proj / "Argo.toml",
+                               "[package]\n"
+                               "name = \"ed17_test_pkg\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"17\"\n")
+                               .has_value(),
+                           "write ed17_test_pkg Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               ed17_proj / "include" / "ed17_math.hpp",
+                               "#pragma once\nint ed17_add(int a, int b);\n")
+                               .has_value(),
+                           "write ed17_math.hpp");
+                ctx.expect(argo::fs::write_text_file(
+                               ed17_proj / "src" / "ed17_math.cpp",
+                               "#include \"ed17_math.hpp\"\n"
+                               "static_assert(__cplusplus == 201703L, \"expected C++17\");\n"
+                               "int ed17_add(int a, int b) { return a + b; }\n")
+                               .has_value(),
+                           "write ed17_math.cpp");
+                ctx.expect(argo::fs::write_text_file(
+                               ed17_proj / "tests" / "classic_test.cpp",
+                               "#include \"ed17_math.hpp\"\n"
+                               "static_assert(__cplusplus == 201703L, \"expected C++17 test\");\n"
+                               "int main() {\n"
+                               "    int module = 20;\n"
+                               "    int import = 22;\n"
+                               "    return ed17_add(module, import) == 42 ? 0 : 1;\n"
+                               "}\n")
+                               .has_value(),
+                           "write tests/classic_test.cpp");
+
+                const auto built_ed17 = argo::build::build_test_targets(
+                    ed17_proj, BuildProfile::Debug, "", ed17_tc, ed17_runner, 2);
+                ctx.expect(built_ed17.has_value() && built_ed17->size() == 1,
+                           built_ed17 ? "edition = \"17\" build_test_targets built 1 test"
+                                      : ("edition = \"17\" build_test_targets failed: " +
+                                         built_ed17.error()));
+
+                const auto ed17_sum = argo::build::test_project(
+                    ed17_proj, BuildProfile::Debug, "", ed17_tc, ed17_runner, 2);
+                ctx.expect(ed17_sum.has_value() && ed17_sum->passed == 1 && ed17_sum->failed == 0,
+                           ed17_sum ? "edition = \"17\" test_project passed cleanly"
+                                    : ("edition = \"17\" test_project failed: " +
+                                       ed17_sum.error()));
+
+                ctx.expect(!argo::fs::exists(ed17_proj / "target" / "debug" / "std").value_or(true),
+                           "edition = \"17\" test_project does NOT create target/debug/std");
+                bool saw_std_cppm = false;
+                for (const auto& cmd : ed17_runner.recorded) {
+                    for (const auto& arg : cmd.args) {
+                        if (arg.ends_with("std.cppm") || arg.contains("-fmodule-file=std=")) {
+                            saw_std_cppm = true;
+                        }
+                    }
+                }
+                ctx.expect(!saw_std_cppm,
+                           "edition = \"17\" test_project never compiles std.cppm or passes "
+                           "-fmodule-file=std=");
+
+                // C++20 test importing `std;` must be rejected cleanly
+                const auto ed20_proj = tmp->path() / "ed20_bad_test_pkg";
+                ctx.expect(argo::fs::create_directories(ed20_proj / "src").has_value(),
+                           "mkdir ed20_bad_test_pkg/src");
+                ctx.expect(argo::fs::create_directories(ed20_proj / "tests").has_value(),
+                           "mkdir ed20_bad_test_pkg/tests");
+                ctx.expect(argo::fs::write_text_file(
+                               ed20_proj / "Argo.toml",
+                               "[package]\n"
+                               "name = \"ed20_bad_test_pkg\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"20\"\n")
+                               .has_value(),
+                           "write ed20_bad_test_pkg Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               ed20_proj / "src" / "lib.cppm",
+                               "export module ed20_bad_test_pkg;\n"
+                               "export int ok20() { return 0; }\n")
+                               .has_value(),
+                           "write ed20_bad_test_pkg src/lib.cppm");
+                ctx.expect(argo::fs::write_text_file(
+                               ed20_proj / "tests" / "bad_std_test.cpp",
+                               "import std;\nint main() { return 0; }\n")
+                               .has_value(),
+                           "write ed20_bad_test_pkg tests/bad_std_test.cpp");
+                const auto bad20_test = argo::build::test_project(
+                    ed20_proj, BuildProfile::Debug, "", ed17_tc, ed17_runner, 2);
+                ctx.expect(!bad20_test.has_value(),
+                           "edition = \"20\" test_project rejects import std; in tests/");
+                if (!bad20_test) {
+                    ctx.expect(bad20_test.error().contains("edition \"20\"") &&
+                                   bad20_test.error().contains("import std;"),
+                               "edition = \"20\" test error mentions edition 20 and import std;");
+                }
+            }
         }
     }
 

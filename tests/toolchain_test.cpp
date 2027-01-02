@@ -24,6 +24,11 @@ class FakeProcessRunner final : public argo::process::ProcessRunner {
     return std::ranges::find(args, target) != args.end();
 }
 
+[[nodiscard]] bool has_arg_prefix(const std::vector<std::string>& args, std::string_view prefix) {
+    return std::ranges::any_of(args,
+                               [prefix](const std::string& a) { return a.starts_with(prefix); });
+}
+
 [[nodiscard]] bool has_arg_pair(const std::vector<std::string>& args, std::string_view first,
                                 std::string_view second) {
     for (std::size_t i = 0; i + 1 < args.size(); ++i) {
@@ -1385,6 +1390,205 @@ int main() {
                            "empty probe fallback preserves raw -march=native");
             }
             argo::toolchain::detail::clear_native_arch_cache();
+        }
+    }
+
+    // 17. Multi-edition C++ standards (c++11 .. c++26): helpers, fingerprints, flags,
+    //     empty ModuleMapping filtering, ensure_std_module guard, and real-Clang checks
+    {
+        // 17a. cxx_std_flag, cxx_standard_supports_modules, cxx_standard_supports_import_std
+        CompileOptions def_ed_opts;
+        ctx.expect_eq(def_ed_opts.cxx_standard, std::string("c++23"),
+                      "CompileOptions::cxx_standard defaults to c++23");
+        ctx.expect_eq(argo::toolchain::cxx_std_flag(def_ed_opts), std::string("-std=c++23"),
+                      "cxx_std_flag default is -std=c++23");
+
+        CompileOptions empty_ed_opts = def_ed_opts;
+        empty_ed_opts.cxx_standard.clear();
+        ctx.expect_eq(argo::toolchain::cxx_std_flag(empty_ed_opts), std::string("-std=c++23"),
+                      "cxx_std_flag empty falls back to -std=c++23");
+
+        for (const std::string_view std_name :
+             {"c++11", "c++14", "c++17", "c++20", "c++23", "c++26"}) {
+            CompileOptions ed_opts = debug_opts;
+            ed_opts.cxx_standard = std::string(std_name);
+            ctx.expect_eq(argo::toolchain::cxx_std_flag(ed_opts),
+                          std::format("-std={}", std_name),
+                          std::format("cxx_std_flag formats {}", std_name));
+        }
+
+        // cxx_standard_supports_modules
+        for (const std::string_view s : {"", "c++20", "c++23", "c++26", "c++2a", "c++2b", "c++2c",
+                                         "gnu++20", "gnu++23", "gnu++26"}) {
+            ctx.expect(argo::toolchain::cxx_standard_supports_modules(s),
+                       std::format("cxx_standard_supports_modules('{}') is true", s));
+        }
+        for (const std::string_view s :
+             {"c++11", "c++14", "c++17", "gnu++11", "gnu++14", "gnu++17", "c++98"}) {
+            ctx.expect(!argo::toolchain::cxx_standard_supports_modules(s),
+                       std::format("cxx_standard_supports_modules('{}') is false", s));
+        }
+
+        // cxx_standard_supports_import_std
+        for (const std::string_view s :
+             {"", "c++23", "c++26", "c++2b", "c++2c", "gnu++23", "gnu++26"}) {
+            ctx.expect(argo::toolchain::cxx_standard_supports_import_std(s),
+                       std::format("cxx_standard_supports_import_std('{}') is true", s));
+        }
+        for (const std::string_view s :
+             {"c++20", "c++2a", "gnu++20", "c++17", "c++14", "c++11", "gnu++17"}) {
+            ctx.expect(!argo::toolchain::cxx_standard_supports_import_std(s),
+                       std::format("cxx_standard_supports_import_std('{}') is false", s));
+        }
+
+        // 17b. Fingerprints distinguish standards (and empty matches c++23)
+        auto opts_11 = debug_opts;
+        opts_11.cxx_standard = "c++11";
+        auto opts_17 = debug_opts;
+        opts_17.cxx_standard = "c++17";
+        auto opts_20 = debug_opts;
+        opts_20.cxx_standard = "c++20";
+        auto opts_26 = debug_opts;
+        opts_26.cxx_standard = "c++26";
+
+        ctx.expect_eq(tc.std_fingerprint(empty_ed_opts), tc.std_fingerprint(debug_opts),
+                      "empty cxx_standard matches default c++23 std_fingerprint");
+        ctx.expect(tc.std_fingerprint(opts_26) != tc.std_fingerprint(debug_opts),
+                   "Clang std_fingerprint distinguishes c++23 from c++26");
+        ctx.expect(tc.fingerprint(opts_17) != tc.fingerprint(debug_opts),
+                   "Clang fingerprint distinguishes c++17 from c++23");
+        ctx.expect(tc.fingerprint(opts_20) != tc.fingerprint(opts_26),
+                   "Clang fingerprint distinguishes c++20 from c++26");
+
+        // 17c. Compile args emit configured -std= and skip empty ModuleMapping entries
+        const std::array<ModuleMapping, 2> empty_mappings{
+            ModuleMapping{"std", {}},
+            ModuleMapping{"", "/cache/unused.pcm"},
+        };
+
+        const auto args_11 =
+            tc.source_compile_args("src/a.cpp", "obj/a.o", empty_mappings, opts_11);
+        ctx.expect(has_arg(args_11, "-std=c++11"), "c++11 source_compile_args emits -std=c++11");
+        ctx.expect(!has_arg_prefix(args_11, "-fmodule-file="),
+                   "c++11 source_compile_args skips empty ModuleMapping entries");
+
+        const auto args_17 = tc.source_compile_args("src/a.cpp", "obj/a.o", {}, opts_17);
+        ctx.expect(has_arg(args_17, "-std=c++17"), "c++17 source_compile_args emits -std=c++17");
+        ctx.expect(!has_arg_prefix(args_17, "-fmodule-file="),
+                   "c++17 source_compile_args with empty modules emits zero -fmodule-file=");
+
+        const auto args_20_mod =
+            tc.module_compile_args("src/m.cppm", "pcm/m.pcm", empty_mappings, opts_20);
+        ctx.expect(has_arg(args_20_mod, "-std=c++20"),
+                   "c++20 module_compile_args emits -std=c++20");
+        ctx.expect(!has_arg_prefix(args_20_mod, "-fmodule-file="),
+                   "c++20 module_compile_args skips empty ModuleMapping");
+
+        const auto args_26 = tc.source_compile_args("src/a.cpp", "obj/a.o", std_only, opts_26);
+        ctx.expect(has_arg(args_26, "-std=c++26"), "c++26 source_compile_args emits -std=c++26");
+        ctx.expect(has_arg(args_26, "-fmodule-file=std=/cache/std.pcm"),
+                   "c++26 source_compile_args keeps non-empty ModuleMapping");
+
+        FakeProcessRunner ed_fake;
+        ctx.expect(tc.check_source("src/a.cpp", empty_mappings, opts_17, ed_fake).has_value(),
+                   "Clang check_source succeeds for c++17 with empty ModuleMapping");
+        ctx.expect(tc.build_module_combined("src/m.cppm", "pcm/m.pcm", "obj/m.o", empty_mappings,
+                                            opts_20, ed_fake)
+                       .has_value(),
+                   "Clang build_module_combined succeeds for c++20");
+        ctx.expect(tc.ensure_std_module(tmp->path() / "std_26_mock", opts_26, ed_fake).has_value(),
+                   "Clang ensure_std_module succeeds for c++26");
+        ctx.expect_eq(ed_fake.recorded.size(), std::size_t{3}, "3 multi-edition commands recorded");
+        if (ed_fake.recorded.size() == 3) {
+            ctx.expect(has_arg(ed_fake.recorded[0].args, "-std=c++17"),
+                       "check_source passes -std=c++17");
+            ctx.expect(!has_arg_prefix(ed_fake.recorded[0].args, "-fmodule-file="),
+                       "check_source skips empty ModuleMapping");
+            ctx.expect(has_arg(ed_fake.recorded[1].args, "-std=c++20"),
+                       "build_module_combined passes -std=c++20");
+            ctx.expect(has_arg(ed_fake.recorded[2].args, "-std=c++26"),
+                       "ensure_std_module passes -std=c++26 for c++26");
+        }
+
+        // 17d. ensure_std_module rejects standards < C++23 with 0 subprocess invocations
+        FakeProcessRunner rej_fake;
+        ctx.expect(
+            !tc.ensure_std_module(tmp->path() / "std_rej_17", opts_17, rej_fake).has_value(),
+            "Clang ensure_std_module rejects c++17");
+        ctx.expect(
+            !tc.ensure_std_module(tmp->path() / "std_rej_20", opts_20, rej_fake).has_value(),
+            "Clang ensure_std_module rejects c++20");
+        ctx.expect_eq(rej_fake.recorded.size(), std::size_t{0},
+                      "rejected ensure_std_module runs 0 subprocesses");
+
+        // 17e. Real-Clang E2E: plain C++17 .cpp (empty modules) and C++26 std.pcm + import std
+        if (const auto discovered = argo::toolchain::discover_clang_config()) {
+            auto real_cfg = *discovered;
+            real_cfg.use_global_std_cache = false;
+            const ClangToolchain real_tc(real_cfg);
+            argo::process::PosixProcessRunner real_runner;
+
+            const auto ed_dir = tmp->path() / "real_clang_editions";
+            ctx.expect(argo::fs::create_directories(ed_dir).has_value(),
+                       "create real multi-edition dir");
+
+            // Plain C++17 translation unit with empty modules
+            const auto cpp17_src = ed_dir / "plain17.cpp";
+            const auto cpp17_obj = ed_dir / "plain17.o";
+            const auto cpp17_exe = ed_dir / "plain17";
+            ctx.expect(argo::fs::write_text_file(
+                           cpp17_src,
+                           "#include <optional>\n"
+                           "#if __cplusplus != 201703L\n"
+                           "#error expected C++17\n"
+                           "#endif\n"
+                           "int main() { std::optional<int> v = 42; return *v == 42 ? 0 : 1; }\n")
+                           .has_value(),
+                       "write plain17.cpp");
+            ctx.expect(real_tc.compile_source(cpp17_src, cpp17_obj, {}, opts_17, real_runner)
+                           .has_value(),
+                       "real Clang compiles plain C++17 .cpp with empty modules");
+            const std::array<std::filesystem::path, 1> objs17{cpp17_obj};
+            ctx.expect(real_tc.link_executable(objs17, cpp17_exe, opts_17, real_runner).has_value(),
+                       "real Clang links plain C++17 binary");
+            const auto run17 = real_runner.run(
+                argo::process::CommandSpec{{cpp17_exe.string()}, std::nullopt, true});
+            ctx.expect(run17.has_value() && run17->exit_code == 0,
+                       "real Clang plain C++17 binary runs and exits 0");
+
+            // Real C++26 std.pcm + import std; binary
+            const auto std26_dir = ed_dir / "std26";
+            const auto std26_paths = real_tc.ensure_std_module(std26_dir, opts_26, real_runner);
+            ctx.expect(std26_paths.has_value(),
+                       "real Clang ensure_std_module builds std.pcm under c++26");
+            if (std26_paths) {
+                const auto cpp26_src = ed_dir / "app26.cpp";
+                const auto cpp26_obj = ed_dir / "app26.o";
+                const auto cpp26_exe = ed_dir / "app26";
+                ctx.expect(argo::fs::write_text_file(
+                               cpp26_src,
+                               "import std;\n"
+                               "#if __cplusplus <= 202302L\n"
+                               "#error expected C++26\n"
+                               "#endif\n"
+                               "int main() { return std::string_view(\"26\").size() == 2 ? 0 : 1; }\n")
+                               .has_value(),
+                           "write app26.cpp");
+                const std::array<ModuleMapping, 1> std26_dep{
+                    ModuleMapping{"std", std26_paths->pcm}};
+                ctx.expect(
+                    real_tc.compile_source(cpp26_src, cpp26_obj, std26_dep, opts_26, real_runner)
+                        .has_value(),
+                    "real Clang compiles C++26 import std; source");
+                const std::array<std::filesystem::path, 2> objs26{cpp26_obj, std26_paths->obj};
+                ctx.expect(
+                    real_tc.link_executable(objs26, cpp26_exe, opts_26, real_runner).has_value(),
+                    "real Clang links C++26 binary");
+                const auto run26 = real_runner.run(
+                    argo::process::CommandSpec{{cpp26_exe.string()}, std::nullopt, true});
+                ctx.expect(run26.has_value() && run26->exit_code == 0,
+                           "real Clang C++26 import std; binary runs and exits 0");
+            }
         }
     }
 

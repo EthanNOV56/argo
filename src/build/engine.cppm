@@ -150,6 +150,15 @@ namespace argo::build {
 
 namespace {
 
+[[nodiscard]] std::string_view normalized_cxx_standard(std::string_view std_name) noexcept {
+    return std_name.empty() ? std::string_view("c++23") : std_name;
+}
+
+struct TaggedModuleMapping {
+    argo::toolchain::ModuleMapping mapping;
+    std::string cxx_standard;
+};
+
 [[nodiscard]] bool is_plan_binary_source(const std::filesystem::path& src_dir,
                                          const PackagePlan& plan,
                                          const std::filesystem::path& file) {
@@ -1053,9 +1062,7 @@ std::expected<WorkspaceBuildResult, std::string> compile_workspace_parallel(
     std::vector<PackageCompileLayout> layouts;
     layouts.reserve(pkg_count);
 
-    std::vector<argo::toolchain::ModuleMapping> known_modules = {{"std", std_pcm}};
-    std::map<std::string, std::filesystem::path, std::less<>> pcm_by_mod;
-    pcm_by_mod.emplace("std", std_pcm);
+    std::vector<TaggedModuleMapping> upstream_non_std_modules;
     std::map<std::string, std::string, std::less<>> external_mod_to_pcm_task;
     std::map<std::string, std::pair<std::size_t, std::size_t>, std::less<>> external_mod_owner;
     std::map<std::string, std::vector<std::string>, std::less<>> external_mod_imports;
@@ -1076,8 +1083,28 @@ std::expected<WorkspaceBuildResult, std::string> compile_workspace_parallel(
             return std::unexpected(r.error());
         }
 
+        const std::string_view p_std = normalized_cxx_standard(pkg_opts[p].cxx_standard);
+        const bool pkg_can_modules = argo::toolchain::cxx_standard_supports_modules(p_std);
+        const bool pkg_can_std =
+            !std_pcm.empty() && argo::toolchain::cxx_standard_supports_import_std(p_std);
+
+        std::vector<argo::toolchain::ModuleMapping> pkg_ext_modules;
+        std::map<std::string, std::filesystem::path, std::less<>> pkg_ext_pcm_by_mod;
+        if (pkg_can_modules) {
+            if (pkg_can_std) {
+                pkg_ext_modules.push_back(argo::toolchain::ModuleMapping{"std", std_pcm});
+                pkg_ext_pcm_by_mod.emplace("std", std_pcm);
+            }
+            for (const auto& tm : upstream_non_std_modules) {
+                if (tm.cxx_standard == p_std) {
+                    pkg_ext_modules.push_back(tm.mapping);
+                    pkg_ext_pcm_by_mod.emplace(tm.mapping.name, tm.mapping.pcm);
+                }
+            }
+        }
+
         layouts.push_back(prepare_compile_layout(pkg.root_dir / "src", plans[p], pcm_dir, obj_dir,
-                                                 known_modules, pcm_by_mod, bmi_ext,
+                                                 pkg_ext_modules, pkg_ext_pcm_by_mod, bmi_ext,
                                                  &external_mod_imports));
         pkg_mod_to_pcm_tasks[p] = external_mod_to_pcm_task;
 
@@ -1092,11 +1119,28 @@ std::expected<WorkspaceBuildResult, std::string> compile_workspace_parallel(
 
             // Exclude internal partitions from downstream packages & external consumers!
             if (!mod.is_internal_partition) {
-                known_modules.push_back(argo::toolchain::ModuleMapping{name, pcm_path});
-                pcm_by_mod.emplace(name, pcm_path);
+                upstream_non_std_modules.push_back(TaggedModuleMapping{
+                    argo::toolchain::ModuleMapping{name, pcm_path},
+                    std::string(p_std),
+                });
                 external_mod_to_pcm_task.emplace(name, task_id);
                 external_mod_owner.emplace(name, std::pair{p, i});
                 external_mod_imports.emplace(name, mod.imports);
+            }
+        }
+    }
+
+    std::vector<argo::toolchain::ModuleMapping> known_modules;
+    if (pkg_count > 0) {
+        const std::string_view root_std = normalized_cxx_standard(pkg_opts.back().cxx_standard);
+        if (argo::toolchain::cxx_standard_supports_modules(root_std)) {
+            if (!std_pcm.empty() && argo::toolchain::cxx_standard_supports_import_std(root_std)) {
+                known_modules.push_back(argo::toolchain::ModuleMapping{"std", std_pcm});
+            }
+            for (const auto& tm : upstream_non_std_modules) {
+                if (tm.cxx_standard == root_std) {
+                    known_modules.push_back(tm.mapping);
+                }
             }
         }
     }
@@ -1362,8 +1406,7 @@ build_dependencies(std::span<const ResolvedPackage> pkg_graph, std::span<const P
             "internal error: per-package compile options count does not match package graph");
     }
     DependencyBuildState state;
-    state.known_modules.push_back(argo::toolchain::ModuleMapping{"std", std_pcm});
-    state.pcm_by_mod.emplace("std", std_pcm);
+    std::vector<TaggedModuleMapping> upstream_non_std_modules;
 
     for (std::size_t i = 0; i + 1 < pkg_graph.size(); ++i) {
         const auto& dep = pkg_graph[i];
@@ -1376,18 +1419,40 @@ build_dependencies(std::span<const ResolvedPackage> pkg_graph, std::span<const P
             return std::unexpected(r.error());
         }
 
+        const std::string_view dep_std = normalized_cxx_standard(pkg_opts[i].cxx_standard);
+        const bool dep_can_modules = argo::toolchain::cxx_standard_supports_modules(dep_std);
+        const bool dep_can_std =
+            !std_pcm.empty() && argo::toolchain::cxx_standard_supports_import_std(dep_std);
+
+        std::vector<argo::toolchain::ModuleMapping> dep_ext_modules;
+        std::map<std::string, std::filesystem::path, std::less<>> dep_ext_pcm_by_mod;
+        if (dep_can_modules) {
+            if (dep_can_std) {
+                dep_ext_modules.push_back(argo::toolchain::ModuleMapping{"std", std_pcm});
+                dep_ext_pcm_by_mod.emplace("std", std_pcm);
+            }
+            for (const auto& tm : upstream_non_std_modules) {
+                if (tm.cxx_standard == dep_std) {
+                    dep_ext_modules.push_back(tm.mapping);
+                    dep_ext_pcm_by_mod.emplace(tm.mapping.name, tm.mapping.pcm);
+                }
+            }
+        }
+
         const bool dep_flags_changed = (pkg_flags_changed[i] != 0);
         auto compiled = compile_package_parallel(
-            dep.root_dir / "src", plans[i], dep_pcm_dir, dep_obj_dir, state.known_modules,
-            state.pcm_by_mod, pkg_opts[i], dep_flags_changed,
+            dep.root_dir / "src", plans[i], dep_pcm_dir, dep_obj_dir, dep_ext_modules,
+            dep_ext_pcm_by_mod, pkg_opts[i], dep_flags_changed,
             /*exclude_main_cpp=*/true, jobs, toolchain, runner);
         if (!compiled) {
             return std::unexpected(compiled.error());
         }
 
         for (auto& mod : compiled->new_modules) {
-            state.pcm_by_mod.emplace(mod.name, mod.pcm);
-            state.known_modules.push_back(std::move(mod));
+            upstream_non_std_modules.push_back(TaggedModuleMapping{
+                std::move(mod),
+                std::string(dep_std),
+            });
         }
 
         bool dep_rebuilt = compiled->rebuilt;
@@ -1407,6 +1472,22 @@ build_dependencies(std::span<const ResolvedPackage> pkg_graph, std::span<const P
         }
         if (dep_rebuilt) {
             state.any_rebuilt = true;
+        }
+    }
+
+    if (!pkg_opts.empty()) {
+        const std::string_view root_std = normalized_cxx_standard(pkg_opts.back().cxx_standard);
+        if (argo::toolchain::cxx_standard_supports_modules(root_std)) {
+            if (!std_pcm.empty() && argo::toolchain::cxx_standard_supports_import_std(root_std)) {
+                state.known_modules.push_back(argo::toolchain::ModuleMapping{"std", std_pcm});
+                state.pcm_by_mod.emplace("std", std_pcm);
+            }
+            for (const auto& tm : upstream_non_std_modules) {
+                if (tm.cxx_standard == root_std) {
+                    state.pcm_by_mod.emplace(tm.mapping.name, tm.mapping.pcm);
+                    state.known_modules.push_back(tm.mapping);
+                }
+            }
         }
     }
 

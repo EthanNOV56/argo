@@ -147,9 +147,13 @@ int main() {
         ctx.expect(!argo::manifest::parse_manifest("[package]\nname = \"a\"\n").has_value(),
                    "missing package.version is rejected");
         ctx.expect(!argo::manifest::parse_manifest(
-                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"20\"\n")
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"98\"\n")
                         .has_value(),
-                   "unsupported edition string is rejected");
+                   "unsupported edition string 98 is rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"25\"\n")
+                        .has_value(),
+                   "unsupported edition string 25 is rejected");
         ctx.expect(!argo::manifest::parse_manifest(
                         "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = 23\n")
                         .has_value(),
@@ -1054,6 +1058,115 @@ int main() {
                         "[package]\nname = \"a\"\nversion = \"0.1.0\"\n")
                         .has_value(),
                    "non-table top-level lints rejected");
+    }
+
+    // 12. Multi-Edition C++ support ("11", "14", "17", "20", "23", "26") & helper predicates
+    {
+        static_assert(argo::manifest::is_supported_edition("11"));
+        static_assert(argo::manifest::is_supported_edition("14"));
+        static_assert(argo::manifest::is_supported_edition("17"));
+        static_assert(argo::manifest::is_supported_edition("20"));
+        static_assert(argo::manifest::is_supported_edition("23"));
+        static_assert(argo::manifest::is_supported_edition("26"));
+        static_assert(!argo::manifest::is_supported_edition(""));
+        static_assert(!argo::manifest::is_supported_edition("98"));
+        static_assert(!argo::manifest::is_supported_edition("25"));
+        static_assert(!argo::manifest::is_supported_edition("c++23"));
+
+        static_assert(argo::manifest::edition_year_short("11") == 11);
+        static_assert(argo::manifest::edition_year_short("14") == 14);
+        static_assert(argo::manifest::edition_year_short("17") == 17);
+        static_assert(argo::manifest::edition_year_short("20") == 20);
+        static_assert(argo::manifest::edition_year_short("23") == 23);
+        static_assert(argo::manifest::edition_year_short("26") == 26);
+        static_assert(argo::manifest::edition_year_short("") == 23);
+        static_assert(argo::manifest::edition_year_short("98") == 23);
+
+        static_assert(!argo::manifest::edition_supports_modules("11"));
+        static_assert(!argo::manifest::edition_supports_modules("14"));
+        static_assert(!argo::manifest::edition_supports_modules("17"));
+        static_assert(argo::manifest::edition_supports_modules("20"));
+        static_assert(argo::manifest::edition_supports_modules("23"));
+        static_assert(argo::manifest::edition_supports_modules("26"));
+        static_assert(argo::manifest::edition_supports_modules(""));
+
+        static_assert(!argo::manifest::edition_supports_import_std("11"));
+        static_assert(!argo::manifest::edition_supports_import_std("14"));
+        static_assert(!argo::manifest::edition_supports_import_std("17"));
+        static_assert(!argo::manifest::edition_supports_import_std("20"));
+        static_assert(argo::manifest::edition_supports_import_std("23"));
+        static_assert(argo::manifest::edition_supports_import_std("26"));
+        static_assert(argo::manifest::edition_supports_import_std(""));
+
+        constexpr std::array<std::string_view, 6> kEditions = {"11", "14", "17", "20", "23", "26"};
+        for (const std::string_view ed : kEditions) {
+            ctx.expect(argo::manifest::is_supported_edition(ed),
+                       std::format("edition '{}' is supported", ed));
+            ctx.expect_eq(argo::manifest::edition_to_cxx_standard(ed), "c++" + std::string(ed),
+                          std::format("edition_to_cxx_standard({})", ed));
+            ctx.expect_eq(argo::manifest::edition_to_std_flag(ed), "-std=c++" + std::string(ed),
+                          std::format("edition_to_std_flag({})", ed));
+
+            const auto toml = std::format("[package]\nname = \"ed{}\"\nversion = \"0.1.0\"\n"
+                                          "edition = \"{}\"\n",
+                                          ed, ed);
+            const auto parsed = argo::manifest::parse_manifest(toml);
+            ctx.expect(parsed.has_value(), std::format("manifest with edition '{}' parses", ed));
+            if (parsed) {
+                ctx.expect_eq(parsed->package.edition, std::string(ed),
+                              std::format("parsed package.edition == '{}'", ed));
+            }
+        }
+        ctx.expect_eq(argo::manifest::edition_to_cxx_standard(""), std::string("c++23"),
+                      "empty edition defaults to c++23");
+        ctx.expect_eq(argo::manifest::edition_to_std_flag(""), std::string("-std=c++23"),
+                      "empty edition std flag defaults to -std=c++23");
+
+        // Error message on unsupported edition lists all supported editions
+        for (const std::string_view bad_ed : {"98", "25", "03", "c++20"}) {
+            const auto bad = argo::manifest::parse_manifest(
+                std::format("[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"{}\"\n",
+                            bad_ed));
+            ctx.expect(!bad.has_value(), std::format("edition '{}' is rejected", bad_ed));
+            if (!bad) {
+                ctx.expect(bad.error().contains("\"11\"") && bad.error().contains("\"14\"") &&
+                               bad.error().contains("\"17\"") && bad.error().contains("\"20\"") &&
+                               bad.error().contains("\"23\"") && bad.error().contains("\"26\""),
+                           "unsupported edition error lists all supported editions");
+            }
+        }
+
+        // Workspace inheritance of non-23 editions
+        for (const std::string_view ws_ed : {"11", "17", "20", "26"}) {
+            const auto ws_toml = std::format("[workspace]\nmembers = [\"m\"]\n"
+                                             "[workspace.package]\n"
+                                             "version = \"0.3.0\"\n"
+                                             "edition = \"{}\"\n",
+                                             ws_ed);
+            const auto ws_res = argo::manifest::parse_manifest(ws_toml);
+            ctx.expect(ws_res.has_value() && ws_res->workspace.has_value(),
+                       std::format("workspace.package.edition = '{}' parses", ws_ed));
+            if (ws_res && ws_res->workspace) {
+                ctx.expect(ws_res->workspace->package_defaults.edition ==
+                               std::optional<std::string>{std::string(ws_ed)},
+                           std::format("workspace package default edition == '{}'", ws_ed));
+                auto mem = argo::manifest::parse_manifest(
+                    "[package]\nname = \"m\"\nversion = { workspace = true }\n"
+                    "edition = { workspace = true }\n");
+                ctx.expect(mem.has_value(), "member inheriting non-23 edition parses");
+                if (mem) {
+                    const auto inh = argo::manifest::resolve_workspace_inheritance(
+                        *mem, *ws_res->workspace, "/ws");
+                    ctx.expect(inh.has_value(), "resolve_workspace_inheritance succeeds");
+                    ctx.expect_eq(mem->package.edition, std::string(ws_ed),
+                                  std::format("member inherited edition '{}'", ws_ed));
+                }
+            }
+        }
+        ctx.expect(!argo::manifest::parse_manifest("[workspace]\nmembers = []\n"
+                                                   "[workspace.package]\nedition = \"98\"\n")
+                        .has_value(),
+                   "workspace.package.edition = 98 is rejected");
     }
 
     return ctx.summary();

@@ -146,11 +146,59 @@ struct Manifest {
     bool is_synthesized = false;
 };
 
+// ---------------------------------------------------------------------------
+// Edition helpers (C++11, C++14, C++17, C++20, C++23, C++26; default "23")
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] constexpr bool is_supported_edition(std::string_view edition) noexcept {
+    return edition == "11" || edition == "14" || edition == "17" || edition == "20" ||
+           edition == "23" || edition == "26";
+}
+
+[[nodiscard]] constexpr int edition_year_short(std::string_view edition) noexcept {
+    if (edition == "11") {
+        return 11;
+    }
+    if (edition == "14") {
+        return 14;
+    }
+    if (edition == "17") {
+        return 17;
+    }
+    if (edition == "20") {
+        return 20;
+    }
+    if (edition == "26") {
+        return 26;
+    }
+    return 23;
+}
+
+[[nodiscard]] constexpr bool edition_supports_modules(std::string_view edition) noexcept {
+    return edition_year_short(edition) >= 20;
+}
+
+[[nodiscard]] constexpr bool edition_supports_import_std(std::string_view edition) noexcept {
+    return edition_year_short(edition) >= 23;
+}
+
+[[nodiscard]] inline std::string edition_to_cxx_standard(std::string_view edition) {
+    if (edition.empty() || !is_supported_edition(edition)) {
+        return "c++23";
+    }
+    return "c++" + std::string(edition);
+}
+
+[[nodiscard]] inline std::string edition_to_std_flag(std::string_view edition) {
+    return "-std=" + edition_to_cxx_standard(edition);
+}
+
 // Parses raw `Argo.toml` text into a validated `Manifest`.
 // Rules:
 // - Must contain at least one of `[package]` or `[workspace]`.
 // - `[package]`: `name` required non-empty; `version` required non-empty string or
-//   `{ workspace = true }`; `edition` defaults to `"23"` (only `"23"` or `{ workspace = true }`).
+//   `{ workspace = true }`; `edition` defaults to `"23"` (accepts `"11"`, `"14"`, `"17"`,
+//   `"20"`, `"23"`, `"26"`, or `{ workspace = true }`).
 // - `[profile.dev]` / `[profile.release]`: optional (`opt_level` 0..3, `debug` bool, `flags`).
 // - `[build]`: optional (`flags`, `include_dirs`, `defines`, `links`, `pkg_config`, `scanner`).
 // - `[dependencies]` / `[dev-dependencies]` / `[build-dependencies]`: registry shorthand,
@@ -257,21 +305,24 @@ parse_package_section(const argo::toml::Table& pkg_tbl) {
             "Argo.toml has invalid 'package.version' (expected string or { workspace = true })");
     }
 
-    // edition (defaults to "23"; accepts "23" or { workspace = true })
+    // edition (defaults to "23"; accepts "11", "14", "17", "20", "23", "26", or { workspace = true })
     pkg.edition = "23";
     if (const auto ed_it = pkg_tbl.find("edition"); ed_it != pkg_tbl.end()) {
         if (const auto ed = ed_it->second.as_string()) {
-            if (*ed != "23") {
-                return std::unexpected(
-                    "Argo.toml has unsupported 'package.edition' (only \"23\" is supported)");
+            if (!is_supported_edition(*ed)) {
+                return std::unexpected(std::format(
+                    "Argo.toml has unsupported 'package.edition' '{}' (supported: \"11\", "
+                    "\"14\", \"17\", \"20\", \"23\", \"26\")",
+                    *ed));
             }
             pkg.edition = std::string(*ed);
         } else if (is_workspace_true_table(ed_it->second)) {
             pkg.edition.clear();
             pkg.inherit_edition = true;
         } else {
-            return std::unexpected("Argo.toml has unsupported 'package.edition' (expected \"23\" "
-                                   "or { workspace = true })");
+            return std::unexpected(
+                "Argo.toml has unsupported 'package.edition' (expected \"11\", \"14\", \"17\", "
+                "\"20\", \"23\", \"26\", or { workspace = true })");
         }
     }
 
@@ -1079,9 +1130,10 @@ parse_workspace_section(const argo::toml::Document& doc) {
         }
         if (ws_pkg->contains("edition")) {
             const auto e = doc.get_string("workspace.package", "edition");
-            if (!e || *e != "23") {
+            if (!e || !is_supported_edition(*e)) {
                 return std::unexpected(
-                    "invalid 'workspace.package.edition' (only \"23\" is supported)");
+                    "invalid 'workspace.package.edition' (supported: \"11\", \"14\", \"17\", "
+                    "\"20\", \"23\", \"26\")");
             }
             ws.package_defaults.edition = std::string(*e);
         }

@@ -57,9 +57,10 @@ constexpr std::string_view kGlobalFlags =
     "-V --version -h --help";
 
 constexpr std::array<SubcommandMeta, 34> kSubcommandSpecs = {{
-    {"new", "Create a new C++23 project directory", "--bin --lib --vcs --ide --no-compdb", ""},
-    {"init", "Initialize a C++23 project in an existing directory",
-     "--bin --lib --vcs --ide --no-compdb", ""},
+    {"new", "Create a new C++ project directory", "--bin --lib --edition --vcs --ide --no-compdb",
+     ""},
+    {"init", "Initialize a C++ project in an existing directory",
+     "--bin --lib --edition --vcs --ide --no-compdb", ""},
     {"build", "Compile targets",
      "--release -j --jobs --bin --bins --example --examples --test --tests --bench --benches "
      "--all-targets --timings -F --features --all-features --no-default-features --pgo-generate "
@@ -234,6 +235,9 @@ static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
            "        --toolchain)\n"
            "            COMPREPLY=( $(compgen -W \"clang gcc\" -- \"$cur\") )\n"
            "            return 0 ;;\n"
+           "        --edition)\n"
+           "            COMPREPLY=( $(compgen -W \"11 14 17 20 23 26\" -- \"$cur\") )\n"
+           "            return 0 ;;\n"
            "        --vcs)\n"
            "            COMPREPLY=( $(compgen -W \"git none\" -- \"$cur\") )\n"
            "            return 0 ;;\n"
@@ -399,6 +403,8 @@ static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
                 out += " '--bench[Benchmark target]:bench:_argo_bench_targets'";
             } else if (flag == "--timings") {
                 out += " '--timings[Emit timing reports]::format:(html json html,json)'";
+            } else if (flag == "--edition") {
+                out += " '--edition[C++ standard edition]:edition:(11 14 17 20 23 26)'";
             } else if (flag == "--vcs") {
                 out += " '--vcs[Version control system]:vcs:(git none)'";
             } else if (flag == "--ide") {
@@ -537,6 +543,10 @@ static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
                 } else if (flag == "--timings") {
                     out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
                                        "-xa 'html json html,json'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--edition") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-xa '11 14 17 20 23 26' -d 'C++ standard edition'\n",
                                        spec.name, long_opt);
                 } else if (flag == "--vcs") {
                     out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "

@@ -210,6 +210,88 @@ int main() {
         const std::array<std::string_view, 4> args{"new", "demo", "--ide", "notepad"};
         ctx.expect(!parse_args(args).has_value(), "new rejects invalid --ide");
     }
+    // `new` and `init` --edition support
+    {
+        const std::array<std::string_view, 2> args{"new", "demo"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<NewCommand>(*res).edition == "23",
+                   "new defaults to edition 23");
+    }
+    {
+        const std::array<std::string_view, 1> args{"init"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::get<InitCommand>(*res).edition == "23",
+                   "init defaults to edition 23");
+    }
+    {
+        const std::array<std::string_view, 4> args{"new", "foo", "--edition", "17"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "new foo --edition 17 succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<NewCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->path == "foo" && cmd->kind == ProjectKind::Bin &&
+                           cmd->edition == "17",
+                       "new foo --edition 17 sets edition=17");
+        }
+    }
+    {
+        const std::array<std::string_view, 4> args{"new", "foo", "--edition=26", "--lib"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "new foo --edition=26 --lib succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<NewCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->path == "foo" && cmd->kind == ProjectKind::Lib &&
+                           cmd->edition == "26",
+                       "new foo --edition=26 --lib sets kind=Lib, edition=26");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"init", "--edition", "20"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "init --edition 20 succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<InitCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->path.empty() && cmd->kind == ProjectKind::Bin &&
+                           cmd->edition == "20",
+                       "init --edition 20 sets edition=20");
+        }
+    }
+    for (const std::string_view ed : {"11", "14", "17", "20", "23", "26"}) {
+        const std::array<std::string_view, 4> new_args{"new", "proj", "--edition", ed};
+        const auto nres = parse_args(new_args);
+        ctx.expect(nres.has_value() && std::get<NewCommand>(*nres).edition == ed,
+                   std::format("new accepts --edition {}", ed));
+
+        const std::array<std::string_view, 3> init_args{"init", "--edition", ed};
+        const auto ires = parse_args(init_args);
+        ctx.expect(ires.has_value() && std::get<InitCommand>(*ires).edition == ed,
+                   std::format("init accepts --edition {}", ed));
+    }
+    for (const std::string_view bad_ed : {"98", "25", "03", "c++17", ""}) {
+        const std::array<std::string_view, 4> new_args{"new", "foo", "--edition", bad_ed};
+        ctx.expect(!parse_args(new_args).has_value(),
+                   std::format("new rejects invalid --edition '{}'", bad_ed));
+
+        const std::array<std::string_view, 3> init_args{"init", "--edition", bad_ed};
+        ctx.expect(!parse_args(init_args).has_value(),
+                   std::format("init rejects invalid --edition '{}'", bad_ed));
+    }
+    {
+        const std::array<std::string_view, 3> args{"new", "foo", "--edition"};
+        ctx.expect(!parse_args(args).has_value(), "new rejects --edition without value");
+    }
+    {
+        const std::array<std::string_view, 3> args{"new", "foo", "--edition="};
+        ctx.expect(!parse_args(args).has_value(), "new rejects empty --edition=");
+    }
+    {
+        const auto new_help = usage_text_for("new");
+        const auto init_help = usage_text_for("init");
+        ctx.expect(new_help.has_value() && new_help->find("--edition") != std::string_view::npos,
+                   "usage_text_for(\"new\") documents --edition");
+        ctx.expect(init_help.has_value() && init_help->find("--edition") != std::string_view::npos,
+                   "usage_text_for(\"init\") documents --edition");
+    }
     {
         const std::array<std::string_view, 1> args{"ide"};
         const auto res = parse_args(args);

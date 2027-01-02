@@ -3,6 +3,7 @@ export module argo.cli;
 import std;
 import argo.build.ide;
 import argo.cmd.scaffold;
+import argo.manifest;
 import argo.toolchain;
 import argo.ui;
 
@@ -38,18 +39,19 @@ struct GlobalOptions {
     std::optional<std::filesystem::path> pgo_use = std::nullopt;
 };
 
-// Parsed representation of `argo new <path> [--bin | --lib] [--vcs <git|none>] [--ide <...>]
-// [--no-compdb]`.
+// Parsed representation of `argo new <path> [--bin | --lib] [--edition <11|14|17|20|23|26>]
+// [--vcs <git|none>] [--ide <...>] [--no-compdb]`.
 struct NewCommand {
     std::filesystem::path path = {};
     argo::cmd::ProjectKind kind = argo::cmd::ProjectKind::Bin;
     argo::cmd::VcsKind vcs = argo::cmd::VcsKind::Git;
     argo::build::ide::IdeKind ide = argo::build::ide::IdeKind::Auto;
     bool no_compdb = false;
+    std::string edition = "23";
 };
 
-// Parsed representation of `argo init [path] [--bin | --lib] [--vcs <git|none>] [--ide <...>]
-// [--no-compdb]`.
+// Parsed representation of `argo init [path] [--bin | --lib] [--edition <11|14|17|20|23|26>]
+// [--vcs <git|none>] [--ide <...>] [--no-compdb]`.
 // An empty `path` means "initialize in the current working directory".
 struct InitCommand {
     std::filesystem::path path = {};
@@ -57,6 +59,7 @@ struct InitCommand {
     argo::cmd::VcsKind vcs = argo::cmd::VcsKind::Git;
     argo::build::ide::IdeKind ide = argo::build::ide::IdeKind::Auto;
     bool no_compdb = false;
+    std::string edition = "23";
 };
 
 // Parsed representation of `argo build [--release] [-j <N>] [--bin <name> | --bins]
@@ -637,6 +640,7 @@ struct ScaffoldArgs {
     argo::cmd::VcsKind vcs = argo::cmd::VcsKind::Git;
     argo::build::ide::IdeKind ide = argo::build::ide::IdeKind::Auto;
     bool no_compdb = false;
+    std::string edition = "23";
 };
 
 [[nodiscard]] std::expected<ScaffoldArgs, std::string>
@@ -650,6 +654,19 @@ parse_scaffold_args(std::span<const std::string_view> rest, std::string_view cmd
             if (!*g) {
                 return std::unexpected(g->error());
             }
+            continue;
+        }
+        if (auto ed_val = try_parse_value_flag(rest, i, "--edition")) {
+            if (!*ed_val) {
+                return std::unexpected(ed_val->error());
+            }
+            if (!argo::manifest::is_supported_edition(**ed_val)) {
+                return std::unexpected(std::format(
+                    "invalid --edition value '{}' (expected \"11\", \"14\", \"17\", \"20\", "
+                    "\"23\", or \"26\")",
+                    **ed_val));
+            }
+            result.edition = std::string(**ed_val);
             continue;
         }
         if (auto vcs_val = try_parse_value_flag(rest, i, "--vcs")) {
@@ -2204,15 +2221,17 @@ struct SubcommandHelpEntry {
 
 constexpr std::array<SubcommandHelpEntry, 34> kSubcommandHelp = {{
     {"new",
-     "Create a new C++23 Argo project directory\n\n"
+     "Create a new C++ Argo project directory\n\n"
      "Usage:\n"
      "  argo new <path> [options]\n\n"
      "Description:\n"
-     "  Scaffolds a new binary (default) or library C++23 module project at <path>,\n"
-     "  initializing Git and IDE/clangd configuration unless disabled.\n\n"
+     "  Scaffolds a new binary (default) or library C++ project at <path> using\n"
+     "  the selected C++ edition (default: 23), initializing Git and IDE/clangd\n"
+     "  configuration unless disabled.\n\n"
      "Options:\n"
      "  --bin                           Create a binary application project (default)\n"
      "  --lib                           Create a library project\n"
+     "  --edition <11|14|17|20|23|26>   Set C++ standard edition (default: 23)\n"
      "  --vcs <git|none>                Initialize version control (default: git)\n"
      "  --ide <auto|zed|vscode|cursor|antigravity|clion|nvim|helix|none>\n"
      "                                  Configure IDE clangd/LSP integration (default: auto)\n"
@@ -2220,17 +2239,19 @@ constexpr std::array<SubcommandHelpEntry, 34> kSubcommandHelp = {{
      "  -h, --help                      Show help for 'new'\n\n"
      "Examples:\n"
      "  argo new my-app\n"
-     "  argo new my-lib --lib --vcs none --ide zed\n"},
+     "  argo new my-app --edition 17\n"
+     "  argo new my-lib --lib --edition 20 --vcs none --ide zed\n"},
     {"init",
-     "Initialize a C++23 Argo project in an existing directory\n\n"
+     "Initialize a C++ Argo project in an existing directory\n\n"
      "Usage:\n"
      "  argo init [path] [options]\n\n"
      "Description:\n"
-     "  Initializes Argo.toml and starter C++23 sources in [path] (defaults to the\n"
-     "  current working directory).\n\n"
+     "  Initializes Argo.toml and edition-appropriate starter C++ sources in [path]\n"
+     "  (defaults to the current working directory).\n\n"
      "Options:\n"
      "  --bin                           Initialize as a binary project (default)\n"
      "  --lib                           Initialize as a library project\n"
+     "  --edition <11|14|17|20|23|26>   Set C++ standard edition (default: 23)\n"
      "  --vcs <git|none>                Initialize version control (default: git)\n"
      "  --ide <auto|zed|vscode|cursor|antigravity|clion|nvim|helix|none>\n"
      "                                  Configure IDE clangd/LSP integration (default: auto)\n"
@@ -2238,7 +2259,7 @@ constexpr std::array<SubcommandHelpEntry, 34> kSubcommandHelp = {{
      "  -h, --help                      Show help for 'init'\n\n"
      "Examples:\n"
      "  argo init\n"
-     "  argo init ./existing-dir --lib --no-compdb\n"},
+     "  argo init ./existing-dir --lib --edition 17 --no-compdb\n"},
     {"build",
      "Compile the current package or workspace targets\n\n"
      "Usage:\n"
@@ -2973,9 +2994,9 @@ std::string_view usage_text() noexcept {
            "  -V, --version                   Print version information\n"
            "  -h, --help                      Show this help message\n\n"
            "Commands:\n"
-           "  new <path> [--bin|--lib] [--vcs <git|none>] [--ide <auto|zed|vscode|...>]\n"
+           "  new <path> [--bin|--lib] [--edition <11|14|17|20|23|26>] [--vcs <git|none>] [--ide <...>]\n"
            "                                  Create a new project directory\n"
-           "  init [path] [--bin|--lib] [--vcs <git|none>] [--ide <auto|zed|vscode|...>]\n"
+           "  init [path] [--bin|--lib] [--edition <11|14|17|20|23|26>] [--vcs <git|none>] [--ide <...>]\n"
            "                                  Initialize a project in an existing directory\n"
            "  build [--release] [--timings]   Compile targets "
            "(--bin/--bins/--example/--tests/...)\n"
@@ -3087,14 +3108,15 @@ std::expected<CliInvocation, std::string> parse_invocation(std::span<const std::
             return std::unexpected("missing required argument <path> for 'new'");
         }
         cmd = NewCommand{std::move(*parsed->path), parsed->kind, parsed->vcs, parsed->ide,
-                         parsed->no_compdb};
+                         parsed->no_compdb, std::move(parsed->edition)};
     } else if (subcmd == "init") {
         auto parsed = parse_scaffold_args(rest, "init", gstate);
         if (!parsed) {
             return std::unexpected(parsed.error());
         }
         cmd = InitCommand{parsed->path.value_or(std::filesystem::path{}), parsed->kind,
-                          parsed->vcs, parsed->ide, parsed->no_compdb};
+                          parsed->vcs, parsed->ide, parsed->no_compdb,
+                          std::move(parsed->edition)};
     } else if (subcmd == "build") {
         cmd = parse_build_args(rest, gstate);
     } else if (subcmd == "run") {

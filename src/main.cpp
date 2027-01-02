@@ -476,7 +476,11 @@ struct Dispatcher {
     }
 
     [[nodiscard]] Result<int> operator()(const argo::cli::NewCommand& cmd) const {
-        if (auto res = argo::cmd::new_project(cmd.path, cmd.kind); !res) {
+        const argo::cmd::ScaffoldOptions opts{
+            .kind = cmd.kind,
+            .edition = cmd.edition,
+        };
+        if (auto res = argo::cmd::new_project(cmd.path, opts); !res) {
             return std::unexpected(res.error());
         }
         reporter.status("Creating", std::format("{} `{}` package", kind_label(cmd.kind),
@@ -487,7 +491,11 @@ struct Dispatcher {
 
     [[nodiscard]] Result<int> operator()(const argo::cli::InitCommand& cmd) const {
         const std::filesystem::path target = cmd.path.empty() ? cwd : cmd.path;
-        if (auto res = argo::cmd::init_project(target, cmd.kind); !res) {
+        const argo::cmd::ScaffoldOptions opts{
+            .kind = cmd.kind,
+            .edition = cmd.edition,
+        };
+        if (auto res = argo::cmd::init_project(target, opts); !res) {
             return std::unexpected(res.error());
         }
         reporter.status("Creating", std::format("{} `{}` package", kind_label(cmd.kind),

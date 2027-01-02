@@ -35,9 +35,35 @@ struct CompileOptions {
     std::filesystem::path depfile = {};       // Optional -MMD -MF <depfile> output path
     std::vector<std::string> link_flags = {}; // Raw linker flags emitted at link time only
     std::vector<std::string> system_include_dirs = {}; // Emits -isystem <dir>
+    std::string cxx_standard = "c++23";                // Emits -std=<cxx_standard> for C++ TUs
 
     [[nodiscard]] static CompileOptions for_profile(BuildProfile profile);
 };
+
+// Returns `"-std=" + (opts.cxx_standard.empty() ? "c++23" : opts.cxx_standard)`.
+[[nodiscard]] std::string cxx_std_flag(const CompileOptions& opts);
+
+// Returns true for C++ standards supporting C++20 modules (C++20/23/26 and empty default).
+[[nodiscard]] constexpr bool cxx_standard_supports_modules(std::string_view std_name) noexcept {
+    if (std_name.empty()) {
+        return true;
+    }
+    return std_name == "c++20" || std_name == "c++23" || std_name == "c++26" ||
+           std_name == "c++2a" || std_name == "c++2b" || std_name == "c++2c" ||
+           std_name == "gnu++20" || std_name == "gnu++23" || std_name == "gnu++26" ||
+           std_name == "gnu++2a" || std_name == "gnu++2b" || std_name == "gnu++2c";
+}
+
+// Returns true for C++ standards supporting `import std;` (C++23/26 and empty default).
+[[nodiscard]] constexpr bool
+cxx_standard_supports_import_std(std::string_view std_name) noexcept {
+    if (std_name.empty()) {
+        return true;
+    }
+    return std_name == "c++23" || std_name == "c++26" || std_name == "c++2b" ||
+           std_name == "c++2c" || std_name == "gnu++23" || std_name == "gnu++26" ||
+           std_name == "gnu++2b" || std_name == "gnu++2c";
+}
 
 struct StdModulePaths {
     std::filesystem::path pcm;
@@ -482,6 +508,10 @@ CompileOptions CompileOptions::for_profile(BuildProfile profile) {
     std::abort();
 }
 
+std::string cxx_std_flag(const CompileOptions& opts) {
+    return "-std=" + (opts.cxx_standard.empty() ? std::string("c++23") : opts.cxx_standard);
+}
+
 namespace detail {
 
 bool is_pcm_compat_flag(std::string_view flag) noexcept {
@@ -755,10 +785,10 @@ std::string_view normalize_lto_mode(std::string_view lto) noexcept {
 }
 
 bool is_cpp_only_flag(std::string_view flag) noexcept {
-    return flag.starts_with("-std=c++") || flag.starts_with("-stdlib=") ||
-           flag.starts_with("-fmodules") || flag.starts_with("-fmodule-") ||
-           flag == "-fno-exceptions" || flag == "-fno-rtti" || flag == "-Weffc++" ||
-           flag == "-Wold-style-cast" || flag == "-Woverloaded-virtual" ||
+    return flag.starts_with("-std=c++") || flag.starts_with("-std=gnu++") ||
+           flag.starts_with("-stdlib=") || flag.starts_with("-fmodules") ||
+           flag.starts_with("-fmodule-") || flag == "-fno-exceptions" || flag == "-fno-rtti" ||
+           flag == "-Weffc++" || flag == "-Wold-style-cast" || flag == "-Woverloaded-virtual" ||
            flag == "-Wnon-virtual-dtor";
 }
 
@@ -1594,10 +1624,13 @@ void append_user_compile_flags(std::vector<std::string>& args, const CompileOpti
     }
 }
 
-// Appends `-fmodule-file=<name>=<pcm>` for every module dependency.
+// Appends `-fmodule-file=<name>=<pcm>` for every module dependency with a non-empty PCM path.
 void append_module_files(std::vector<std::string>& args,
                          std::span<const ModuleMapping> module_deps) {
     for (const auto& mod : module_deps) {
+        if (mod.pcm.empty() || mod.name.empty()) {
+            continue;
+        }
         args.push_back(std::format("-fmodule-file={}={}", mod.name, mod.pcm.string()));
     }
 }
@@ -1959,9 +1992,10 @@ std::string ClangToolchain::effective_c_compiler() const {
 
 std::string ClangToolchain::fingerprint(const CompileOptions& opts) const {
     const std::string pgo_meta = detail::pgo_profile_fingerprint_token(opts.pgo_use);
+    const std::string std_flag = cxx_std_flag(opts);
     std::string payload = std::format(
-        "clang|{}|{}|{}|O{}|g{}|T{}|pic{}|lto{}|pgog{}|pgou{}|pgom{}|rbmi2", config_.compiler,
-        config_.linker, config_.std_cppm.string(), opts.opt_level, opts.debug ? 1 : 0,
+        "clang|{}|{}|{}|{}|O{}|g{}|T{}|pic{}|lto{}|pgog{}|pgou{}|pgom{}|rbmi2", config_.compiler,
+        config_.linker, config_.std_cppm.string(), std_flag, opts.opt_level, opts.debug ? 1 : 0,
         opts.target_triple, opts.pic ? 1 : 0, detail::normalize_lto_mode(opts.lto),
         opts.pgo_generate ? 1 : 0, opts.pgo_use.string(), pgo_meta);
     auto append_list = [&](std::string_view tag, std::span<const std::string> items) {
@@ -1983,9 +2017,14 @@ std::string ClangToolchain::fingerprint(const CompileOptions& opts) const {
 }
 
 std::string ClangToolchain::std_fingerprint(const CompileOptions& opts) const {
+    const std::string std_flag = cxx_std_flag(opts);
     std::string payload =
         std::format("clang-std-v2|{}|{}|O{}|g{}", config_.compiler, config_.std_cppm.string(),
                     opts.opt_level, opts.debug ? 1 : 0);
+    if (std_flag != "-std=c++23") {
+        payload += '\x1f';
+        payload += std_flag;
+    }
     if (!opts.target_triple.empty()) {
         payload += "\x1f--target=";
         payload += opts.target_triple;
@@ -2017,7 +2056,7 @@ std::string ClangToolchain::std_fingerprint(const CompileOptions& opts) const {
 std::vector<std::string> ClangToolchain::module_compile_args(
     const std::filesystem::path& source_cppm, const std::filesystem::path& output_pcm,
     std::span<const ModuleMapping> module_deps, const CompileOptions& opts) const {
-    std::vector<std::string> args = {config_.compiler, "-std=c++23", "-stdlib=libc++"};
+    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts), "-stdlib=libc++"};
     append_user_compile_flags(args, opts, /*include_codegen_opt=*/false);
     append_module_files(args, module_deps);
     detail::append_depfile_flags(args, opts.depfile);
@@ -2031,7 +2070,7 @@ std::vector<std::string> ClangToolchain::module_compile_args(
 std::vector<std::string> ClangToolchain::source_compile_args(
     const std::filesystem::path& source, const std::filesystem::path& output_obj,
     std::span<const ModuleMapping> module_deps, const CompileOptions& opts) const {
-    std::vector<std::string> args = {config_.compiler, "-std=c++23", "-stdlib=libc++"};
+    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts), "-stdlib=libc++"};
     append_user_compile_flags(args, opts, /*include_codegen_opt=*/true);
     append_module_files(args, module_deps);
     detail::append_depfile_flags(args, opts.depfile);
@@ -2094,6 +2133,11 @@ std::filesystem::path ClangToolchain::resolve_std_dir(const std::filesystem::pat
 std::expected<StdModulePaths, std::string>
 ClangToolchain::ensure_std_module(const std::filesystem::path& out_dir, const CompileOptions& opts,
                                   argo::process::ProcessRunner& runner) const {
+    if (!cxx_standard_supports_import_std(opts.cxx_standard)) {
+        return std::unexpected(std::format(
+            "C++ standard '{}' does not support 'import std;' (requires C++23 or later)",
+            opts.cxx_standard));
+    }
     if (auto r = argo::fs::create_directories(out_dir); !r) {
         return std::unexpected(r.error());
     }
@@ -2119,7 +2163,7 @@ ClangToolchain::ensure_std_module(const std::filesystem::path& out_dir, const Co
 
     // Single-invocation Reduced BMI + object compilation for `std.cppm` avoids
     // serializing + deserializing the 33 MB `std.pcm` twice on cold builds.
-    std::vector<std::string> args = {config_.compiler, "-std=c++23", "-stdlib=libc++"};
+    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts), "-stdlib=libc++"};
     append_codegen_flags(args, opts, /*include_pgo=*/false, /*include_preprocessor_defines=*/true);
     args.push_back("-Wno-reserved-module-identifier");
     args.push_back("-I" + config_.std_cppm.parent_path().string());
@@ -2184,7 +2228,7 @@ std::expected<bool, std::string> ClangToolchain::build_module_combined(
     const std::filesystem::path& output_obj, std::span<const ModuleMapping> module_deps,
     const CompileOptions& opts, argo::process::ProcessRunner& runner) const {
     const auto tmp_pcm = detail::make_unique_tmp_path(output_pcm);
-    std::vector<std::string> args = {config_.compiler, "-std=c++23", "-stdlib=libc++"};
+    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts), "-stdlib=libc++"};
     append_user_compile_flags(args, opts, /*include_codegen_opt=*/true);
     append_module_files(args, module_deps);
     detail::append_depfile_flags(args, opts.depfile);
@@ -2246,7 +2290,7 @@ std::expected<void, std::string>
 ClangToolchain::check_source(const std::filesystem::path& source,
                              std::span<const ModuleMapping> module_deps, const CompileOptions& opts,
                              argo::process::ProcessRunner& runner) const {
-    std::vector<std::string> args = {config_.compiler, "-std=c++23", "-stdlib=libc++"};
+    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts), "-stdlib=libc++"};
     append_user_compile_flags(args, opts, /*include_codegen_opt=*/false);
     append_module_files(args, module_deps);
     args.push_back("-fsyntax-only");

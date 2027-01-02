@@ -182,28 +182,47 @@ plan_targets(std::span<const BinaryTarget> targets, std::string_view filter,
              const std::filesystem::path& targets_dir,
              const std::filesystem::path& targets_obj_dir,
              const std::map<std::string, std::filesystem::path, std::less<>>& pcm_by_mod,
-             ScanCache* scan_cache) {
+             ScanCache* scan_cache, std::string_view pkg_name, std::string_view edition) {
+    const bool supports_modules = argo::manifest::edition_supports_modules(edition);
+    const bool supports_import_std = argo::manifest::edition_supports_import_std(edition);
+    const int ed_yr = argo::manifest::edition_year_short(edition);
+    const std::string ed_str =
+        edition.empty() ? std::to_string(ed_yr) : std::string(edition);
+
     std::vector<PlannedTarget> planned;
     for (const auto& target : targets) {
         if (!filter.empty() && !target.name.contains(filter)) {
             continue;
         }
-        const auto deps = scan_file_cached(target.source_path, scan_cache);
-        if (!deps) {
-            return std::unexpected(deps.error());
-        }
-        for (const auto& imp : deps->imports) {
-            if (!pcm_by_mod.contains(imp)) {
-                return std::unexpected(std::format("'{}' imports unknown module '{}'",
-                                                   target.source_path.string(), imp));
+        std::vector<std::filesystem::path> inputs;
+        if (!supports_modules) {
+            inputs.push_back(target.source_path);
+        } else {
+            const auto deps = scan_file_cached(target.source_path, scan_cache);
+            if (!deps) {
+                return std::unexpected(deps.error());
             }
+            for (const auto& imp : deps->imports) {
+                if (!supports_import_std && (imp == "std" || imp == "std.compat")) {
+                    return std::unexpected(std::format(
+                        "package '{}' uses edition \"{}\" (C++{}), which does not include "
+                        "standard library 'import std;' (introduced in C++23); use standard "
+                        "headers (#include) or set edition = \"23\"",
+                        pkg_name, ed_str, ed_yr));
+                }
+                if (!pcm_by_mod.contains(imp)) {
+                    return std::unexpected(std::format("'{}' imports unknown module '{}'",
+                                                       target.source_path.string(), imp));
+                }
+            }
+            inputs = collect_input_paths(target.source_path, deps->imports, pcm_by_mod);
         }
         planned.push_back(PlannedTarget{
             .name = target.name,
             .source_path = target.source_path,
             .obj_path = targets_obj_dir / (target.name + ".o"),
             .exe_path = targets_dir / target.name,
-            .inputs = collect_input_paths(target.source_path, deps->imports, pcm_by_mod),
+            .inputs = std::move(inputs),
         });
     }
     return planned;
@@ -423,13 +442,21 @@ build_targets_internal(const std::filesystem::path& project_dir,
     const auto targets_obj_dir = targets_dir / "obj";
 
     const auto scan_cache_path = profile_dir / ".scan_cache";
-    auto scan_cache = load_scan_cache(scan_cache_path);
+    const bool supports_modules =
+        argo::manifest::edition_supports_modules(manifest->package.edition);
+    std::optional<ScanCache> scan_cache;
+    if (supports_modules) {
+        scan_cache = load_scan_cache(scan_cache_path);
+    }
     auto planned = plan_targets(*discovered, filter, targets_dir, targets_obj_dir, pcm_by_mod,
-                                &scan_cache);
+                                scan_cache ? &*scan_cache : nullptr, manifest->package.name,
+                                manifest->package.edition);
     if (!planned) {
         return std::unexpected(planned.error());
     }
-    save_scan_cache(scan_cache_path, scan_cache);
+    if (scan_cache) {
+        save_scan_cache(scan_cache_path, *scan_cache);
+    }
 
     if (planned->empty()) {
         return BuiltTargets{};

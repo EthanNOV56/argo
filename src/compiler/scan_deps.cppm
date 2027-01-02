@@ -46,7 +46,7 @@ discover_clang_scan_deps(argo::process::ProcessRunner& runner);
 [[nodiscard]] std::expected<ModuleDeps, std::string>
 scan_file_p1689(const std::filesystem::path& file, std::string_view compiler,
                 std::span<const std::string> extra_compile_flags, std::string_view scan_deps_bin,
-                argo::process::ProcessRunner& runner);
+                argo::process::ProcessRunner& runner, std::string_view cxx_standard = "c++23");
 
 // Dual-engine module scanner per Spec §2.6:
 // - `Fast`: always uses built-in `scan_module_deps`.
@@ -58,7 +58,8 @@ scan_file_p1689(const std::filesystem::path& file, std::string_view compiler,
 scan_file_dual_engine(const std::filesystem::path& file, std::string_view source_text,
                       ScannerMode mode, std::string_view compiler,
                       std::span<const std::string> extra_compile_flags,
-                      std::string_view scan_deps_bin, argo::process::ProcessRunner& runner);
+                      std::string_view scan_deps_bin, argo::process::ProcessRunner& runner,
+                      std::string_view cxx_standard = "c++23");
 
 } // namespace argo::scanner
 
@@ -270,7 +271,7 @@ std::expected<ModuleDeps, std::string> parse_p1689_json(std::string_view json_te
 std::expected<ModuleDeps, std::string>
 scan_file_p1689(const std::filesystem::path& file, std::string_view compiler,
                 std::span<const std::string> extra_compile_flags, std::string_view scan_deps_bin,
-                argo::process::ProcessRunner& runner) {
+                argo::process::ProcessRunner& runner, std::string_view cxx_standard) {
     if (scan_deps_bin.empty()) {
         return std::unexpected("clang-scan-deps executable path is empty");
     }
@@ -284,7 +285,8 @@ scan_file_p1689(const std::filesystem::path& file, std::string_view compiler,
     spec.args.emplace_back("-format=p1689");
     spec.args.emplace_back("--");
     spec.args.emplace_back(compiler);
-    spec.args.emplace_back("-std=c++23");
+    spec.args.push_back(
+        std::format("-std={}", cxx_standard.empty() ? std::string_view{"c++23"} : cxx_standard));
     spec.args.emplace_back("-stdlib=libc++");
     for (const auto& flag : extra_compile_flags) {
         spec.args.push_back(flag);
@@ -320,7 +322,8 @@ std::expected<DualScanResult, std::string>
 scan_file_dual_engine(const std::filesystem::path& file, std::string_view source_text,
                       ScannerMode mode, std::string_view compiler,
                       std::span<const std::string> extra_compile_flags,
-                      std::string_view scan_deps_bin, argo::process::ProcessRunner& runner) {
+                      std::string_view scan_deps_bin, argo::process::ProcessRunner& runner,
+                      std::string_view cxx_standard) {
     if (mode == ScannerMode::Fast) {
         return DualScanResult{scan_module_deps(source_text), false, std::nullopt};
     }
@@ -348,7 +351,8 @@ scan_file_dual_engine(const std::filesystem::path& file, std::string_view source
         resolved_bin = std::move(*discovered);
     }
 
-    auto p1689 = scan_file_p1689(file, compiler, extra_compile_flags, resolved_bin, runner);
+    auto p1689 =
+        scan_file_p1689(file, compiler, extra_compile_flags, resolved_bin, runner, cxx_standard);
     if (!p1689) {
         return std::unexpected(std::move(p1689.error()));
     }

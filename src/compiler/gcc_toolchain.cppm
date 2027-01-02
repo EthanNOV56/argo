@@ -355,6 +355,9 @@ format_module_mapper(std::span<const ModuleMapping> module_deps,
     std::string out;
     out.reserve((module_deps.size() + 1) * 64);
     for (const auto& dep : module_deps) {
+        if (dep.pcm.empty() || dep.name.empty()) {
+            continue;
+        }
         if (self_mapping && dep.name == self_mapping->name) {
             continue;
         }
@@ -363,7 +366,7 @@ format_module_mapper(std::span<const ModuleMapping> module_deps,
         out += dep.pcm.string();
         out.push_back('\n');
     }
-    if (self_mapping) {
+    if (self_mapping && !self_mapping->pcm.empty() && !self_mapping->name.empty()) {
         out += self_mapping->name;
         out.push_back(' ');
         out += self_mapping->pcm.string();
@@ -443,6 +446,22 @@ void append_gcc_codegen_flags(std::vector<std::string>& args, const CompileOptio
     }
 }
 
+// Translates Clang-only flags emitted by default project templates (such as
+// `-Wdangling` / `-Wno-dangling` / `-Werror=dangling`) into their GCC equivalents
+// so `argo --toolchain gcc` works seamlessly on scaffolded projects.
+[[nodiscard]] std::string translate_gcc_flag(std::string_view flag) {
+    if (flag == "-Wdangling") {
+        return "-Wdangling-pointer";
+    }
+    if (flag == "-Wno-dangling") {
+        return "-Wno-dangling-pointer";
+    }
+    if (flag == "-Werror=dangling") {
+        return "-Werror=dangling-pointer";
+    }
+    return std::string(flag);
+}
+
 void append_gcc_user_compile_flags(std::vector<std::string>& args, const CompileOptions& opts,
                                    bool include_codegen_opt) {
     args.push_back(std::format("-O{}", opts.opt_level));
@@ -469,7 +488,7 @@ void append_gcc_user_compile_flags(std::vector<std::string>& args, const Compile
         args.push_back("-D" + def);
     }
     for (const auto& flag : opts.flags) {
-        args.push_back(flag);
+        args.push_back(translate_gcc_flag(flag));
     }
 }
 
@@ -607,11 +626,13 @@ std::string GccToolchain::effective_c_compiler(const CompileOptions& opts) const
 
 std::string GccToolchain::fingerprint(const CompileOptions& opts) const {
     const std::string pgo_meta = detail::pgo_profile_fingerprint_token(opts.pgo_use);
+    const std::string std_flag = cxx_std_flag(opts);
     std::string payload = std::format(
-        "gcc|{}|{}|{}|O{}|g{}|T{}|pic{}|lto{}|pgog{}|pgou{}|pgom{}|p1184", effective_compiler(opts),
-        config_.linker, config_.std_cc.string(), opts.opt_level, opts.debug ? 1 : 0,
-        opts.target_triple, opts.pic ? 1 : 0, detail::normalize_lto_mode(opts.lto),
-        opts.pgo_generate ? 1 : 0, opts.pgo_use.string(), pgo_meta);
+        "gcc|{}|{}|{}|{}|O{}|g{}|T{}|pic{}|lto{}|pgog{}|pgou{}|pgom{}|p1184",
+        effective_compiler(opts), config_.linker, config_.std_cc.string(), std_flag,
+        opts.opt_level, opts.debug ? 1 : 0, opts.target_triple, opts.pic ? 1 : 0,
+        detail::normalize_lto_mode(opts.lto), opts.pgo_generate ? 1 : 0, opts.pgo_use.string(),
+        pgo_meta);
     auto append_list = [&](std::string_view tag, std::span<const std::string> items) {
         payload += '|';
         payload += tag;
@@ -631,8 +652,13 @@ std::string GccToolchain::fingerprint(const CompileOptions& opts) const {
 }
 
 std::string GccToolchain::std_fingerprint(const CompileOptions& opts) const {
+    const std::string std_flag = cxx_std_flag(opts);
     std::string payload = std::format("gcc-std-v1|{}|{}|O{}|g{}", effective_compiler(opts),
                                       config_.std_cc.string(), opts.opt_level, opts.debug ? 1 : 0);
+    if (std_flag != "-std=c++23") {
+        payload += '\x1f';
+        payload += std_flag;
+    }
     if (!opts.target_triple.empty()) {
         payload += "\x1f--target=";
         payload += opts.target_triple;
@@ -660,7 +686,7 @@ std::vector<std::string> GccToolchain::module_compile_args(
     const auto obj_path = sidecar_obj_for(output_pcm);
     std::vector<std::string> args = {
         effective_compiler(opts),
-        "-std=c++23",
+        cxx_std_flag(opts),
         "-fmodules",
         "-fmodule-mapper=" + map_path.string(),
     };
@@ -678,13 +704,15 @@ std::vector<std::string> GccToolchain::module_compile_args(
 std::vector<std::string> GccToolchain::source_compile_args(
     const std::filesystem::path& source, const std::filesystem::path& output_obj,
     std::span<const ModuleMapping> /*module_deps*/, const CompileOptions& opts) const {
-    const auto map_path = mapper_path_for(output_obj);
     std::vector<std::string> args = {
         effective_compiler(opts),
-        "-std=c++23",
-        "-fmodules",
-        "-fmodule-mapper=" + map_path.string(),
+        cxx_std_flag(opts),
     };
+    if (cxx_standard_supports_modules(opts.cxx_standard)) {
+        const auto map_path = mapper_path_for(output_obj);
+        args.push_back("-fmodules");
+        args.push_back("-fmodule-mapper=" + map_path.string());
+    }
     append_gcc_user_compile_flags(args, opts, /*include_codegen_opt=*/true);
     detail::append_depfile_flags(args, opts.depfile);
     args.push_back("-c");
@@ -721,7 +749,7 @@ std::vector<std::string> GccToolchain::c_source_compile_args(
     }
     for (const auto& flag : opts.flags) {
         if (!detail::is_cpp_only_flag(flag)) {
-            args.push_back(flag);
+            args.push_back(translate_gcc_flag(flag));
         }
     }
     detail::append_depfile_flags(args, depfile.empty() ? opts.depfile : depfile);
@@ -743,6 +771,11 @@ std::filesystem::path GccToolchain::resolve_std_dir(const std::filesystem::path&
 std::expected<StdModulePaths, std::string>
 GccToolchain::ensure_std_module(const std::filesystem::path& out_dir, const CompileOptions& opts,
                                 argo::process::ProcessRunner& runner) const {
+    if (!cxx_standard_supports_import_std(opts.cxx_standard)) {
+        return std::unexpected(std::format(
+            "C++ standard '{}' does not support 'import std;' (requires C++23 or later)",
+            opts.cxx_standard));
+    }
     if (auto r = argo::fs::create_directories(out_dir); !r) {
         return std::unexpected(r.error());
     }
@@ -774,7 +807,7 @@ GccToolchain::ensure_std_module(const std::filesystem::path& out_dir, const Comp
 
     std::vector<std::string> args = {
         effective_compiler(opts),
-        "-std=c++23",
+        cxx_std_flag(opts),
         "-fmodules",
         "-fmodule-mapper=" + map_path.string(),
     };
@@ -887,7 +920,7 @@ std::expected<bool, std::string> GccToolchain::build_module_combined(
 
     std::vector<std::string> args = {
         effective_compiler(opts),
-        "-std=c++23",
+        cxx_std_flag(opts),
         "-fmodules",
         "-fmodule-mapper=" + map_path.string(),
     };
@@ -982,10 +1015,12 @@ GccToolchain::compile_source(const std::filesystem::path& source,
         return std::unexpected(mk.error());
     }
 
-    const auto map_path = mapper_path_for(output_obj);
-    const auto map_content = format_module_mapper(module_deps);
-    if (auto w = argo::fs::write_text_file_atomic(map_path, map_content); !w) {
-        return std::unexpected(w.error());
+    if (cxx_standard_supports_modules(opts.cxx_standard)) {
+        const auto map_path = mapper_path_for(output_obj);
+        const auto map_content = format_module_mapper(module_deps);
+        if (auto w = argo::fs::write_text_file_atomic(map_path, map_content); !w) {
+            return std::unexpected(w.error());
+        }
     }
 
     auto args = source_compile_args(source, output_obj, module_deps, opts);
@@ -1010,37 +1045,49 @@ std::expected<void, std::string>
 GccToolchain::check_source(const std::filesystem::path& source,
                            std::span<const ModuleMapping> module_deps, const CompileOptions& opts,
                            argo::process::ProcessRunner& runner) const {
+    const bool use_modules = cxx_standard_supports_modules(opts.cxx_standard);
     std::error_code ec;
-    std::filesystem::path map_dir;
-    if (!module_deps.empty() && module_deps.front().pcm.has_parent_path() &&
-        std::filesystem::is_directory(module_deps.front().pcm.parent_path(), ec) && !ec) {
-        map_dir = module_deps.front().pcm.parent_path();
-    } else {
-        map_dir = std::filesystem::temp_directory_path(ec);
-        if (ec) {
-            return std::unexpected(std::format("failed to resolve temp dir: {}", ec.message()));
-        }
-    }
-
-    const auto map_path = detail::make_unique_tmp_path(map_dir / "argo-gcc-check.map");
-    const auto map_content = format_module_mapper(module_deps);
-    if (auto w = argo::fs::write_text_file_atomic(map_path, map_content); !w) {
-        return std::unexpected(w.error());
-    }
+    std::filesystem::path map_path;
 
     std::vector<std::string> args = {
         effective_compiler(opts),
-        "-std=c++23",
-        "-fmodules",
-        "-fmodule-mapper=" + map_path.string(),
+        cxx_std_flag(opts),
     };
+    if (use_modules) {
+        std::filesystem::path map_dir;
+        for (const auto& dep : module_deps) {
+            if (!dep.pcm.empty() && dep.pcm.has_parent_path() &&
+                std::filesystem::is_directory(dep.pcm.parent_path(), ec) && !ec) {
+                map_dir = dep.pcm.parent_path();
+                break;
+            }
+        }
+        if (map_dir.empty()) {
+            map_dir = std::filesystem::temp_directory_path(ec);
+            if (ec) {
+                return std::unexpected(
+                    std::format("failed to resolve temp dir: {}", ec.message()));
+            }
+        }
+
+        map_path = detail::make_unique_tmp_path(map_dir / "argo-gcc-check.map");
+        const auto map_content = format_module_mapper(module_deps);
+        if (auto w = argo::fs::write_text_file_atomic(map_path, map_content); !w) {
+            return std::unexpected(w.error());
+        }
+
+        args.push_back("-fmodules");
+        args.push_back("-fmodule-mapper=" + map_path.string());
+    }
     append_gcc_user_compile_flags(args, opts, /*include_codegen_opt=*/false);
     args.push_back("-fsyntax-only");
     args.push_back(source.string());
     detail::prepend_wrapper(args, opts);
 
     auto res = detail::run_checked(runner, std::move(args), "check source");
-    std::filesystem::remove(map_path, ec);
+    if (!map_path.empty()) {
+        std::filesystem::remove(map_path, ec);
+    }
     return res;
 }
 

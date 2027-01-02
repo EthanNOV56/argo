@@ -2,6 +2,7 @@ export module argo.cmd.scaffold;
 
 import std;
 import argo.fs;
+import argo.manifest;
 import argo.process;
 
 // ---------------------------------------------------------------------------
@@ -14,6 +15,11 @@ export namespace argo::cmd {
 enum class ProjectKind {
     Bin,
     Lib,
+};
+
+struct ScaffoldOptions {
+    ProjectKind kind = ProjectKind::Bin;
+    std::string edition = "23";
 };
 
 enum class VcsKind {
@@ -54,13 +60,17 @@ struct GitInitResult {
 // Creates a new argo project at `dir` (must NOT already exist).
 // Package name is derived from `dir.filename()`.
 // Generates: Argo.toml (with debug hardening flags), .gitignore, .clang-format,
-// .clang-tidy, .clangd, and src/main.cpp (Bin) or src/lib.cppm (Lib).
+// .clang-tidy, .clangd, and edition-appropriate Bin/Lib starter sources.
+[[nodiscard]] std::expected<void, std::string> new_project(const std::filesystem::path& dir,
+                                                           const ScaffoldOptions& opts);
 [[nodiscard]] std::expected<void, std::string> new_project(const std::filesystem::path& dir,
                                                            ProjectKind kind);
 
 // Initializes an argo project inside an existing directory `dir`.
 // Fails if `dir` does not exist, is not a directory, or already contains Argo.toml.
 // Preserves any pre-existing Pit-of-Success or source files without overwriting them.
+[[nodiscard]] std::expected<void, std::string> init_project(const std::filesystem::path& dir,
+                                                            const ScaffoldOptions& opts);
 [[nodiscard]] std::expected<void, std::string> init_project(const std::filesystem::path& dir,
                                                             ProjectKind kind);
 
@@ -116,6 +126,38 @@ namespace {
     return mod;
 }
 
+// Helper: uppercase ASCII characters only (for C++11/14/17 header include guards).
+[[nodiscard]] std::string to_include_guard(std::string_view mod_name) {
+    std::string guard;
+    guard.reserve(mod_name.size() + 8);
+    if (!mod_name.empty() && mod_name.front() == '_') {
+        guard += "INC";
+    }
+    for (const char c : mod_name) {
+        if (c >= 'a' && c <= 'z') {
+            guard.push_back(static_cast<char>(c - 'a' + 'A'));
+        } else {
+            guard.push_back(c);
+        }
+    }
+    guard += "_HPP";
+    return guard;
+}
+
+[[nodiscard]] std::expected<std::string, std::string>
+normalize_scaffold_edition(std::string_view raw_edition) {
+    if (raw_edition.empty()) {
+        return std::string("23");
+    }
+    if (!argo::manifest::is_supported_edition(raw_edition)) {
+        return std::unexpected(std::format(
+            "unsupported C++ edition '{}' (supported: \"11\", \"14\", \"17\", \"20\", \"23\", "
+            "\"26\")",
+            raw_edition));
+    }
+    return std::string(raw_edition);
+}
+
 // Writes `content` to `path`, skipping the write if `!overwrite` and `path` already exists.
 [[nodiscard]] std::expected<void, std::string>
 write_scaffold_file(const std::filesystem::path& path, std::string_view content, bool overwrite) {
@@ -135,7 +177,9 @@ write_scaffold_file(const std::filesystem::path& path, std::string_view content,
 // configs (`.clang-format`, `.clang-tidy`, `.clangd`), and the Bin/Lib starter.
 [[nodiscard]] std::expected<void, std::string> scaffold_files(const std::filesystem::path& dir,
                                                               std::string_view pkg_name,
-                                                              ProjectKind kind, bool overwrite) {
+                                                              ProjectKind kind,
+                                                              std::string_view edition,
+                                                              bool overwrite) {
     if (auto r = argo::fs::create_directories(dir / "src"); !r) {
         return r;
     }
@@ -144,7 +188,7 @@ write_scaffold_file(const std::filesystem::path& path, std::string_view content,
         "[package]\n"
         "name = \"{}\"\n"
         "version = \"0.1.0\"\n"
-        "edition = \"23\"\n"
+        "edition = \"{}\"\n"
         "\n"
         "[profile.dev]\n"
         "opt_level = 0\n"
@@ -193,27 +237,63 @@ write_scaffold_file(const std::filesystem::path& path, std::string_view content,
         "WarningsAsErrors: ''\n"
         "HeaderFilterRegex: '^(src|include|tests|benches|examples)/'\n";
 
-    constexpr std::string_view kClangdTemplate =
-        "# Argo C++23 module configuration (--header-insertion=never)\n"
-        "CompileFlags:\n"
-        "  CompilationDatabase: .\n"
-        "Completion:\n"
-        "  HeaderInsertion: Never\n";
+    const bool has_modules = argo::manifest::edition_supports_modules(edition);
+    const bool has_import_std = argo::manifest::edition_supports_import_std(edition);
 
-    constexpr std::string_view kMainTemplate = "import std;\n\n"
-                                               "int main() {\n"
-                                               "    std::println(\"Hello, world!\");\n"
-                                               "    return 0;\n"
-                                               "}\n";
+    const std::string clangd_cfg =
+        std::format("# Argo C++{}{} configuration (--header-insertion=never)\n"
+                    "CompileFlags:\n"
+                    "  CompilationDatabase: .\n"
+                    "Completion:\n"
+                    "  HeaderInsertion: Never\n",
+                    edition, has_modules ? " module" : "");
 
-    constexpr std::string_view kLibTemplate = "export module {0};\n\n"
-                                              "export namespace {0} {{\n\n"
-                                              "[[nodiscard]] inline int add(int a, int b) {{\n"
-                                              "    return a + b;\n"
-                                              "}}\n\n"
-                                              "}} // namespace {0}\n";
+    constexpr std::string_view kMainImportStdTemplate = "import std;\n\n"
+                                                        "int main() {\n"
+                                                        "    std::println(\"Hello, world!\");\n"
+                                                        "    return 0;\n"
+                                                        "}\n";
 
-    const auto toml = std::format(kTomlTemplate, pkg_name);
+    constexpr std::string_view kMainIostreamTemplate = "#include <iostream>\n\n"
+                                                       "int main() {\n"
+                                                       "    std::cout << \"Hello, world!\\n\";\n"
+                                                       "    return 0;\n"
+                                                       "}\n";
+
+    constexpr std::string_view kLibImportStdTemplate =
+        "export module {0};\n\n"
+        "import std;\n\n"
+        "export namespace {0} {{\n\n"
+        "[[nodiscard]] inline int add(int a, int b) {{\n"
+        "    return a + b;\n"
+        "}}\n\n"
+        "}} // namespace {0}\n";
+
+    constexpr std::string_view kLibCpp20Template =
+        "export module {0};\n\n"
+        "export namespace {0} {{\n\n"
+        "[[nodiscard]] inline int add(int a, int b) {{\n"
+        "    return a + b;\n"
+        "}}\n\n"
+        "}} // namespace {0}\n";
+
+    constexpr std::string_view kLibClassicHeaderTemplate =
+        "#ifndef {1}\n"
+        "#define {1}\n\n"
+        "namespace {0} {{\n\n"
+        "int add(int a, int b);\n\n"
+        "}} // namespace {0}\n\n"
+        "#endif // {1}\n";
+
+    constexpr std::string_view kLibClassicSourceTemplate =
+        "#include \"{0}.hpp\"\n\n"
+        "namespace {0} {{\n\n"
+        "int add(int a, int b) {{\n"
+        "    return a + b;\n"
+        "}}\n\n"
+        "}} // namespace {0}\n";
+
+    const auto toml = std::format(kTomlTemplate, pkg_name, edition);
     if (auto r = argo::fs::write_text_file(dir / "Argo.toml", toml); !r) {
         return r;
     }
@@ -228,17 +308,37 @@ write_scaffold_file(const std::filesystem::path& path, std::string_view content,
     if (auto r = write_scaffold_file(dir / ".clang-tidy", kClangTidyTemplate, overwrite); !r) {
         return r;
     }
-    if (auto r = write_scaffold_file(dir / ".clangd", kClangdTemplate, overwrite); !r) {
+    if (auto r = write_scaffold_file(dir / ".clangd", clangd_cfg, overwrite); !r) {
         return r;
     }
 
     switch (kind) {
     case ProjectKind::Bin:
-        return write_scaffold_file(dir / "src" / "main.cpp", kMainTemplate, overwrite);
+        return write_scaffold_file(
+            dir / "src" / "main.cpp",
+            has_import_std ? kMainImportStdTemplate : kMainIostreamTemplate, overwrite);
     case ProjectKind::Lib: {
         const auto mod_name = to_module_name(pkg_name);
-        return write_scaffold_file(dir / "src" / "lib.cppm", std::format(kLibTemplate, mod_name),
-                                   overwrite);
+        if (has_import_std) {
+            return write_scaffold_file(dir / "src" / "lib.cppm",
+                                       std::format(kLibImportStdTemplate, mod_name), overwrite);
+        }
+        if (has_modules) {
+            return write_scaffold_file(dir / "src" / (mod_name + ".cppm"),
+                                       std::format(kLibCpp20Template, mod_name), overwrite);
+        }
+        if (auto r = argo::fs::create_directories(dir / "include"); !r) {
+            return r;
+        }
+        const auto guard = to_include_guard(mod_name);
+        if (auto r = write_scaffold_file(dir / "include" / (mod_name + ".hpp"),
+                                         std::format(kLibClassicHeaderTemplate, mod_name, guard),
+                                         overwrite);
+            !r) {
+            return r;
+        }
+        return write_scaffold_file(dir / "src" / (mod_name + ".cpp"),
+                                   std::format(kLibClassicSourceTemplate, mod_name), overwrite);
     }
     }
     return std::unexpected("invalid ProjectKind");
@@ -341,10 +441,15 @@ std::expected<void, std::string> validate_package_name(std::string_view name) {
     return {};
 }
 
-std::expected<void, std::string> new_project(const std::filesystem::path& dir, ProjectKind kind) {
+std::expected<void, std::string> new_project(const std::filesystem::path& dir,
+                                             const ScaffoldOptions& opts) {
     const auto pkg_name = dir.filename().string();
     if (auto r = validate_package_name(pkg_name); !r) {
         return r;
+    }
+    const auto edition = normalize_scaffold_edition(opts.edition);
+    if (!edition) {
+        return std::unexpected(edition.error());
     }
 
     const auto exists = argo::fs::exists(dir);
@@ -354,10 +459,19 @@ std::expected<void, std::string> new_project(const std::filesystem::path& dir, P
     if (*exists) {
         return std::unexpected(std::format("destination '{}' already exists", dir.string()));
     }
-    return scaffold_files(dir, pkg_name, kind, /*overwrite=*/true);
+    return scaffold_files(dir, pkg_name, opts.kind, *edition, /*overwrite=*/true);
 }
 
-std::expected<void, std::string> init_project(const std::filesystem::path& dir, ProjectKind kind) {
+std::expected<void, std::string> new_project(const std::filesystem::path& dir, ProjectKind kind) {
+    return new_project(dir, ScaffoldOptions{.kind = kind, .edition = "23"});
+}
+
+std::expected<void, std::string> init_project(const std::filesystem::path& dir,
+                                              const ScaffoldOptions& opts) {
+    const auto edition = normalize_scaffold_edition(opts.edition);
+    if (!edition) {
+        return std::unexpected(edition.error());
+    }
     const auto is_dir = argo::fs::is_directory(dir);
     if (!is_dir) {
         return std::unexpected(is_dir.error());
@@ -376,7 +490,11 @@ std::expected<void, std::string> init_project(const std::filesystem::path& dir, 
     if (auto r = validate_package_name(pkg_name); !r) {
         return r;
     }
-    return scaffold_files(dir, pkg_name, kind, /*overwrite=*/false);
+    return scaffold_files(dir, pkg_name, opts.kind, *edition, /*overwrite=*/false);
+}
+
+std::expected<void, std::string> init_project(const std::filesystem::path& dir, ProjectKind kind) {
+    return init_project(dir, ScaffoldOptions{.kind = kind, .edition = "23"});
 }
 
 } // namespace argo::cmd

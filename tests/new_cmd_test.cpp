@@ -371,5 +371,159 @@ int main() {
         }
     }
 
+    // 11. Multi-edition scaffolding (C++11, C++14, C++17, C++20, C++23, C++26)
+    {
+        using argo::cmd::ScaffoldOptions;
+
+        // 11a. Edition "17" Bin: no .cppm, no `import std;`, uses #include <iostream>
+        {
+            const auto proj = root / "app17";
+            const auto res = argo::cmd::new_project(proj, ScaffoldOptions{ProjectKind::Bin, "17"});
+            ctx.expect(res.has_value(), "new_project(Bin, edition=17) succeeds");
+            ctx.expect(fs::is_regular_file(proj / "src" / "main.cpp"), "app17 src/main.cpp exists");
+            ctx.expect(!fs::exists(proj / "src" / "lib.cppm"), "app17 has no lib.cppm");
+            if (const auto toml = argo::fs::read_text_file(proj / "Argo.toml")) {
+                ctx.expect(toml->contains("edition = \"17\""), "app17 Argo.toml has edition 17");
+            }
+            if (const auto main_src = argo::fs::read_text_file(proj / "src" / "main.cpp")) {
+                ctx.expect(main_src->contains("#include <iostream>"),
+                           "app17 main.cpp includes <iostream>");
+                ctx.expect(main_src->contains("std::cout"), "app17 main.cpp uses std::cout");
+                ctx.expect(!main_src->contains("import std;"),
+                           "app17 main.cpp does not use import std;");
+            }
+        }
+
+        // 11b. Edition "17" Lib: classic include/<mod>.hpp + src/<mod>.cpp, NO .cppm, NO import std;
+        {
+            const auto proj = root / "my-lib17";
+            const auto res = argo::cmd::new_project(proj, ScaffoldOptions{ProjectKind::Lib, "17"});
+            ctx.expect(res.has_value(), "new_project(Lib, edition=17) succeeds");
+            ctx.expect(fs::is_regular_file(proj / "include" / "my_lib17.hpp"),
+                       "my-lib17 include/my_lib17.hpp created");
+            ctx.expect(fs::is_regular_file(proj / "src" / "my_lib17.cpp"),
+                       "my-lib17 src/my_lib17.cpp created");
+            ctx.expect(!fs::exists(proj / "src" / "lib.cppm"), "my-lib17 has no src/lib.cppm");
+            ctx.expect(!fs::exists(proj / "src" / "my_lib17.cppm"),
+                       "my-lib17 has no src/my_lib17.cppm");
+            if (const auto toml = argo::fs::read_text_file(proj / "Argo.toml")) {
+                ctx.expect(toml->contains("edition = \"17\""), "my-lib17 Argo.toml has edition 17");
+            }
+            if (const auto hdr = argo::fs::read_text_file(proj / "include" / "my_lib17.hpp")) {
+                ctx.expect(hdr->contains("#ifndef MY_LIB17_HPP") &&
+                               hdr->contains("namespace my_lib17") &&
+                               hdr->contains("int add(int a, int b);"),
+                           "my_lib17.hpp has classic C++11-compatible header guard and API");
+                ctx.expect(!hdr->contains("import std;") && !hdr->contains("[[nodiscard]]"),
+                           "my_lib17.hpp avoids import std; and C++17 attributes");
+            }
+            if (const auto src = argo::fs::read_text_file(proj / "src" / "my_lib17.cpp")) {
+                ctx.expect(src->contains("#include \"my_lib17.hpp\"") &&
+                               src->contains("namespace my_lib17"),
+                           "my_lib17.cpp includes header and defines namespace");
+                ctx.expect(!src->contains("import std;"), "my_lib17.cpp has no import std;");
+            }
+        }
+
+        // 11c. Edition "11" Lib & Edition "14" Bin
+        {
+            const auto lib11 = root / "lib11";
+            ctx.expect(
+                argo::cmd::new_project(lib11, ScaffoldOptions{ProjectKind::Lib, "11"}).has_value(),
+                "new_project(Lib, edition=11) succeeds");
+            ctx.expect(fs::is_regular_file(lib11 / "include" / "lib11.hpp") &&
+                           fs::is_regular_file(lib11 / "src" / "lib11.cpp") &&
+                           !fs::exists(lib11 / "src" / "lib.cppm"),
+                       "lib11 generates classic header+source");
+
+            const auto bin14 = root / "bin14";
+            ctx.expect(
+                argo::cmd::new_project(bin14, ScaffoldOptions{ProjectKind::Bin, "14"}).has_value(),
+                "new_project(Bin, edition=14) succeeds");
+            if (const auto toml = argo::fs::read_text_file(bin14 / "Argo.toml")) {
+                ctx.expect(toml->contains("edition = \"14\""), "bin14 Argo.toml has edition 14");
+            }
+        }
+
+        // 11d. Edition "20" Bin (no import std;) & Lib (C++20 .cppm without import std;)
+        {
+            const auto bin20 = root / "app20";
+            ctx.expect(
+                argo::cmd::new_project(bin20, ScaffoldOptions{ProjectKind::Bin, "20"}).has_value(),
+                "new_project(Bin, edition=20) succeeds");
+            if (const auto toml = argo::fs::read_text_file(bin20 / "Argo.toml")) {
+                ctx.expect(toml->contains("edition = \"20\""), "app20 Argo.toml has edition 20");
+            }
+            if (const auto main_src = argo::fs::read_text_file(bin20 / "src" / "main.cpp")) {
+                ctx.expect(main_src->contains("#include <iostream>") &&
+                               !main_src->contains("import std;"),
+                           "app20 main.cpp uses <iostream> without import std;");
+            }
+
+            const auto lib20 = root / "my-lib20";
+            ctx.expect(
+                argo::cmd::new_project(lib20, ScaffoldOptions{ProjectKind::Lib, "20"}).has_value(),
+                "new_project(Lib, edition=20) succeeds");
+            ctx.expect(fs::is_regular_file(lib20 / "src" / "my_lib20.cppm"),
+                       "my-lib20 creates C++20 named module src/my_lib20.cppm");
+            if (const auto toml = argo::fs::read_text_file(lib20 / "Argo.toml")) {
+                ctx.expect(toml->contains("edition = \"20\""), "my-lib20 Argo.toml has edition 20");
+            }
+            if (const auto mod_src = argo::fs::read_text_file(lib20 / "src" / "my_lib20.cppm")) {
+                ctx.expect(mod_src->contains("export module my_lib20;") &&
+                               !mod_src->contains("import std;"),
+                           "my_lib20.cppm exports module without import std;");
+            }
+        }
+
+        // 11e. Edition "26" Bin & Lib: edition = "26" and import std;
+        {
+            const auto bin26 = root / "app26";
+            ctx.expect(
+                argo::cmd::new_project(bin26, ScaffoldOptions{ProjectKind::Bin, "26"}).has_value(),
+                "new_project(Bin, edition=26) succeeds");
+            if (const auto toml = argo::fs::read_text_file(bin26 / "Argo.toml")) {
+                ctx.expect(toml->contains("edition = \"26\""), "app26 Argo.toml has edition 26");
+            }
+            if (const auto main_src = argo::fs::read_text_file(bin26 / "src" / "main.cpp")) {
+                ctx.expect(main_src->contains("import std;") && main_src->contains("std::println"),
+                           "app26 main.cpp uses import std; and std::println");
+            }
+
+            const auto lib26 = root / "lib26";
+            ctx.expect(
+                argo::cmd::new_project(lib26, ScaffoldOptions{ProjectKind::Lib, "26"}).has_value(),
+                "new_project(Lib, edition=26) succeeds");
+            if (const auto toml = argo::fs::read_text_file(lib26 / "Argo.toml")) {
+                ctx.expect(toml->contains("edition = \"26\""), "lib26 Argo.toml has edition 26");
+            }
+            if (const auto mod_src = argo::fs::read_text_file(lib26 / "src" / "lib.cppm")) {
+                ctx.expect(mod_src->contains("export module lib26;") &&
+                               mod_src->contains("import std;"),
+                           "lib26 src/lib.cppm exports module and imports std");
+            }
+        }
+
+        // 11f. init_project with edition + invalid edition rejection
+        {
+            const auto init17 = root / "init_lib17";
+            std::error_code ec;
+            fs::create_directory(init17, ec);
+            ctx.expect(!ec, "pre-create init_lib17");
+            ctx.expect(argo::cmd::init_project(init17, ScaffoldOptions{ProjectKind::Lib, "17"})
+                           .has_value(),
+                       "init_project(Lib, edition=17) succeeds");
+            ctx.expect(fs::is_regular_file(init17 / "include" / "init_lib17.hpp") &&
+                           fs::is_regular_file(init17 / "src" / "init_lib17.cpp"),
+                       "init_project(Lib, edition=17) creates header and source");
+
+            const auto bad_ed = root / "bad_ed98";
+            ctx.expect(!argo::cmd::new_project(bad_ed, ScaffoldOptions{ProjectKind::Bin, "98"})
+                            .has_value(),
+                       "new_project rejects invalid edition 98");
+            ctx.expect(!fs::exists(bad_ed), "invalid edition leaves no directory behind");
+        }
+    }
+
     return ctx.summary();
 }

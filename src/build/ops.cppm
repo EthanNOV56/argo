@@ -510,7 +510,7 @@ struct PackageBuildExport {
 [[nodiscard]] std::string
 format_build_script_cxxflags(const argo::toolchain::Toolchain& toolchain,
                              const argo::toolchain::CompileOptions& base_opts) {
-    std::vector<std::string> parts = {"-std=c++23"};
+    std::vector<std::string> parts = {argo::toolchain::cxx_std_flag(base_opts)};
     if (toolchain.stdlib_name() == "libc++") {
         parts.emplace_back("-stdlib=libc++");
     }
@@ -723,8 +723,14 @@ run_package_build_script(const ResolvedPackage& pkg,
             if (!b_plans) {
                 return std::unexpected(b_plans.error());
             }
+            std::vector<argo::toolchain::CompileOptions> b_pkg_opts(b_graph.size(), host_opts);
+            for (std::size_t bi = 0; bi + 1 < b_graph.size(); ++bi) {
+                b_pkg_opts[bi].cxx_standard =
+                    argo::manifest::edition_to_cxx_standard(b_graph[bi].manifest.package.edition);
+            }
+            const std::vector<std::uint8_t> b_pkg_flags(b_graph.size(), 0U);
             auto b_deps = build_dependencies(b_graph, *b_plans, build_dir / "deps", std_mod->pcm,
-                                             host_opts, false, jobs, host_tc, runner);
+                                             b_pkg_opts, b_pkg_flags, jobs, host_tc, runner);
             if (!b_deps) {
                 return std::unexpected(b_deps.error());
             }
@@ -763,6 +769,9 @@ run_package_build_script(const ResolvedPackage& pkg,
         }
     }
 
+    argo::toolchain::CompileOptions script_target_opts = base_opts;
+    script_target_opts.cxx_standard =
+        argo::manifest::edition_to_cxx_standard(pkg.manifest.package.edition);
     BuildScriptEnv b_env{
         .manifest_dir = pkg.root_dir,
         .out_dir = out_dir,
@@ -775,7 +784,7 @@ run_package_build_script(const ResolvedPackage& pkg,
         .toolchain = exec.toolchain_name,
         .cxx_compiler = toolchain.cxx_compiler(),
         .c_compiler = toolchain.c_compiler(),
-        .cxxflags = format_build_script_cxxflags(toolchain, base_opts),
+        .cxxflags = format_build_script_cxxflags(toolchain, script_target_opts),
         .cflags = format_build_script_cflags(base_opts),
         .stdlib = std::string(toolchain.stdlib_name()),
         .jobs = jobs,
@@ -819,9 +828,16 @@ run_package_build_script(const ResolvedPackage& pkg,
     return {};
 }
 
+[[nodiscard]] std::string_view normalized_std_name(std::string_view std_name) noexcept {
+    return std_name.empty() ? std::string_view("c++23") : std_name;
+}
+
 [[nodiscard]] std::string
 compute_single_pkg_defines_fingerprint(const argo::toolchain::CompileOptions& po) {
     std::string raw;
+    raw += "STD:";
+    raw += normalized_std_name(po.cxx_standard);
+    raw.push_back('\n');
     for (const auto& d : po.defines) {
         raw += "D:";
         raw += d;
@@ -855,6 +871,9 @@ compute_defines_fingerprint(std::span<const argo::toolchain::CompileOptions> pkg
     std::string raw;
     for (std::size_t i = 0; i < pkg_opts.size(); ++i) {
         raw += std::format("P:{}\n", i);
+        raw += "STD:";
+        raw += normalized_std_name(pkg_opts[i].cxx_standard);
+        raw.push_back('\n');
         for (const auto& d : pkg_opts[i].defines) {
             raw += "D:";
             raw += d;
@@ -1025,6 +1044,8 @@ prepare_build_context(const std::filesystem::path& project_dir,
             push_unique_str(base_opts.defines, "NDEBUG");
         }
     }
+    base_opts.cxx_standard =
+        argo::manifest::edition_to_cxx_standard(root_pkg.manifest.package.edition);
     if (!exec.target_triple.empty()) {
         base_opts.target_triple = exec.target_triple;
     }
@@ -1176,6 +1197,8 @@ prepare_build_context(const std::filesystem::path& project_dir,
         std::vector<std::size_t> ordered_deps(reachable.rbegin(), reachable.rend());
 
         argo::toolchain::CompileOptions opts = base_opts;
+        opts.cxx_standard =
+            argo::manifest::edition_to_cxx_standard(pkg_graph[p].manifest.package.edition);
 
         const auto& own = own_builds[p];
         for (const auto& fl : own.own_flags) {
@@ -1291,6 +1314,7 @@ prepare_build_context(const std::filesystem::path& project_dir,
         if (*mode != argo::scanner::ScannerMode::Fast) {
             const auto& po = pkg_opts[p];
             pkg_dual_ctx.mode = *mode;
+            pkg_dual_ctx.cxx_standard = po.cxx_standard;
             pkg_dual_ctx.defines_fingerprint = compute_single_pkg_defines_fingerprint(po);
             pkg_dual_ctx.runner = &runner;
             for (const auto& def : po.defines) {
@@ -1330,6 +1354,57 @@ prepare_build_context(const std::filesystem::path& project_dir,
         }
         plans.push_back(std::move(*plan));
     }
+
+    // Cross-edition named-module boundary check: C++ module BMIs are dialect-coupled
+    // and require matching editions across producer and consumer packages.
+    {
+        std::map<std::string, std::size_t, std::less<>> mod_provider_pkg;
+        for (std::size_t p = 0; p < pkg_count; ++p) {
+            const int c_yr =
+                argo::manifest::edition_year_short(pkg_graph[p].manifest.package.edition);
+            auto check_mod_boundary = [&](std::span<const std::string> imports,
+                                          const std::filesystem::path& src_file)
+                -> std::expected<void, std::string> {
+                for (const auto& imp : imports) {
+                    if (imp == "std" || imp == "std.compat") {
+                        continue;
+                    }
+                    if (const auto it = mod_provider_pkg.find(imp); it != mod_provider_pkg.end()) {
+                        const std::size_t prov = it->second;
+                        const int p_yr = argo::manifest::edition_year_short(
+                            pkg_graph[prov].manifest.package.edition);
+                        if (c_yr != p_yr) {
+                            return std::unexpected(std::format(
+                                "edition mismatch across C++ module boundary: package '{}' "
+                                "(edition \"{}\", C++{}) imports module '{}' exported by package "
+                                "'{}' (edition \"{}\", C++{}) in '{}'; C++ module BMIs require "
+                                "matching editions across producer and consumer (use matching "
+                                "editions or expose a header/static-lib boundary)",
+                                pkg_graph[p].name, c_yr, c_yr, imp, pkg_graph[prov].name, p_yr,
+                                p_yr, src_file.string()));
+                        }
+                    }
+                }
+                return {};
+            };
+            for (const auto& mod : plans[p].ordered_modules) {
+                if (auto ok = check_mod_boundary(mod.imports, mod.source_path); !ok) {
+                    return std::unexpected(ok.error());
+                }
+            }
+            for (const auto& src : plans[p].sources) {
+                if (auto ok = check_mod_boundary(src.imports, src.source_path); !ok) {
+                    return std::unexpected(ok.error());
+                }
+            }
+            for (const auto& mod : plans[p].ordered_modules) {
+                if (!mod.is_internal_partition) {
+                    mod_provider_pkg.emplace(mod.module_name, p);
+                }
+            }
+        }
+    }
+
     if (auto r = argo::fs::create_directories(root_pkg_dir); !r) {
         return std::unexpected(r.error());
     }
@@ -1352,21 +1427,157 @@ prepare_build_context(const std::filesystem::path& project_dir,
     };
 }
 
+[[nodiscard]] bool plan_imports_std(const PackagePlan& plan) noexcept {
+    auto has_std = [](std::span<const std::string> imports) noexcept {
+        return std::ranges::any_of(imports, [](const std::string& imp) noexcept {
+            return imp == "std" || imp == "std.compat";
+        });
+    };
+    for (const auto& mod : plan.ordered_modules) {
+        if (has_std(mod.imports)) {
+            return true;
+        }
+    }
+    for (const auto& src : plan.sources) {
+        if (has_std(src.imports)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::expected<std::optional<argo::toolchain::CompileOptions>, std::string>
+resolve_required_std_options(const PreparedBuildContext& ctx, bool include_root_std_if_supported) {
+    const std::size_t pkg_count = ctx.pkg_graph.size();
+    if (pkg_count == 0) {
+        return std::nullopt;
+    }
+    const std::size_t root_idx = pkg_count - 1;
+    std::map<std::string, std::size_t, std::less<>> std_to_pkg_idx;
+
+    for (std::size_t p = 0; p < pkg_count; ++p) {
+        const auto& po = ctx.pkg_opts[p];
+        if (!argo::toolchain::cxx_standard_supports_import_std(po.cxx_standard)) {
+            continue;
+        }
+        const bool needed =
+            plan_imports_std(ctx.plans[p]) || (include_root_std_if_supported && p == root_idx);
+        if (!needed) {
+            continue;
+        }
+        const std::string std_key(normalized_std_name(po.cxx_standard));
+        if (p == root_idx || !std_to_pkg_idx.contains(std_key)) {
+            std_to_pkg_idx[std_key] = p;
+        }
+    }
+
+    if (std_to_pkg_idx.empty()) {
+        return std::nullopt;
+    }
+    if (std_to_pkg_idx.size() > 1) {
+        std::string standards;
+        for (const auto& [std_name, _] : std_to_pkg_idx) {
+            if (!standards.empty()) {
+                standards += " and ";
+            }
+            standards += std_name;
+        }
+        return std::unexpected(std::format(
+            "incompatible C++ 'std' modules required in the same target graph ({}); "
+            "a single binary/target cannot link multiple incompatible 'std' modules "
+            "(align package editions or avoid 'import std;' in one of the packages)",
+            standards));
+    }
+    return ctx.pkg_opts[std_to_pkg_idx.begin()->second];
+}
+
+[[nodiscard]] std::expected<argo::toolchain::StdModulePaths, std::string>
+ensure_ctx_std_module(const PreparedBuildContext& ctx, bool include_root_std_if_supported,
+                      const argo::toolchain::Toolchain& toolchain,
+                      argo::process::ProcessRunner& runner,
+                      argo::build::TimingSink* active_timings = nullptr,
+                      std::string_view timing_prefix = {}) {
+    const auto std_opts = resolve_required_std_options(ctx, include_root_std_if_supported);
+    if (!std_opts) {
+        return std::unexpected(std_opts.error());
+    }
+    if (!std_opts->has_value()) {
+        return argo::toolchain::StdModulePaths{};
+    }
+    const double std_start =
+        (active_timings != nullptr) ? active_timings->elapsed_ms_since_origin() : 0.0;
+    const auto std_dir = toolchain.resolve_std_dir(ctx.std_dir, **std_opts);
+    const auto std_mod = toolchain.ensure_std_module(std_dir, **std_opts, runner);
+    if (!std_mod) {
+        return std::unexpected(std_mod.error());
+    }
+    if (active_timings != nullptr) {
+        const double std_end = active_timings->elapsed_ms_since_origin();
+        active_timings->record(argo::build::TimingEvent{
+            .id = std::string(timing_prefix) + "std",
+            .label = "std (module)",
+            .package = "std",
+            .phase = "std",
+            .start_ms = std_start,
+            .end_ms = std_end,
+            .cache_hit = (std_end - std_start) < 5.0,
+            .deps = {},
+        });
+    }
+    return *std_mod;
+}
+
+[[nodiscard]] std::expected<std::filesystem::path, std::string>
+resolve_ctx_std_pcm_path(const PreparedBuildContext& ctx, bool include_root_std_if_supported,
+                         const argo::toolchain::Toolchain& toolchain) {
+    const auto std_opts = resolve_required_std_options(ctx, include_root_std_if_supported);
+    if (!std_opts) {
+        return std::unexpected(std_opts.error());
+    }
+    if (!std_opts->has_value()) {
+        return std::filesystem::path{};
+    }
+    const auto std_dir = toolchain.resolve_std_dir(ctx.std_dir, **std_opts);
+    return std_dir / (std::string("std") + std::string(toolchain.module_extension()));
+}
+
 // Collects `compile_commands.json` entries for all packages (deps + root + `tests/*.cpp`).
 [[nodiscard]] std::vector<argo::compdb::CompileCommand>
 collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::path& std_pcm,
                        const argo::toolchain::Toolchain& toolchain) {
+    struct CompdbTaggedMod {
+        argo::toolchain::ModuleMapping mapping;
+        std::string cxx_standard;
+    };
     std::vector<argo::compdb::CompileCommand> entries;
-    std::vector<argo::toolchain::ModuleMapping> known_modules = {{"std", std_pcm}};
+    std::vector<CompdbTaggedMod> non_std_modules;
     const auto& root_pkg = ctx.pkg_graph.back();
     const auto& root_dir = root_pkg.root_dir;
     const std::string_view bmi_ext = toolchain.module_extension();
+
+    auto build_ext_modules = [&](std::string_view std_name) {
+        std::vector<argo::toolchain::ModuleMapping> out;
+        if (!argo::toolchain::cxx_standard_supports_modules(std_name)) {
+            return out;
+        }
+        if (!std_pcm.empty() && argo::toolchain::cxx_standard_supports_import_std(std_name)) {
+            out.push_back(argo::toolchain::ModuleMapping{"std", std_pcm});
+        }
+        for (const auto& tm : non_std_modules) {
+            if (tm.cxx_standard == std_name) {
+                out.push_back(tm.mapping);
+            }
+        }
+        return out;
+    };
 
     for (std::size_t p = 0; p < ctx.pkg_graph.size(); ++p) {
         const bool is_root = (p + 1 == ctx.pkg_graph.size());
         const auto& pkg = ctx.pkg_graph[p];
         const auto& plan = ctx.plans[p];
         const auto& po = ctx.pkg_opts[p];
+        const std::string_view p_std = normalized_std_name(po.cxx_standard);
+        const auto pkg_ext_modules = build_ext_modules(p_std);
         const auto pkg_src_dir = pkg.root_dir / "src";
         const auto pkg_pcm_dir = ctx.deps_dir / pkg.name / "pcm";
         const auto pkg_obj_dir = ctx.deps_dir / pkg.name / "obj";
@@ -1380,7 +1591,7 @@ collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::p
             const auto& mod = plan.ordered_modules[i];
             const auto pcm_path = pkg_pcm_dir / make_module_bmi_filename(mod.module_name, bmi_ext);
             const auto mappings = collect_transitive_mappings(
-                mod.imports, known_modules, plan, local_mod_index, pkg_pcm_dir, bmi_ext);
+                mod.imports, pkg_ext_modules, plan, local_mod_index, pkg_pcm_dir, bmi_ext);
             entries.push_back(argo::compdb::CompileCommand{
                 .directory = pkg.root_dir,
                 .file = mod.source_path,
@@ -1394,7 +1605,7 @@ collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::p
             }
             const auto obj_path = pkg_obj_dir / make_obj_filename(pkg_src_dir, src.source_path);
             const auto mappings = collect_transitive_mappings(
-                src.imports, known_modules, plan, local_mod_index, pkg_pcm_dir, bmi_ext);
+                src.imports, pkg_ext_modules, plan, local_mod_index, pkg_pcm_dir, bmi_ext);
             entries.push_back(argo::compdb::CompileCommand{
                 .directory = pkg.root_dir,
                 .file = src.source_path,
@@ -1415,11 +1626,17 @@ collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::p
             if (mod.is_internal_partition) {
                 continue;
             }
-            known_modules.push_back(argo::toolchain::ModuleMapping{
-                mod.module_name, pkg_pcm_dir / make_module_bmi_filename(mod.module_name, bmi_ext)});
+            non_std_modules.push_back(CompdbTaggedMod{
+                argo::toolchain::ModuleMapping{
+                    mod.module_name,
+                    pkg_pcm_dir / make_module_bmi_filename(mod.module_name, bmi_ext),
+                },
+                std::string(p_std),
+            });
         }
     }
 
+    const auto root_target_modules = build_ext_modules(normalized_std_name(ctx.opts.cxx_standard));
     const auto target_opts = with_target_include_dirs(ctx.opts, root_dir);
     std::set<std::filesystem::path> seen_extra_files;
     auto add_target_entry = [&](const std::filesystem::path& src_file,
@@ -1431,7 +1648,7 @@ collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::p
         entries.push_back(argo::compdb::CompileCommand{
             .directory = root_dir,
             .file = src_file,
-            .arguments = toolchain.source_compile_args(src_file, obj_path, known_modules,
+            .arguments = toolchain.source_compile_args(src_file, obj_path, root_target_modules,
                                                        target_opts),
         });
     };
@@ -1520,17 +1737,40 @@ build_example_targets(const PreparedBuildContext& ctx,
         pcm_by_mod.emplace(m.name, m.pcm);
     }
 
-    const auto example_opts =
-        with_target_include_dirs(ctx.opts, ctx.pkg_graph.back().root_dir);
+    const auto& root_pkg = ctx.pkg_graph.back();
+    const std::string& root_edition = root_pkg.manifest.package.edition;
+    const bool root_supports_modules = argo::manifest::edition_supports_modules(root_edition);
+    const bool root_supports_import_std = argo::manifest::edition_supports_import_std(root_edition);
+    const int root_ed_yr = argo::manifest::edition_year_short(root_edition);
+    const std::string root_ed_str =
+        root_edition.empty() ? std::to_string(root_ed_yr) : root_edition;
+
+    const auto example_opts = with_target_include_dirs(ctx.opts, root_pkg.root_dir);
 
     for (const BinaryTarget* ex : selected) {
-        const auto deps = scan_file_cached(ex->source_path, nullptr);
-        if (!deps) {
-            return std::unexpected(deps.error());
+        std::vector<std::filesystem::path> inputs;
+        if (!root_supports_modules) {
+            inputs.push_back(ex->source_path);
+        } else {
+            const auto deps = scan_file_cached(ex->source_path, nullptr);
+            if (!deps) {
+                return std::unexpected(deps.error());
+            }
+            if (!root_supports_import_std) {
+                for (const auto& imp : deps->imports) {
+                    if (imp == "std" || imp == "std.compat") {
+                        return std::unexpected(std::format(
+                            "package '{}' uses edition \"{}\" (C++{}), which does not include "
+                            "standard library 'import std;' (introduced in C++23); use standard "
+                            "headers (#include) or set edition = \"23\"",
+                            root_pkg.name, root_ed_str, root_ed_yr));
+                    }
+                }
+            }
+            inputs = collect_input_paths(ex->source_path, deps->imports, pcm_by_mod);
         }
         const auto obj_path = examples_obj_dir / (ex->name + ".o");
         const auto exe_path = examples_dir / ex->name;
-        const auto inputs = collect_input_paths(ex->source_path, deps->imports, pcm_by_mod);
 
         const bool need_compile = flags_changed || !argo::fs::is_up_to_date(obj_path, inputs);
         if (need_compile) {
@@ -1671,6 +1911,7 @@ resolve_compile_options(const argo::manifest::Manifest& manifest,
                            : manifest.dev_profile;
 
     argo::toolchain::CompileOptions opts = argo::toolchain::CompileOptions::for_profile(profile);
+    opts.cxx_standard = argo::manifest::edition_to_cxx_standard(manifest.package.edition);
     opts.opt_level = prof.opt_level;
     opts.debug = prof.debug;
     opts.flags = manifest.build.flags;
@@ -1787,25 +2028,10 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
     }
     const bool flags_changed = (pkg_flags_changed.back() != 0);
 
-    const double std_start =
-        (active_timings != nullptr) ? active_timings->elapsed_ms_since_origin() : 0.0;
-    const auto std_dir = toolchain.resolve_std_dir(ctx->std_dir, ctx->opts);
-    const auto std_mod = toolchain.ensure_std_module(std_dir, ctx->opts, runner);
+    const auto std_mod = ensure_ctx_std_module(*ctx, /*include_root_std_if_supported=*/true,
+                                               toolchain, runner, active_timings, timing_prefix);
     if (!std_mod) {
         return std::unexpected(std_mod.error());
-    }
-    if (active_timings != nullptr) {
-        const double std_end = active_timings->elapsed_ms_since_origin();
-        active_timings->record(argo::build::TimingEvent{
-            .id = timing_prefix + "std",
-            .label = "std (module)",
-            .package = "std",
-            .phase = "std",
-            .start_ms = std_start,
-            .end_ms = std_end,
-            .cache_hit = (std_end - std_start) < 5.0,
-            .deps = {},
-        });
     }
 
     auto ws = compile_workspace_parallel(
@@ -1824,7 +2050,9 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
         for (const auto& archive : ws->dep_archives | std::views::reverse) {
             target.push_back(archive);
         }
-        target.push_back(std_mod->obj);
+        if (!std_mod->obj.empty()) {
+            target.push_back(std_mod->obj);
+        }
     };
     std::vector<std::filesystem::path> all_objects = std::move(ws->root_all_objects);
     append_tail(all_objects);
@@ -1887,7 +2115,7 @@ std::expected<BuildOutput, std::string> build_project_artifacts(
 
         if (want_cdylib) {
             std::vector<std::filesystem::path> cdylib_objs = staticlib_objs;
-            if (seen_objs.insert(std_mod->obj).second) {
+            if (!std_mod->obj.empty() && seen_objs.insert(std_mod->obj).second) {
                 cdylib_objs.push_back(std_mod->obj);
             }
             const auto so_out = ctx->profile_dir / std::format("lib{}.so", lib_name);
@@ -2204,13 +2432,12 @@ namespace {
     std::span<const argo::toolchain::CompileOptions> pkg_opts,
     std::span<const std::uint8_t> pkg_flags_changed, std::size_t jobs,
     const argo::toolchain::Toolchain& toolchain, argo::process::ProcessRunner& runner) {
+    struct BmiTaggedMod {
+        argo::toolchain::ModuleMapping mapping;
+        std::string cxx_standard;
+    };
     DependencyBuildState state;
-    state.known_modules.push_back({"std", std_pcm});
-    state.pcm_by_mod.emplace("std", std_pcm);
-
-    if (pkg_graph.size() <= 1) {
-        return state;
-    }
+    std::vector<BmiTaggedMod> upstream_non_std_modules;
 
     const std::string_view bmi_ext = toolchain.module_extension();
     const argo::toolchain::Toolchain* tc_ptr = &toolchain;
@@ -2229,9 +2456,23 @@ namespace {
             return std::unexpected(r.error());
         }
 
+        const std::string_view p_std = normalized_std_name(pkg_opts[p].cxx_standard);
+        std::vector<argo::toolchain::ModuleMapping> pkg_ext_modules;
+        std::map<std::string, std::filesystem::path, std::less<>> all_pcm_by_mod;
+        if (argo::toolchain::cxx_standard_supports_modules(p_std)) {
+            if (!std_pcm.empty() && argo::toolchain::cxx_standard_supports_import_std(p_std)) {
+                pkg_ext_modules.push_back(argo::toolchain::ModuleMapping{"std", std_pcm});
+                all_pcm_by_mod.emplace("std", std_pcm);
+            }
+            for (const auto& tm : upstream_non_std_modules) {
+                if (tm.cxx_standard == p_std) {
+                    pkg_ext_modules.push_back(tm.mapping);
+                    all_pcm_by_mod.emplace(tm.mapping.name, tm.mapping.pcm);
+                }
+            }
+        }
+
         std::map<std::string, std::size_t, std::less<>> local_mod_index;
-        std::map<std::string, std::filesystem::path, std::less<>> all_pcm_by_mod =
-            state.pcm_by_mod;
         std::vector<std::filesystem::path> mod_pcms(mod_count);
         for (std::size_t i = 0; i < mod_count; ++i) {
             const auto& name = plan.ordered_modules[i].module_name;
@@ -2243,8 +2484,8 @@ namespace {
         std::vector<std::vector<argo::toolchain::ModuleMapping>> mod_mappings(mod_count);
         for (std::size_t i = 0; i < mod_count; ++i) {
             mod_mappings[i] =
-                collect_transitive_mappings(plan.ordered_modules[i].imports, state.known_modules,
-                                            plan, local_mod_index, pkg_pcm_dir, bmi_ext);
+                collect_transitive_mappings(plan.ordered_modules[i].imports, pkg_ext_modules, plan,
+                                            local_mod_index, pkg_pcm_dir, bmi_ext);
         }
 
         const bool dep_flags_changed = (pkg_flags_changed[p] != 0U);
@@ -2311,9 +2552,26 @@ namespace {
             if (mod.is_internal_partition) {
                 continue;
             }
-            state.known_modules.push_back(
-                argo::toolchain::ModuleMapping{mod.module_name, mod_pcms[i]});
-            state.pcm_by_mod.emplace(mod.module_name, mod_pcms[i]);
+            upstream_non_std_modules.push_back(BmiTaggedMod{
+                argo::toolchain::ModuleMapping{mod.module_name, mod_pcms[i]},
+                std::string(p_std),
+            });
+        }
+    }
+
+    if (!pkg_opts.empty()) {
+        const std::string_view root_std = normalized_std_name(pkg_opts.back().cxx_standard);
+        if (argo::toolchain::cxx_standard_supports_modules(root_std)) {
+            if (!std_pcm.empty() && argo::toolchain::cxx_standard_supports_import_std(root_std)) {
+                state.known_modules.push_back(argo::toolchain::ModuleMapping{"std", std_pcm});
+                state.pcm_by_mod.emplace("std", std_pcm);
+            }
+            for (const auto& tm : upstream_non_std_modules) {
+                if (tm.cxx_standard == root_std) {
+                    state.known_modules.push_back(tm.mapping);
+                    state.pcm_by_mod.emplace(tm.mapping.name, tm.mapping.pcm);
+                }
+            }
         }
     }
 
@@ -2333,8 +2591,8 @@ check_project_impl(const std::filesystem::path& project_dir, argo::toolchain::Bu
         return std::unexpected(r.error());
     }
 
-    const auto std_dir = toolchain.resolve_std_dir(ctx->std_dir, ctx->opts);
-    const auto std_mod = toolchain.ensure_std_module(std_dir, ctx->opts, runner);
+    const auto std_mod =
+        ensure_ctx_std_module(*ctx, /*include_root_std_if_supported=*/true, toolchain, runner);
     if (!std_mod) {
         return std::unexpected(std_mod.error());
     }
@@ -2521,9 +2779,12 @@ generate_compdb(const std::filesystem::path& project_dir, argo::toolchain::Build
     if (!ctx) {
         return std::unexpected(ctx.error());
     }
-    const auto std_dir = toolchain.resolve_std_dir(ctx->std_dir, ctx->opts);
-    const auto std_pcm = std_dir / (std::string("std") + std::string(toolchain.module_extension()));
-    const auto entries = collect_compdb_entries(*ctx, std_pcm, toolchain);
+    const auto std_pcm =
+        resolve_ctx_std_pcm_path(*ctx, /*include_root_std_if_supported=*/true, toolchain);
+    if (!std_pcm) {
+        return std::unexpected(std_pcm.error());
+    }
+    const auto entries = collect_compdb_entries(*ctx, *std_pcm, toolchain);
     if (auto r = argo::compdb::write_compile_commands(output_path, entries); !r) {
         return std::unexpected(r.error());
     }
@@ -2564,17 +2825,18 @@ generate_workspace_compdb(std::span<const std::filesystem::path> member_dirs,
 
     std::vector<argo::compdb::CompileCommand> merged;
     std::set<std::filesystem::path> seen_files;
-    const std::string std_bmi_name =
-        std::string("std") + std::string(toolchain.module_extension());
 
     for (const auto& dir : member_dirs) {
         auto ctx = prepare_build_context(dir, profile, exec, toolchain, runner, jobs);
         if (!ctx) {
             return std::unexpected(ctx.error());
         }
-        const auto std_dir = toolchain.resolve_std_dir(ctx->std_dir, ctx->opts);
-        const auto std_pcm = std_dir / std_bmi_name;
-        auto entries = collect_compdb_entries(*ctx, std_pcm, toolchain);
+        const auto std_pcm =
+            resolve_ctx_std_pcm_path(*ctx, /*include_root_std_if_supported=*/true, toolchain);
+        if (!std_pcm) {
+            return std::unexpected(std_pcm.error());
+        }
+        auto entries = collect_compdb_entries(*ctx, *std_pcm, toolchain);
         for (auto& entry : entries) {
             std::error_code ec;
             auto key = std::filesystem::weakly_canonical(entry.file, ec);

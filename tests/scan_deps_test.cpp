@@ -250,6 +250,86 @@ int main() {
                 ctx.expect(!has_extra,
                            "live P1689R5 excludes extra.mod when -DUSE_EXTRA is absent");
             }
+
+            // Live scan with explicit cxx_standard = "c++20" and "c++26"
+            const auto mod20_file = tmp->path() / "mod20.cppm";
+            const std::string mod20_src = "export module demo.cpp20;\n"
+                                          "#ifdef USE_A\n"
+                                          "import helper.a;\n"
+                                          "#endif\n";
+            ctx.expect(argo::fs::write_text_file(mod20_file, mod20_src).has_value(),
+                       "wrote mod20.cppm");
+            const std::vector<std::string> use_a = {"-DUSE_A"};
+            const auto r_20 = argo::scanner::scan_file_dual_engine(
+                mod20_file, mod20_src, ScannerMode::Auto, "clang++-21", use_a, *live_bin, posix,
+                "c++20");
+            ctx.expect(r_20.has_value() && r_20->used_p1689,
+                       "live clang-scan-deps runs cleanly with cxx_standard='c++20'");
+            if (r_20) {
+                const bool has_a = std::ranges::find(r_20->deps.imports, "helper.a") !=
+                                   r_20->deps.imports.end();
+                ctx.expect(has_a, "live c++20 P1689R5 finds helper.a");
+            }
+
+            const auto r_26 = argo::scanner::scan_file_p1689(
+                mod20_file, "clang++-21", use_a, *live_bin, posix, "c++26");
+            ctx.expect(r_26.has_value() && r_26->exported_module.has_value() &&
+                           *r_26->exported_module == "demo.cpp20",
+                       "live scan_file_p1689 runs cleanly with cxx_standard='c++26'");
+        }
+    }
+
+    // 6. cxx_standard forwarding in scan_file_p1689 and scan_file_dual_engine (mocked)
+    {
+        auto has_token = [](const std::vector<std::string>& args, std::string_view needle) {
+            return std::ranges::find(args, needle) != args.end();
+        };
+
+        MockScanDepsRunner runner;
+        runner.scan_stdout = R"({
+            "version": 1,
+            "rules": [{
+                "provides": [{"logical-name": "ed.mod", "is-interface": true}],
+                "requires": [{"logical-name": "dep.a"}]
+            }]
+        })";
+
+        const std::vector<std::string> no_flags;
+        const std::string cond_src =
+            "export module ed.mod;\n#ifdef X\nimport dep.a;\n#endif\n";
+
+        // Default omits cxx_standard -> -std=c++23
+        ctx.expect(argo::scanner::scan_file_p1689("src/ed.cppm", "clang++-21", no_flags,
+                                                  "clang-scan-deps-21", runner)
+                       .has_value(),
+                   "scan_file_p1689 default standard succeeds");
+        // Explicit empty string -> falls back to -std=c++23
+        ctx.expect(argo::scanner::scan_file_p1689("src/ed.cppm", "clang++-21", no_flags,
+                                                  "clang-scan-deps-21", runner, "")
+                       .has_value(),
+                   "scan_file_p1689 empty standard succeeds");
+        // Explicit c++20 via scan_file_p1689
+        ctx.expect(argo::scanner::scan_file_p1689("src/ed.cppm", "clang++-21", no_flags,
+                                                  "clang-scan-deps-21", runner, "c++20")
+                       .has_value(),
+                   "scan_file_p1689 c++20 succeeds");
+        // Explicit c++26 via scan_file_dual_engine
+        const auto dual_26 = argo::scanner::scan_file_dual_engine(
+            "src/ed.cppm", cond_src, ScannerMode::Auto, "clang++-21", no_flags,
+            "clang-scan-deps-21", runner, "c++26");
+        ctx.expect(dual_26.has_value() && dual_26->used_p1689,
+                   "scan_file_dual_engine forwards c++26 to clang-scan-deps");
+
+        ctx.expect_eq(runner.recorded.size(), std::size_t{4}, "4 scan commands recorded");
+        if (runner.recorded.size() == 4) {
+            ctx.expect(has_token(runner.recorded[0].args, "-std=c++23"),
+                       "default scan_file_p1689 emits -std=c++23");
+            ctx.expect(has_token(runner.recorded[1].args, "-std=c++23"),
+                       "empty cxx_standard falls back to -std=c++23");
+            ctx.expect(has_token(runner.recorded[2].args, "-std=c++20"),
+                       "scan_file_p1689 with c++20 emits -std=c++20");
+            ctx.expect(has_token(runner.recorded[3].args, "-std=c++26"),
+                       "scan_file_dual_engine with c++26 emits -std=c++26");
         }
     }
 
