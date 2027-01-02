@@ -119,6 +119,73 @@ constexpr std::string_view kArgoVersion = "argo 0.1.0 (C++23)";
     return std::string(val);
 }
 
+[[nodiscard]] std::filesystem::path resolve_global_cache_root() {
+    if (const auto env_cache = read_env("ARGO_CACHE_DIR")) {
+        const std::string_view val(*env_cache);
+        if (val != "off" && val != "none" && val != "0") {
+            return std::filesystem::path(val);
+        }
+    }
+#ifdef _WIN32
+    if (const auto local_app_data = read_env("LOCALAPPDATA")) {
+        return std::filesystem::path(*local_app_data) / "argo" / "cache";
+    }
+    if (const auto userprofile = read_env("USERPROFILE")) {
+        return std::filesystem::path(*userprofile) / ".argo" / "cache";
+    }
+    if (const auto xdg = read_env("XDG_CACHE_HOME")) {
+        return std::filesystem::path(*xdg) / "argo";
+    }
+    if (const auto home = read_env("HOME")) {
+        return std::filesystem::path(*home) / ".cache" / "argo";
+    }
+    std::error_code ec;
+    if (const auto tmp = std::filesystem::temp_directory_path(ec); !ec && !tmp.empty()) {
+        return tmp / "argo-cache";
+    }
+    return std::filesystem::path(".cache") / "argo";
+#else
+    if (const auto xdg = read_env("XDG_CACHE_HOME")) {
+        return std::filesystem::path(*xdg) / "argo";
+    }
+    if (const auto home = read_env("HOME")) {
+        return std::filesystem::path(*home) / ".cache" / "argo";
+    }
+    return std::filesystem::path(".cache") / "argo";
+#endif
+}
+
+[[nodiscard]] bool edition_uses_cxx_modules(std::string_view edition) noexcept {
+    if (edition.empty()) {
+        return true; // default edition is C++23
+    }
+    int year = 0;
+    const char* const begin = edition.data();
+    const char* const end = edition.data() + edition.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, year);
+    return ec == std::errc{} && ptr == end && year >= 20;
+}
+
+[[nodiscard]] bool member_uses_cxx_modules(const argo::manifest::Manifest& manifest,
+                                           std::span<const std::filesystem::path> files) {
+    if (edition_uses_cxx_modules(manifest.package.edition)) {
+        return true;
+    }
+    for (const auto& f : files) {
+        const auto ext = f.extension();
+        if (ext == ".cppm" || ext == ".ixx") {
+            return true;
+        }
+        if (const auto text = argo::fs::read_text_file(f)) {
+            if (text->find("import std;") != std::string::npos ||
+                text->find("import std.compat;") != std::string::npos) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] Result<std::filesystem::path>
 resolve_install_root(const std::optional<std::filesystem::path>& cli_root) {
     if (cli_root) {
@@ -321,6 +388,45 @@ struct Dispatcher {
         }
         return std::unexpected(std::format(
             "unsupported toolchain '{}' (expected 'msvc', 'clang', 'clang-cl', or 'gcc')", name));
+    }
+
+    [[nodiscard]] Result<std::unique_ptr<argo::toolchain::Toolchain>>
+    make_clippy_toolchain(const argo::config::GlobalConfig& cfg) const {
+        const bool explicit_tc = global.toolchain.has_value() || !cfg.toolchain.empty();
+#ifdef _WIN32
+        if (!explicit_tc) {
+            auto cl_cfg = argo::toolchain::discover_clang_cl_config(runner);
+            if (cl_cfg) {
+                reporter.status(
+                    "Note",
+                    "auto-selected 'clang-cl' toolchain for clang-tidy compatibility "
+                    "(override with --toolchain)");
+                return std::make_unique<argo::toolchain::ClangClToolchain>(std::move(*cl_cfg));
+            }
+            auto clang_cfg = argo::toolchain::discover_clang_config();
+            if (clang_cfg) {
+                reporter.status(
+                    "Note",
+                    "auto-selected 'clang' toolchain for clang-tidy compatibility "
+                    "(override with --toolchain)");
+                return std::make_unique<argo::toolchain::ClangToolchain>(std::move(*clang_cfg));
+            }
+            auto msvc_cfg = argo::toolchain::discover_msvc_config(runner);
+            if (msvc_cfg) {
+                return std::make_unique<argo::toolchain::MsvcToolchain>(std::move(*msvc_cfg));
+            }
+            return std::unexpected(std::format(
+                "no usable Windows C++23 toolchain found for clippy (tried clang-cl, clang, "
+                "msvc):\n"
+                "  clang-cl: {}\n"
+                "  clang:    {}\n"
+                "  msvc:     {}",
+                cl_cfg.error(), clang_cfg.error(), msvc_cfg.error()));
+        }
+#else
+        (void)explicit_tc;
+#endif
+        return make_toolchain(effective_toolchain_name(cfg));
     }
 
     [[nodiscard]] Result<void> sync_workspace_lockfile(const argo::build::LoadedWorkspace& ws,
@@ -589,13 +695,69 @@ struct Dispatcher {
         return 0;
     }
 
-    [[nodiscard]] Result<int> operator()(const argo::cli::CleanCommand&) const {
-        const auto ws_root = argo::build::find_workspace_root(cwd);
-        const std::filesystem::path dir = ws_root ? *ws_root : cwd;
-        if (auto res = argo::build::clean_project(dir); !res) {
-            return std::unexpected(res.error());
+    [[nodiscard]] Result<int> operator()(const argo::cli::CleanCommand& cmd) const {
+        if (!cmd.cache && !cmd.std_cache && !cmd.cas) {
+            const auto ws_root = argo::build::find_workspace_root(cwd);
+            const std::filesystem::path dir = ws_root ? *ws_root : cwd;
+            if (auto res = argo::build::clean_project(dir); !res) {
+                return std::unexpected(res.error());
+            }
+            reporter.status("Removing", (dir / "target").string());
+            return 0;
         }
-        reporter.status("Removing", (dir / "target").string());
+
+        const auto cache_root = resolve_global_cache_root();
+        const bool clean_std = cmd.cache || cmd.std_cache;
+        const bool clean_cas = cmd.cache || cmd.cas;
+
+        std::vector<std::string_view> subdirs;
+        if (clean_std) {
+            subdirs.push_back("std");
+        }
+        if (clean_cas) {
+            subdirs.push_back("cas");
+        }
+
+        std::size_t total_files = 0;
+        std::uintmax_t total_bytes = 0;
+        for (const std::string_view sub : subdirs) {
+            const auto sub_dir = cache_root / sub;
+            const auto is_dir = argo::fs::is_directory(sub_dir);
+            if (!is_dir) {
+                return std::unexpected(is_dir.error());
+            }
+            if (!*is_dir) {
+                reporter.detail(std::format("{} (already clean)", sub_dir.string()));
+                continue;
+            }
+            std::size_t files = 0;
+            std::uintmax_t bytes = 0;
+            std::error_code ec;
+            for (std::filesystem::recursive_directory_iterator it(sub_dir, ec), end;
+                 it != end && !ec; it.increment(ec)) {
+                std::error_code entry_ec;
+                if (!it->is_regular_file(entry_ec) || entry_ec) {
+                    continue;
+                }
+                const auto sz = it->file_size(entry_ec);
+                if (!entry_ec) {
+                    ++files;
+                    bytes += sz;
+                }
+            }
+            reporter.status("Removing",
+                            std::format("{} ({} file(s), {})", sub_dir.string(), files,
+                                        argo::build::format_byte_size(bytes)));
+            if (auto rm = argo::fs::remove_all(sub_dir); !rm) {
+                return std::unexpected(rm.error());
+            }
+            total_files += files;
+            total_bytes += bytes;
+        }
+
+        reporter.status("Finished",
+                        std::format("removed {} file(s), freed {} from global cache", total_files,
+                                    argo::build::format_byte_size(total_bytes)));
         return 0;
     }
 
@@ -1169,7 +1331,7 @@ struct Dispatcher {
         if (!cfg) {
             return std::unexpected(cfg.error());
         }
-        const auto tc = make_toolchain(effective_toolchain_name(*cfg));
+        const auto tc = make_clippy_toolchain(*cfg);
         if (!tc) {
             return std::unexpected(tc.error());
         }
@@ -1184,15 +1346,8 @@ struct Dispatcher {
         }
 
         std::size_t total_failed = 0;
+        bool emitted_msvc_module_warn = false;
         for (const auto* member : *members) {
-            const auto compdb_dir = (ws->is_workspace ? ws->root_dir : member->root_dir) /
-                                    "target" / argo::build::profile_dir_name(cmd.profile);
-            const auto compdb_file = compdb_dir / "compile_commands.json";
-            if (auto r = argo::build::generate_compdb(member->root_dir, cmd.profile, compdb_file,
-                                                      **tc, runner, jobs, exec);
-                !r) {
-                return std::unexpected(r.error());
-            }
             auto files = argo::build::collect_clippy_files(member->root_dir, cmd.all_targets);
             if (!files) {
                 return std::unexpected(files.error());
@@ -1212,6 +1367,22 @@ struct Dispatcher {
                 std::ranges::sort(*files);
                 const auto dup = std::ranges::unique(*files);
                 files->erase(dup.begin(), dup.end());
+            }
+            if (tc_name == "msvc" && !emitted_msvc_module_warn &&
+                member_uses_cxx_modules(member->manifest, *files)) {
+                reporter.warning(
+                    "clang-tidy cannot consume MSVC .ifc BMIs for C++20/23 modules (such as "
+                    "`import std;`); pass `--toolchain clang-cl` or `--toolchain clang` for full "
+                    "module-aware static analysis");
+                emitted_msvc_module_warn = true;
+            }
+            const auto compdb_dir = (ws->is_workspace ? ws->root_dir : member->root_dir) /
+                                    "target" / argo::build::profile_dir_name(cmd.profile);
+            const auto compdb_file = compdb_dir / "compile_commands.json";
+            if (auto r = argo::build::generate_compdb(member->root_dir, cmd.profile, compdb_file,
+                                                      **tc, runner, jobs, exec);
+                !r) {
+                return std::unexpected(r.error());
             }
             reporter.status("Checking", std::format("{} ({} unit(s) via clang-tidy)", member->name,
                                                     files->size()));

@@ -71,17 +71,31 @@ struct DoctorReport {
 // (e.g. "/usr/include/c++/15/bits/std.cc" -> 15).
 [[nodiscard]] std::optional<int> parse_std_cc_major_version(std::string_view std_cc_path) noexcept;
 
+// Soft size threshold (256 MiB) for the global `std/` BMI cache before `argo doctor`
+// surfaces a cleanup hint (`argo clean --std-cache`).
+inline constexpr std::uintmax_t kStdCacheSoftThresholdBytes =
+    std::uintmax_t{256} * 1024ULL * 1024ULL;
+
 // Evaluates the `std.cc` doctor check, emitting `DoctorStatus::Warn` when both
 // `g++` and `std.cc` are present with differing major versions.
 [[nodiscard]] DoctorCheck evaluate_std_cc_check(const std::optional<std::filesystem::path>& std_cc,
                                                 std::optional<int> gcc_major, bool has_gcc,
                                                 bool has_std_cppm);
 
+// Evaluates the global `cache` doctor check, surfacing an actionable cleanup hint
+// when `std_cache_bytes >= std_threshold_bytes` (default: 256 MiB).
+[[nodiscard]] DoctorCheck
+evaluate_cache_check(const std::filesystem::path& cache_root, bool root_exists,
+                     std::size_t total_files, std::uintmax_t total_bytes,
+                     std::uintmax_t std_cache_bytes,
+                     std::uintmax_t std_threshold_bytes = kStdCacheSoftThresholdBytes);
+
 // Probes host toolchain binaries, C++23 std module sources, companion tools,
 // and global cache directory breakdown.
 [[nodiscard]] DoctorReport
 run_doctor(argo::process::ProcessRunner& runner,
-           const std::optional<std::filesystem::path>& cache_root_override = std::nullopt);
+           const std::optional<std::filesystem::path>& cache_root_override = std::nullopt,
+           std::uintmax_t std_cache_hint_threshold_bytes = kStdCacheSoftThresholdBytes);
 
 // Formats a human-readable diagnostic table (with optional ANSI color highlights).
 [[nodiscard]] std::string format_doctor_report(const DoctorReport& report, bool use_ansi = false);
@@ -640,8 +654,30 @@ DoctorCheck evaluate_std_cc_check(const std::optional<std::filesystem::path>& st
     };
 }
 
+DoctorCheck evaluate_cache_check(const std::filesystem::path& cache_root, bool root_exists,
+                                 std::size_t total_files, std::uintmax_t total_bytes,
+                                 std::uintmax_t std_cache_bytes,
+                                 std::uintmax_t std_threshold_bytes) {
+    std::string hint;
+    if (std_cache_bytes >= std_threshold_bytes) {
+        hint = std::format(
+            "std/ BMI cache is {} (>= {}); run 'argo clean --std-cache' (or 'argo clean --cache') "
+            "to reclaim space",
+            format_byte_size(std_cache_bytes), format_byte_size(std_threshold_bytes));
+    }
+    return DoctorCheck{
+        "cache",
+        DoctorStatus::Ok,
+        std::format("{} ({}, {} files, {})", cache_root.string(),
+                    root_exists ? "present" : "not created yet", total_files,
+                    format_byte_size(total_bytes)),
+        std::move(hint),
+    };
+}
+
 DoctorReport run_doctor(argo::process::ProcessRunner& runner,
-                        const std::optional<std::filesystem::path>& cache_root_override) {
+                        const std::optional<std::filesystem::path>& cache_root_override,
+                        std::uintmax_t std_cache_hint_threshold_bytes) {
     DoctorReport report;
 
 #ifdef _WIN32
@@ -1045,22 +1081,21 @@ DoctorReport run_doctor(argo::process::ProcessRunner& runner,
     };
     std::size_t total_cache_files = 0;
     std::uintmax_t total_cache_bytes = 0;
+    std::uintmax_t std_cache_bytes = 0;
     for (const std::string_view sub : kCacheSubdirs) {
         auto stats = scan_cache_subdir(sub, report.cache_root / sub);
         total_cache_files += stats.file_count;
         total_cache_bytes += stats.total_bytes;
+        if (sub == "std") {
+            std_cache_bytes = stats.total_bytes;
+        }
         report.cache_breakdown.push_back(std::move(stats));
     }
 
     const auto root_exists = argo::fs::is_directory(report.cache_root);
-    report.checks.push_back(DoctorCheck{
-        "cache",
-        DoctorStatus::Ok,
-        std::format("{} ({}, {} files, {})", report.cache_root.string(),
-                    (root_exists && *root_exists) ? "present" : "not created yet",
-                    total_cache_files, format_byte_size(total_cache_bytes)),
-        {},
-    });
+    report.checks.push_back(evaluate_cache_check(report.cache_root, root_exists && *root_exists,
+                                                 total_cache_files, total_cache_bytes,
+                                                 std_cache_bytes, std_cache_hint_threshold_bytes));
 #else
     constexpr std::array<std::string_view, 5> kClangBins = {
         "clang++-22", "clang++-21", "clang++-20", "clang++-19", "clang++",
@@ -1275,22 +1310,21 @@ DoctorReport run_doctor(argo::process::ProcessRunner& runner,
     constexpr std::array<std::string_view, 4> kCacheSubdirs = {"std", "git", "registry", "cas"};
     std::size_t total_cache_files = 0;
     std::uintmax_t total_cache_bytes = 0;
+    std::uintmax_t std_cache_bytes = 0;
     for (const std::string_view sub : kCacheSubdirs) {
         auto stats = scan_cache_subdir(sub, report.cache_root / sub);
         total_cache_files += stats.file_count;
         total_cache_bytes += stats.total_bytes;
+        if (sub == "std") {
+            std_cache_bytes = stats.total_bytes;
+        }
         report.cache_breakdown.push_back(std::move(stats));
     }
 
     const auto root_exists = argo::fs::is_directory(report.cache_root);
-    report.checks.push_back(DoctorCheck{
-        "cache",
-        DoctorStatus::Ok,
-        std::format("{} ({}, {} files, {})", report.cache_root.string(),
-                    (root_exists && *root_exists) ? "present" : "not created yet",
-                    total_cache_files, format_byte_size(total_cache_bytes)),
-        {},
-    });
+    report.checks.push_back(evaluate_cache_check(report.cache_root, root_exists && *root_exists,
+                                                 total_cache_files, total_cache_bytes,
+                                                 std_cache_bytes, std_cache_hint_threshold_bytes));
 #endif
 
     for (const auto& c : report.checks) {

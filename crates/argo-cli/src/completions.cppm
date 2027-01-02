@@ -75,7 +75,7 @@ constexpr std::array<SubcommandMeta, 35> kSubcommandSpecs = {{
      ""},
     {"check", "Type-check and syntax-check without linking",
      "--release -j --jobs --timings -F --features --all-features --no-default-features", ""},
-    {"clean", "Remove the target/ directory", "", ""},
+    {"clean", "Remove target/ artifacts or prune global caches", "--cache --std-cache --cas", ""},
     {"test", "Compile and run tests under tests/",
      "--release -j --jobs -F --features --all-features --no-default-features", ""},
     {"bench", "Compile (Release) and run benchmarks sequentially",

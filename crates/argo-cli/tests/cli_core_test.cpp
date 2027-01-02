@@ -468,6 +468,65 @@ int main() {
         ctx.expect(inv.has_value() && std::holds_alternative<CleanCommand>(inv->command) &&
                        inv->global.verbosity == Verbosity::Quiet,
                    "clean -q");
+        if (inv) {
+            const auto& cmd = std::get<CleanCommand>(inv->command);
+            ctx.expect(!cmd.cache && !cmd.std_cache && !cmd.cas,
+                       "clean -q defaults all cache flags to false");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"clean", "--cache"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value() && std::holds_alternative<CleanCommand>(inv->command),
+                   "clean --cache succeeds");
+        if (inv) {
+            const auto& cmd = std::get<CleanCommand>(inv->command);
+            ctx.expect(cmd.cache && !cmd.std_cache && !cmd.cas && !inv->global.cas.has_value(),
+                       "clean --cache sets cache=true only");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"clean", "--std-cache"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value() && std::holds_alternative<CleanCommand>(inv->command),
+                   "clean --std-cache succeeds");
+        if (inv) {
+            const auto& cmd = std::get<CleanCommand>(inv->command);
+            ctx.expect(!cmd.cache && cmd.std_cache && !cmd.cas && !inv->global.cas.has_value(),
+                       "clean --std-cache sets std_cache=true only");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"clean", "--cas"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value() && std::holds_alternative<CleanCommand>(inv->command),
+                   "clean --cas succeeds");
+        if (inv) {
+            const auto& cmd = std::get<CleanCommand>(inv->command);
+            ctx.expect(!cmd.cache && !cmd.std_cache && cmd.cas && !inv->global.cas.has_value(),
+                       "clean --cas sets CleanCommand::cas=true without consuming global --cas");
+        }
+    }
+    {
+        const std::array<std::string_view, 4> args{"clean", "--std-cache", "--cas", "-v"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value() && std::holds_alternative<CleanCommand>(inv->command),
+                   "clean --std-cache --cas -v succeeds");
+        if (inv) {
+            const auto& cmd = std::get<CleanCommand>(inv->command);
+            ctx.expect(!cmd.cache && cmd.std_cache && cmd.cas &&
+                           inv->global.verbosity == Verbosity::Verbose &&
+                           !inv->global.cas.has_value(),
+                       "clean --std-cache --cas -v combines cache flags and global verbosity");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"clean", "--bogus"};
+        ctx.expect(!parse_args(args).has_value(), "clean rejects unknown option");
+    }
+    {
+        const std::array<std::string_view, 2> args{"clean", "extra"};
+        ctx.expect(!parse_args(args).has_value(), "clean rejects unexpected positional arg");
     }
     {
         const std::array<std::string_view, 3> args{"test", "--jobs=6", "pool"};

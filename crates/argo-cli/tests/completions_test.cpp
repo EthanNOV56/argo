@@ -73,7 +73,7 @@ int main() {
 
     // 4. Key global & subcommand flags + dynamic helpers present across all 4 shells
     {
-        constexpr std::array<std::string_view, 27> kExpectedTokens = {
+        constexpr std::array<std::string_view, 29> kExpectedTokens = {
             "--locked",
             "--frozen",
             "--offline",
@@ -84,6 +84,8 @@ int main() {
             "--debounce",
             "--features",
             "--cas",
+            "--cache",
+            "--std-cache",
             "--pgo-generate",
             "--pgo-use",
             "--vcs",
@@ -148,6 +150,36 @@ int main() {
                 ps_script.find("$getWorkspacePackages") != std::string::npos &&
                 ps_script.find("$getTargetStems") != std::string::npos,
             "PowerShell emits Register-ArgumentCompleter with dynamic helpers");
+
+        // `clean` completions include --cache, --std-cache, and --cas across all 4 shells
+        {
+            const auto bash_clean = bash_script.find("clean)");
+            ctx.expect(bash_clean != std::string::npos &&
+                           bash_script.find("--cache --std-cache --cas", bash_clean) !=
+                               std::string::npos,
+                       "Bash `clean` completion includes --cache --std-cache --cas");
+
+            const auto zsh_clean = zsh_script.find("clean)");
+            ctx.expect(zsh_clean != std::string::npos &&
+                           zsh_script.find("'--cache'", zsh_clean) != std::string::npos &&
+                           zsh_script.find("'--std-cache'", zsh_clean) != std::string::npos &&
+                           zsh_script.find("'--cas'", zsh_clean) != std::string::npos,
+                       "Zsh `clean` completion includes --cache, --std-cache, --cas");
+
+            ctx.expect(fish_script.find("__fish_seen_subcommand_from clean' -l cache") !=
+                               std::string::npos &&
+                           fish_script.find("__fish_seen_subcommand_from clean' -l std-cache") !=
+                               std::string::npos &&
+                           fish_script.find("__fish_seen_subcommand_from clean' -l cas") !=
+                               std::string::npos,
+                       "Fish `clean` completion includes cache, std-cache, cas");
+
+            const auto ps_clean = ps_script.find("'clean' {");
+            ctx.expect(ps_clean != std::string::npos &&
+                           ps_script.find("'--cache', '--std-cache', '--cas'", ps_clean) !=
+                               std::string::npos,
+                       "PowerShell `clean` completion includes --cache, --std-cache, --cas");
+        }
 
         // `help` completions list all 35 subcommands including migrate, bloat, fuzz, fetch, metadata
         const auto fish_help_pos = fish_script.find("__fish_seen_subcommand_from help");

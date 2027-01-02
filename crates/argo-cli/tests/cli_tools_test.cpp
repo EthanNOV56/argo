@@ -11,6 +11,7 @@ int main() {
     using argo::cli::BenchCommand;
     using argo::cli::BloatCommand;
     using argo::cli::BuildCommand;
+    using argo::cli::CleanCommand;
     using argo::cli::CompletionsCommand;
     using argo::cli::DocCommand;
     using argo::cli::DoctorCommand;
@@ -370,7 +371,9 @@ int main() {
                        help.find("completions") != std::string_view::npos &&
                        help.find("doc") != std::string_view::npos &&
                        help.find("bloat") != std::string_view::npos &&
-                       help.find("migrate") != std::string_view::npos,
+                       help.find("migrate") != std::string_view::npos &&
+                       help.find("--std-cache") != std::string_view::npos &&
+                       help.find("--cache") != std::string_view::npos,
                    "usage_text documents all new flags and subcommands");
     }
 
@@ -803,6 +806,30 @@ int main() {
                        mh->find("--no-configure") != std::string_view::npos &&
                        mh->find("--edition") != std::string_view::npos,
                    "usage_text_for(\"migrate\") documents all migrate flags");
+    }
+
+    // 18. Issue #20: `argo clean` cache flags combined with global options
+    {
+        const std::array<std::string_view, 4> args{"-v", "clean", "--std-cache", "--cas"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value(), "-v clean --std-cache --cas succeeds");
+        if (inv) {
+            const auto* cmd = std::get_if<CleanCommand>(&inv->command);
+            ctx.expect(cmd != nullptr && !cmd->cache && cmd->std_cache && cmd->cas &&
+                           inv->global.verbosity == Verbosity::Verbose &&
+                           !inv->global.cas.has_value(),
+                       "-v clean --std-cache --cas routes --cas to CleanCommand, not global");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"--color=never", "clean", "--cache"};
+        const auto inv = parse_invocation(args);
+        ctx.expect(inv.has_value(), "--color=never clean --cache succeeds");
+        if (inv) {
+            const auto* cmd = std::get_if<CleanCommand>(&inv->command);
+            ctx.expect(cmd != nullptr && cmd->cache && !cmd->std_cache && !cmd->cas,
+                       "--color=never clean --cache sets cache=true");
+        }
     }
 
     return ctx.summary();

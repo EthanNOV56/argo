@@ -96,8 +96,12 @@ struct CheckCommand {
     std::optional<std::size_t> jobs = std::nullopt;
 };
 
-// Parsed representation of `argo clean`.
-struct CleanCommand {};
+// Parsed representation of `argo clean [--cache] [--std-cache] [--cas]`.
+struct CleanCommand {
+    bool cache = false;
+    bool std_cache = false;
+    bool cas = false;
+};
 
 // Parsed representation of `argo test [--release] [-j <N>] [filter] [-- <args...>]`.
 struct TestCommand {
@@ -729,6 +733,34 @@ parse_scaffold_args(std::span<const std::string_view> rest, std::string_view cmd
         result.kind = *seen_kind;
     }
     return result;
+}
+
+[[nodiscard]] std::expected<Command, std::string>
+parse_clean_args(std::span<const std::string_view> rest, GlobalParseState& gstate) {
+    CleanCommand cmd;
+    for (std::size_t i = 0; i < rest.size(); ++i) {
+        const std::string_view arg = rest[i];
+        if (arg == "--cache") {
+            cmd.cache = true;
+            continue;
+        }
+        if (arg == "--std-cache") {
+            cmd.std_cache = true;
+            continue;
+        }
+        if (arg == "--cas") {
+            cmd.cas = true;
+            continue;
+        }
+        if (auto g = try_parse_global_flag(rest, i, gstate)) {
+            if (!*g) {
+                return std::unexpected(g->error());
+            }
+            continue;
+        }
+        return std::unexpected(std::format("unexpected argument '{}' for 'clean'", arg));
+    }
+    return cmd;
 }
 
 template <typename CmdT>
@@ -2403,18 +2435,27 @@ constexpr std::array<SubcommandHelpEntry, 35> kSubcommandHelp = {{
      "  argo check\n"
      "  argo check --workspace --release -j 8\n"},
     {"clean",
-     "Remove build artifacts from the target/ directory\n\n"
+     "Remove build artifacts from target/ or prune global caches\n\n"
      "Usage:\n"
-     "  argo clean [global-options]\n\n"
+     "  argo clean [options]\n\n"
      "Description:\n"
-     "  Deletes generated binaries, objects, BMIs, and intermediate build outputs\n"
-     "  under target/.\n\n"
+     "  Without cache flags, deletes generated binaries, objects, BMIs, and\n"
+     "  intermediate build outputs under the project's target/ directory.\n"
+     "  When one or more cache flags (--cache, --std-cache, --cas) are passed,\n"
+     "  only the requested global cache(s) are pruned without removing target/\n"
+     "  (and no Argo.toml is required).\n\n"
      "Options:\n"
+     "  --cache                         Prune all global build caches (std/ and cas/)\n"
+     "  --std-cache                     Clear the global precompiled std/ BMI cache\n"
+     "  --cas                           Clear the global content-addressed build cache (cas/)\n"
      "  -q, --quiet                     Suppress status output\n"
      "  -v, --verbose                   Print detailed cleanup diagnostics\n"
      "  -h, --help                      Show help for 'clean'\n\n"
      "Examples:\n"
-     "  argo clean\n"},
+     "  argo clean\n"
+     "  argo clean --std-cache\n"
+     "  argo clean --cas\n"
+     "  argo clean --cache\n"},
     {"test",
      "Compile and run tests under tests/\n\n"
      "Usage:\n"
@@ -3223,7 +3264,8 @@ std::string_view usage_text() noexcept {
            "  yank --version <ver> <pkg>      Yank or --undo yank a Registry version\n"
            "  deny [check] [categories...]    Audit licenses, bans, sources, and advisories\n"
            "  irim [--asan-only|--tsan-only]  Run strict ASan/UBSan/TSan memory-safety suite\n"
-           "  clean                           Remove the target/ directory\n"
+           "  clean [--cache|--std-cache|--cas]\n"
+           "                                  Remove target/ artifacts or prune global caches\n"
            "  version                         Print version information\n"
            "  help [subcommand]               Show help message\n";
 }
@@ -3312,16 +3354,7 @@ std::expected<CliInvocation, std::string> parse_invocation(std::span<const std::
     } else if (subcmd == "check") {
         cmd = parse_profile_jobs_args<CheckCommand>(rest, "check", gstate);
     } else if (subcmd == "clean") {
-        for (std::size_t i = 0; i < rest.size(); ++i) {
-            if (auto g = try_parse_global_flag(rest, i, gstate)) {
-                if (!*g) {
-                    return std::unexpected(g->error());
-                }
-                continue;
-            }
-            return std::unexpected(std::format("unexpected argument '{}' for 'clean'", rest[i]));
-        }
-        cmd = CleanCommand{};
+        cmd = parse_clean_args(rest, gstate);
     } else if (subcmd == "test") {
         cmd = parse_test_args(rest, gstate);
     } else if (subcmd == "compdb") {

@@ -183,6 +183,17 @@ int main() {
                            build_help->find("--cas") != std::string_view::npos,
                        "usage_text_for(\"build\") documents targets, timings, PGO, and CAS");
         }
+        {
+            const auto clean_help = usage_text_for("clean");
+            ctx.expect(clean_help.has_value() &&
+                           clean_help->find("--cache") != std::string_view::npos &&
+                           clean_help->find("--std-cache") != std::string_view::npos &&
+                           clean_help->find("--cas") != std::string_view::npos &&
+                           clean_help->find("target/") != std::string_view::npos &&
+                           clean_help->find("Argo.toml") != std::string_view::npos,
+                       "usage_text_for(\"clean\") documents --cache, --std-cache, --cas, and "
+                       "target/ semantics");
+        }
 
         // `-h`/`--help` AFTER `--` must be forwarded to child, NOT trigger HelpCommand
         {

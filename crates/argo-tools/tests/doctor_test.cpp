@@ -119,6 +119,34 @@ int main() {
                    "missing std.cc hint matches detected g++ major version");
     }
 
+    // 2b. Issue #20: `std/` cache size soft threshold (256 MiB) hint evaluation
+    {
+        constexpr std::uintmax_t k256MiB = std::uintmax_t{256} * 1024ULL * 1024ULL;
+        ctx.expect_eq(argo::build::kStdCacheSoftThresholdBytes, k256MiB,
+                      "kStdCacheSoftThresholdBytes is 256 MiB");
+
+        const auto below = argo::build::evaluate_cache_check(
+            std::filesystem::path("/tmp/cache"), /*root_exists=*/true, /*total_files=*/4,
+            /*total_bytes=*/k256MiB - 1, /*std_cache_bytes=*/k256MiB - 1);
+        ctx.expect(below.status == argo::build::DoctorStatus::Ok && below.hint.empty(),
+                   "std/ cache strictly below 256 MiB emits no cleanup hint");
+
+        const auto at_threshold = argo::build::evaluate_cache_check(
+            std::filesystem::path("/tmp/cache"), /*root_exists=*/true, /*total_files=*/8,
+            /*total_bytes=*/k256MiB + 1024, /*std_cache_bytes=*/k256MiB);
+        ctx.expect(at_threshold.status == argo::build::DoctorStatus::Ok &&
+                       at_threshold.hint.find("argo clean --std-cache") != std::string::npos &&
+                       at_threshold.hint.find("argo clean --cache") != std::string::npos,
+                   "std/ cache at 256 MiB surfaces actionable argo clean --std-cache hint");
+
+        const auto above = argo::build::evaluate_cache_check(
+            std::filesystem::path("/tmp/cache"), /*root_exists=*/true, /*total_files=*/20,
+            /*total_bytes=*/2ULL * k256MiB, /*std_cache_bytes=*/2ULL * k256MiB);
+        ctx.expect(above.hint.find("512.00 MiB") != std::string::npos &&
+                       above.hint.find("argo clean --std-cache") != std::string::npos,
+                   "std/ cache at 512 MiB mentions formatted size and cleanup command");
+    }
+
 #ifdef _WIN32
     // 3. Windows mocked healthy environment + real cache breakdown directory
     {
@@ -279,6 +307,23 @@ int main() {
                 ctx.expect(cb != nullptr && cb->is_array() && cb->as_array()->size() == 5,
                            "JSON cache_breakdown has 5 entries on Windows");
             }
+
+            // Below default 256 MiB threshold: cache check has no cleanup hint
+            const auto* small_cache_chk = find_check(report, "cache");
+            ctx.expect(small_cache_chk != nullptr && small_cache_chk->hint.empty(),
+                       "small std/ cache emits no cleanup hint");
+
+            // At/above soft threshold: run_doctor surfaces `argo clean --std-cache` hint
+            const auto big_report = argo::build::run_doctor(runner, tmp->path(), /*threshold=*/64);
+            const auto* big_cache_chk = find_check(big_report, "cache");
+            ctx.expect(big_cache_chk != nullptr &&
+                           big_cache_chk->hint.find("argo clean --std-cache") != std::string::npos,
+                       "run_doctor emits argo clean --std-cache hint when std/ >= threshold");
+            const std::string big_plain = argo::build::format_doctor_report(big_report, false);
+            const std::string big_json = argo::build::format_doctor_json(big_report);
+            ctx.expect(big_plain.find("argo clean --std-cache") != std::string::npos &&
+                           big_json.find("argo clean --std-cache") != std::string::npos,
+                       "formatted doctor report and JSON surface std/ cache cleanup hint");
         }
     }
 
@@ -476,6 +521,23 @@ int main() {
                 ctx.expect(cb != nullptr && cb->is_array() && cb->as_array()->size() == 4,
                            "JSON cache_breakdown has 4 entries");
             }
+
+            // Below default 256 MiB threshold: cache check has no cleanup hint
+            const auto* small_cache_chk = find_check(report, "cache");
+            ctx.expect(small_cache_chk != nullptr && small_cache_chk->hint.empty(),
+                       "small std/ cache emits no cleanup hint");
+
+            // At/above soft threshold: run_doctor surfaces `argo clean --std-cache` hint
+            const auto big_report = argo::build::run_doctor(runner, tmp->path(), /*threshold=*/64);
+            const auto* big_cache_chk = find_check(big_report, "cache");
+            ctx.expect(big_cache_chk != nullptr &&
+                           big_cache_chk->hint.find("argo clean --std-cache") != std::string::npos,
+                       "run_doctor emits argo clean --std-cache hint when std/ >= threshold");
+            const std::string big_plain = argo::build::format_doctor_report(big_report, false);
+            const std::string big_json = argo::build::format_doctor_json(big_report);
+            ctx.expect(big_plain.find("argo clean --std-cache") != std::string::npos &&
+                           big_json.find("argo clean --std-cache") != std::string::npos,
+                       "formatted doctor report and JSON surface std/ cache cleanup hint");
         }
     }
 
