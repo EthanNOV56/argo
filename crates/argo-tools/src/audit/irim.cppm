@@ -2,6 +2,7 @@ export module argo.build.irim;
 
 import std;
 import argo.toolchain;
+import argo.toolchain.vs_env;
 
 // ---------------------------------------------------------------------------
 // Public API (exported from `argo.build.irim`)
@@ -50,6 +51,12 @@ build_irim_passes(const argo::toolchain::CompileOptions& base, IrimMode mode,
 // (empty on Unix where all strict passes are supported).
 [[nodiscard]] std::vector<std::string>
 irim_skip_notes(IrimMode mode, std::string_view toolchain_id, bool is_windows);
+
+// Validates that the MSVC AddressSanitizer runtime library is present in `vs`
+// before compiling any translation unit under `argo irim --toolchain msvc`.
+// Returns the discovered library path, or an actionable error message if absent.
+[[nodiscard]] std::expected<std::filesystem::path, std::string>
+check_msvc_asan_runtime(const argo::toolchain::VsEnv& vs);
 
 } // namespace argo::build
 
@@ -224,8 +231,10 @@ make_windows_clang_asan_ubsan_pass(const argo::toolchain::CompileOptions& base,
         opts.defines.emplace_back("_DISABLE_STL_ANNOTATION");
     }
 
-    opts.flags.emplace_back("-fsanitize=address,undefined,float-divide-by-zero,"
-                            "implicit-conversion");
+    // Omit `implicit-conversion` under MSVC STL: MSVC's `xcharconv_ryu.h` triggers
+    // false-positive `implicit-conversion` UBSan aborts on non-zero floating-point
+    // `std::format` / `std::to_chars`.
+    opts.flags.emplace_back("-fsanitize=address,undefined,float-divide-by-zero");
     opts.flags.emplace_back("-fno-sanitize-recover=all");
     opts.flags.emplace_back("-fsanitize-address-use-after-scope");
     opts.flags.emplace_back(is_clang_cl ? "/Oy-" : "-fno-omit-frame-pointer");
@@ -310,13 +319,27 @@ std::vector<std::string> irim_skip_notes(IrimMode mode, std::string_view toolcha
     } else {
         if (mode == IrimMode::Both) {
             notes.emplace_back("LeakSanitizer (LSan) and ThreadSanitizer (TSan) are unavailable "
-                               "on Windows and were skipped (running ASan+UBSan only)");
+                               "on Windows and were skipped (running ASan+UBSan without "
+                               "implicit-conversion under MSVC STL)");
         } else {
             notes.emplace_back("LeakSanitizer (LSan) is unavailable on Windows and was skipped "
-                               "(running ASan+UBSan)");
+                               "(running ASan+UBSan without implicit-conversion under MSVC STL)");
         }
     }
     return notes;
+}
+
+std::expected<std::filesystem::path, std::string>
+check_msvc_asan_runtime(const argo::toolchain::VsEnv& vs) {
+    if (auto found = argo::toolchain::find_msvc_asan_runtime(vs)) {
+        return *found;
+    }
+    const std::string lib_name = argo::toolchain::msvc_asan_runtime_lib_name(vs.arch);
+    return std::unexpected(std::format(
+        "MSVC C++ AddressSanitizer runtime ('{}') was not found in the active Visual Studio "
+        "toolset; install the \"C++ AddressSanitizer\" component in Visual Studio Installer, "
+        "or run 'argo irim --toolchain clang-cl'.",
+        lib_name));
 }
 
 } // namespace argo::build

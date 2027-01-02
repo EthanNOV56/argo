@@ -2281,6 +2281,25 @@ struct Dispatcher {
                 "or omit `--tsan-only` to run the supported Windows sanitizer pass");
         }
 
+#ifdef _WIN32
+        if (active_tc_id == "msvc" && !members->empty()) {
+            const auto first_base = argo::build::resolve_compile_options(
+                members->front()->manifest, argo::toolchain::BuildProfile::Debug,
+                members->front()->root_dir, active_tc_id, (*tc)->uses_msvc_flags());
+            const auto first_passes =
+                argo::build::build_irim_passes(first_base, mode, active_tc_id, kIsWindows);
+            if (!first_passes.empty()) {
+                const auto vs_env = argo::toolchain::discover_vs_env(runner);
+                if (!vs_env) {
+                    return std::unexpected(vs_env.error());
+                }
+                if (auto asan_rt = argo::build::check_msvc_asan_runtime(*vs_env); !asan_rt) {
+                    return std::unexpected(asan_rt.error());
+                }
+            }
+        }
+#endif
+
         int total_passed = 0;
         int total_failed = 0;
         for (const auto* member : *members) {

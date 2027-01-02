@@ -1,6 +1,8 @@
 import std;
 import argo.test;
+import argo.fs;
 import argo.toolchain;
+import argo.toolchain.vs_env;
 import argo.build.irim;
 
 namespace {
@@ -217,18 +219,21 @@ int main() {
                        "Win Clang strips -fms-runtime-lib=dll_dbg");
             ctx.expect(has_flag(p.opts.defines, "_DISABLE_STL_ANNOTATION"),
                        "Win Clang defines _DISABLE_STL_ANNOTATION");
-            ctx.expect(has_flag(p.opts.flags, "-fsanitize=address,undefined,float-divide-by-zero,"
-                                              "implicit-conversion"),
-                       "Win Clang injects ASan+UBSan without leak");
+            ctx.expect(has_flag(p.opts.flags, "-fsanitize=address,undefined,float-divide-by-zero"),
+                       "Win Clang injects ASan+UBSan without leak or implicit-conversion");
+            ctx.expect(has_flag(p.opts.flags, "-fno-sanitize-recover=all"),
+                       "Win Clang keeps -fno-sanitize-recover=all");
             ctx.expect(has_flag(p.opts.flags, "-fno-omit-frame-pointer"),
                        "Win Clang injects -fno-omit-frame-pointer");
-            const bool any_leak_or_libcpp =
+            const bool any_unsupported_win_flag =
                 std::ranges::any_of(p.opts.flags, [](const std::string& f) {
                     return f.find("leak") != std::string::npos ||
+                           f.find("implicit-conversion") != std::string::npos ||
                            f.find("_LIBCPP_HARDENING_MODE") != std::string::npos;
                 });
-            ctx.expect(!any_leak_or_libcpp,
-                       "Win Clang omits -fsanitize=leak and _LIBCPP_HARDENING_MODE");
+            ctx.expect(!any_unsupported_win_flag,
+                       "Win Clang omits -fsanitize=leak, implicit-conversion, and "
+                       "_LIBCPP_HARDENING_MODE");
         }
         auto win_clang_static = base;
         win_clang_static.profile = BuildProfile::Debug;
@@ -249,8 +254,9 @@ int main() {
 
         const auto notes = argo::build::irim_skip_notes(IrimMode::Both, "clang", true);
         ctx.expect(!notes.empty() && notes[0].find("LSan") != std::string::npos &&
-                       notes[0].find("TSan") != std::string::npos,
-                   "Win Clang Both note mentions LSan and TSan");
+                       notes[0].find("TSan") != std::string::npos &&
+                       notes[0].find("implicit-conversion") != std::string::npos,
+                   "Win Clang Both note mentions LSan, TSan, and implicit-conversion");
 
         const auto clang_tsan = build_irim_passes(base, IrimMode::Tsan, "clang", true);
         ctx.expect(clang_tsan.empty(), "Windows Clang TSan returns empty pass list");
@@ -273,17 +279,23 @@ int main() {
             ctx.expect(!has_flag(p.opts.flags, "/MDd"), "Win Clang-cl strips /MDd");
             ctx.expect(has_flag(p.opts.defines, "_DISABLE_STL_ANNOTATION"),
                        "Win Clang-cl defines _DISABLE_STL_ANNOTATION");
+            ctx.expect(has_flag(p.opts.flags, "-fsanitize=address,undefined,float-divide-by-zero"),
+                       "Win Clang-cl injects ASan+UBSan without leak or implicit-conversion");
+            ctx.expect(has_flag(p.opts.flags, "-fno-sanitize-recover=all"),
+                       "Win Clang-cl keeps -fno-sanitize-recover=all");
             ctx.expect(has_flag(p.opts.flags, "/Oy-"), "Win Clang-cl uses /Oy-");
             ctx.expect(!has_flag(p.opts.flags, "-fno-omit-frame-pointer"),
                        "Win Clang-cl omits GNU -fno-omit-frame-pointer");
             ctx.expect(!has_flag(p.opts.flags, "/RTC1"), "Win Clang-cl strips /RTC1");
-            const bool any_leak_or_libcpp =
+            const bool any_unsupported_win_flag =
                 std::ranges::any_of(p.opts.flags, [](const std::string& f) {
                     return f.find("leak") != std::string::npos ||
+                           f.find("implicit-conversion") != std::string::npos ||
                            f.find("_LIBCPP_HARDENING_MODE") != std::string::npos;
                 });
-            ctx.expect(!any_leak_or_libcpp,
-                       "Win Clang-cl omits -fsanitize=leak and _LIBCPP_HARDENING_MODE");
+            ctx.expect(!any_unsupported_win_flag,
+                       "Win Clang-cl omits -fsanitize=leak, implicit-conversion, and "
+                       "_LIBCPP_HARDENING_MODE");
         }
 
         auto cl_static = base;
@@ -304,8 +316,79 @@ int main() {
 
         const auto notes =
             argo::build::irim_skip_notes(IrimMode::StrictAsanUbsan, "clang-cl", true);
-        ctx.expect(!notes.empty() && notes[0].find("LSan") != std::string::npos,
-                   "Win Clang-cl StrictAsanUbsan note mentions LSan");
+        ctx.expect(!notes.empty() && notes[0].find("LSan") != std::string::npos &&
+                       notes[0].find("implicit-conversion") != std::string::npos,
+                   "Win Clang-cl StrictAsanUbsan note mentions LSan and implicit-conversion");
+    }
+
+    // 8. Upfront MSVC ASan runtime detection (present vs missing, cl_exe tree, LIB env, arm64)
+    {
+        auto tmp = argo::test::TempDir::create("irim_msvc_asan_rt");
+        ctx.expect(tmp.has_value(), "created TempDir for MSVC ASan runtime check");
+        if (tmp) {
+            const auto toolset = tmp->path() / "VC" / "Tools" / "MSVC" / "14.50.35717";
+            const auto cl_dir = toolset / "bin" / "Hostx64" / "x64";
+            const auto lib_x64 = toolset / "lib" / "x64";
+            const auto extra_lib = tmp->path() / "extra_lib";
+            const auto lib_arm64 = toolset / "lib" / "arm64";
+            ctx.expect(argo::fs::create_directories(cl_dir).has_value(), "mkdir cl_dir");
+            ctx.expect(argo::fs::create_directories(lib_x64).has_value(), "mkdir lib/x64");
+            ctx.expect(argo::fs::create_directories(extra_lib).has_value(), "mkdir extra_lib");
+            ctx.expect(argo::fs::create_directories(lib_arm64).has_value(), "mkdir lib/arm64");
+
+            argo::toolchain::VsEnv vs;
+            vs.cl_exe = cl_dir / "cl.exe";
+            vs.arch = "amd64";
+            vs.env_overrides["LIB"] = "";
+
+            // Missing runtime -> nullopt + actionable error
+            ctx.expect(!argo::toolchain::find_msvc_asan_runtime(vs).has_value(),
+                       "missing MSVC ASan runtime returns nullopt");
+            const auto missing_chk = argo::build::check_msvc_asan_runtime(vs);
+            ctx.expect(!missing_chk.has_value(), "check_msvc_asan_runtime fails when absent");
+            if (!missing_chk) {
+                ctx.expect(missing_chk.error().find(
+                               "clang_rt.asan_dynamic_runtime_thunk-x86_64.lib") !=
+                               std::string::npos,
+                           "error names clang_rt.asan_dynamic_runtime_thunk-x86_64.lib");
+                ctx.expect(missing_chk.error().find("C++ AddressSanitizer") != std::string::npos,
+                           "error names Visual Studio C++ AddressSanitizer component");
+                ctx.expect(missing_chk.error().find("argo irim --toolchain clang-cl") !=
+                               std::string::npos,
+                           "error suggests argo irim --toolchain clang-cl");
+            }
+
+            // Present via LIB env override (fallback clang_rt.asan_dynamic-x86_64.lib, quoted)
+            const auto fallback_lib = extra_lib / "clang_rt.asan_dynamic-x86_64.lib";
+            ctx.expect(argo::fs::write_text_file(fallback_lib, "stub").has_value(),
+                       "write fallback clang_rt.asan_dynamic-x86_64.lib");
+            vs.env_overrides["LIB"] =
+                std::format("{};\"{}\"", (tmp->path() / "nonexistent").string(), extra_lib.string());
+            const auto via_lib = argo::build::check_msvc_asan_runtime(vs);
+            ctx.expect(via_lib.has_value() && *via_lib == fallback_lib.lexically_normal(),
+                       "discovers MSVC ASan runtime via LIB env_overrides");
+
+            // Present directly in `<cl_exe>/../../../../lib/x64` takes priority
+            const auto thunk_lib = lib_x64 / "clang_rt.asan_dynamic_runtime_thunk-x86_64.lib";
+            ctx.expect(argo::fs::write_text_file(thunk_lib, "stub").has_value(),
+                       "write clang_rt.asan_dynamic_runtime_thunk-x86_64.lib");
+            const auto via_toolset = argo::build::check_msvc_asan_runtime(vs);
+            ctx.expect(via_toolset.has_value() && *via_toolset == thunk_lib.lexically_normal(),
+                       "prefers MSVC ASan runtime thunk in <cl_exe>/../../../../lib/x64");
+
+            // ARM64 arch-aware lookup via `find_msvc_asan_runtime_in_dirs`
+            const std::array<std::filesystem::path, 1> arm_dirs{lib_arm64};
+            ctx.expect(!argo::toolchain::find_msvc_asan_runtime_in_dirs(arm_dirs, "arm64")
+                            .has_value(),
+                       "missing ARM64 ASan runtime returns nullopt");
+            const auto arm_thunk = lib_arm64 / "clang_rt.asan_dynamic_runtime_thunk-aarch64.lib";
+            ctx.expect(argo::fs::write_text_file(arm_thunk, "stub").has_value(),
+                       "write ARM64 ASan runtime thunk");
+            const auto arm_found =
+                argo::toolchain::find_msvc_asan_runtime_in_dirs(arm_dirs, "arm64");
+            ctx.expect(arm_found.has_value() && *arm_found == arm_thunk.lexically_normal(),
+                       "discovers ARM64 ASan runtime thunk");
+        }
     }
 
     return ctx.summary();

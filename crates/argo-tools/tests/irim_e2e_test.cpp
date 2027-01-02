@@ -317,6 +317,15 @@ int main() {
                        "}\n")
                        .has_value(),
                    "write issue14 test_foo.cpp");
+        ctx.expect(argo::fs::write_text_file(
+                       foo_dir / "tests" / "test_format_float.cpp",
+                       "import std;\n"
+                       "int main() {\n"
+                       "    auto s = std::format(\"{:.2f}\", 1.5);\n"
+                       "    return s.empty() ? 1 : 0;\n"
+                       "}\n")
+                       .has_value(),
+                   "write issue14 test_format_float.cpp");
 
         // 1. MSVC lint resolution + irim pass must emit MSVC flags and ZERO GNU flags
         const auto loaded_msvc = argo::build::load_workspace(
@@ -377,7 +386,8 @@ int main() {
                                sum ? "live clang-cl irim test_project succeeded"
                                    : ("live clang-cl irim test_project failed: " + sum.error()));
                     if (sum) {
-                        ctx.expect_eq(sum->passed, 1, "live clang-cl irim test passed");
+                        ctx.expect_eq(sum->passed, 2,
+                                      "live clang-cl irim tests (foo + std::format float) passed");
                         ctx.expect_eq(sum->failed, 0, "live clang-cl irim 0 failures");
                     }
                 }
@@ -418,7 +428,8 @@ int main() {
                                sum ? "live Win clang irim test_project succeeded"
                                    : ("live Win clang irim test_project failed: " + sum.error()));
                     if (sum) {
-                        ctx.expect_eq(sum->passed, 1, "live Win clang irim test passed");
+                        ctx.expect_eq(sum->passed, 2,
+                                      "live Win clang irim tests (foo + std::format float) passed");
                         ctx.expect_eq(sum->failed, 0, "live Win clang irim 0 failures");
                     }
                 }

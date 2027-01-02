@@ -90,6 +90,12 @@ evaluate_cache_check(const std::filesystem::path& cache_root, bool root_exists,
                      std::uintmax_t std_cache_bytes,
                      std::uintmax_t std_threshold_bytes = kStdCacheSoftThresholdBytes);
 
+// Evaluates the optional Windows `msvc-asan` doctor check. Emits `DoctorStatus::Ok`
+// with the discovered runtime path when installed, or `DoctorStatus::Warn` (never
+// `Missing`) with an actionable install/fallback message when absent.
+[[nodiscard]] DoctorCheck
+evaluate_msvc_asan_check(const std::optional<std::filesystem::path>& asan_runtime);
+
 // Probes host toolchain binaries, C++23 std module sources, companion tools,
 // and global cache directory breakdown.
 [[nodiscard]] DoctorReport
@@ -675,6 +681,24 @@ DoctorCheck evaluate_cache_check(const std::filesystem::path& cache_root, bool r
     };
 }
 
+DoctorCheck evaluate_msvc_asan_check(const std::optional<std::filesystem::path>& asan_runtime) {
+    if (asan_runtime && !asan_runtime->empty()) {
+        return DoctorCheck{
+            "msvc-asan",
+            DoctorStatus::Ok,
+            asan_runtime->string(),
+            {},
+        };
+    }
+    return DoctorCheck{
+        "msvc-asan",
+        DoctorStatus::Warn,
+        "not installed (install Visual Studio 'C++ AddressSanitizer' component or use "
+        "'argo irim --toolchain clang-cl')",
+        {},
+    };
+}
+
 DoctorReport run_doctor(argo::process::ProcessRunner& runner,
                         const std::optional<std::filesystem::path>& cache_root_override,
                         std::uintmax_t std_cache_hint_threshold_bytes) {
@@ -830,6 +854,13 @@ DoctorReport run_doctor(argo::process::ProcessRunner& runner,
             vs_env.error(),
             "install Visual Studio / Build Tools with Windows SDK or launch a Developer Prompt",
         });
+    }
+
+    // 5b. Optional MSVC AddressSanitizer runtime (`msvc-asan`)
+    if (cl_hit) {
+        const auto asan_rt =
+            vs_env ? argo::toolchain::find_msvc_asan_runtime(*vs_env) : std::nullopt;
+        report.checks.push_back(evaluate_msvc_asan_check(asan_rt));
     }
 
     // 6. Windows Clang (`clang++.exe`, MSVC ABI)

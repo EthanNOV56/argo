@@ -6,6 +6,7 @@ import argo.process;
 import argo.process.native;
 import argo.build.doctor;
 import argo.toolchain.gcc;
+import argo.toolchain.vs_env;
 
 namespace {
 
@@ -147,6 +148,44 @@ int main() {
                    "std/ cache at 512 MiB mentions formatted size and cleanup command");
     }
 
+    // 2c. Issue #14: Optional `msvc-asan` doctor check (present -> Ok, absent -> Warn, never Missing)
+    {
+        auto tmp = argo::test::TempDir::create("doctor-msvc-asan");
+        ctx.expect(tmp.has_value(), "created temp dir for msvc-asan doctor test");
+        if (tmp) {
+            const auto lib_x64 = tmp->path() / "lib" / "x64";
+            ctx.expect(argo::fs::create_directories(lib_x64).has_value(), "mkdir lib/x64");
+            const std::array<std::filesystem::path, 1> dirs{lib_x64};
+
+            // Absent -> Warn (never Missing) with actionable VS / clang-cl message
+            const auto absent_rt = argo::toolchain::find_msvc_asan_runtime_in_dirs(dirs, "amd64");
+            ctx.expect(!absent_rt.has_value(), "absent MSVC ASan runtime returns nullopt");
+            const auto warn_chk = argo::build::evaluate_msvc_asan_check(absent_rt);
+            ctx.expect_eq(warn_chk.name, std::string("msvc-asan"), "check name == msvc-asan");
+            ctx.expect(warn_chk.status == argo::build::DoctorStatus::Warn,
+                       "absent msvc-asan reports Warn (not Missing)");
+            ctx.expect_eq(
+                warn_chk.detail,
+                std::string("not installed (install Visual Studio 'C++ AddressSanitizer' "
+                            "component or use 'argo irim --toolchain clang-cl')"),
+                "absent msvc-asan detail gives actionable install and clang-cl instructions");
+
+            // Present -> Ok with discovered runtime path
+            const auto thunk = lib_x64 / "clang_rt.asan_dynamic_runtime_thunk-x86_64.lib";
+            ctx.expect(argo::fs::write_text_file(thunk, "stub").has_value(),
+                       "wrote stub MSVC ASan runtime thunk");
+            const auto present_rt = argo::toolchain::find_msvc_asan_runtime_in_dirs(dirs, "amd64");
+            ctx.expect(present_rt.has_value(), "present MSVC ASan runtime discovered");
+            const auto ok_chk = argo::build::evaluate_msvc_asan_check(present_rt);
+            ctx.expect_eq(ok_chk.name, std::string("msvc-asan"), "present check name == msvc-asan");
+            ctx.expect(ok_chk.status == argo::build::DoctorStatus::Ok,
+                       "present msvc-asan reports Ok");
+            ctx.expect_eq(ok_chk.detail, thunk.lexically_normal().string(),
+                          "present msvc-asan detail shows discovered library path");
+            ctx.expect(ok_chk.hint.empty(), "present msvc-asan emits empty hint");
+        }
+    }
+
 #ifdef _WIN32
     // 3. Windows mocked healthy environment + real cache breakdown directory
     {
@@ -215,6 +254,11 @@ int main() {
             const auto* cl_chk = find_check(report, "cl.exe");
             ctx.expect(cl_chk != nullptr && cl_chk->status == argo::build::DoctorStatus::Ok,
                        "cl.exe detected as Ok");
+            const auto* msvc_asan_chk = find_check(report, "msvc-asan");
+            ctx.expect(msvc_asan_chk != nullptr &&
+                           (msvc_asan_chk->status == argo::build::DoctorStatus::Ok ||
+                            msvc_asan_chk->status == argo::build::DoctorStatus::Warn),
+                       "msvc-asan check present and Ok or Warn (never Missing) when cl.exe found");
             const auto* link_chk = find_check(report, "link.exe");
             ctx.expect(link_chk != nullptr && link_chk->status == argo::build::DoctorStatus::Ok,
                        "link.exe detected as Ok");
@@ -339,6 +383,8 @@ int main() {
         const auto* clang_chk = find_check(report, "clang++");
         ctx.expect(clang_chk != nullptr && clang_chk->status == argo::build::DoctorStatus::Missing,
                    "clang++ is Missing when no compiler is found");
+        ctx.expect(find_check(report, "msvc-asan") == nullptr,
+                   "msvc-asan is omitted when MSVC is not detected");
         ctx.expect(find_check(report, "ar") == nullptr, "POSIX ar is not checked on Windows");
         ctx.expect(find_check(report, "gzip") == nullptr, "POSIX gzip is not checked on Windows");
     }
@@ -397,6 +443,11 @@ int main() {
             const auto* vs_env_chk = find_check(report, "vs-env");
             ctx.expect(vs_env_chk != nullptr && vs_env_chk->status == argo::build::DoctorStatus::Ok,
                        "live Windows host detected vs-env");
+            const auto* msvc_asan_chk = find_check(report, "msvc-asan");
+            ctx.expect(msvc_asan_chk != nullptr &&
+                           (msvc_asan_chk->status == argo::build::DoctorStatus::Ok ||
+                            msvc_asan_chk->status == argo::build::DoctorStatus::Warn),
+                       "live Windows host reports msvc-asan as Ok or Warn (never Missing)");
             const auto* tar_chk = find_check(report, "tar");
             ctx.expect(tar_chk != nullptr && tar_chk->status == argo::build::DoctorStatus::Ok,
                        "live Windows host detected tar.exe");

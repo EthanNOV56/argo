@@ -101,6 +101,22 @@ discover_windows_llvm_tool(std::string_view tool_name,
 [[nodiscard]] WindowsLlvmTools
 discover_windows_llvm_tools(const std::filesystem::path& vs_install_dir = {});
 
+// Returns the primary MSVC AddressSanitizer runtime thunk library filename
+// for `arch` (e.g. `clang_rt.asan_dynamic_runtime_thunk-x86_64.lib`).
+[[nodiscard]] std::string msvc_asan_runtime_lib_name(std::string_view arch = "amd64");
+
+// Searches `lib_dirs` in order for the MSVC AddressSanitizer runtime libraries
+// (`clang_rt.asan_dynamic_runtime_thunk-<arch>.lib` or `clang_rt.asan_dynamic-<arch>.lib`).
+[[nodiscard]] std::optional<std::filesystem::path>
+find_msvc_asan_runtime_in_dirs(std::span<const std::filesystem::path> lib_dirs,
+                               std::string_view arch = "amd64");
+
+// Searches `<vs.cl_exe>/../../../../lib/<arch>` (i.e. `VC\Tools\MSVC\<ver>\lib\x64`)
+// and all `;`-delimited entries in `vs.env_overrides["LIB"]` (or process `LIB` when
+// running inside an active VS Developer Shell) for the MSVC AddressSanitizer runtime.
+[[nodiscard]] std::optional<std::filesystem::path>
+find_msvc_asan_runtime(const VsEnv& vs);
+
 // Discovers Visual Studio / MSVC / Windows SDK tools and environment overrides.
 // Fast path: reuses active VS Developer Shell (`cl.exe` on PATH + `INCLUDE` + `LIB`)
 // with 0 subprocesses. Fallback: uses `vswhere.exe` + disk cache + one-shot
@@ -223,6 +239,16 @@ struct ArchSpec {
         return ArchSpec{"x86", "amd64_x86", "x86", "x86"};
     }
     return ArchSpec{"amd64", "x64", "amd64", "x64"};
+}
+
+[[nodiscard]] std::string_view msvc_asan_arch_suffix(const ArchSpec& spec) noexcept {
+    if (spec.canonical == "arm64") {
+        return "aarch64";
+    }
+    if (spec.canonical == "x86") {
+        return "i386";
+    }
+    return "x86_64";
 }
 
 [[nodiscard]] std::string ensure_exe_suffix(std::string_view tool_name) {
@@ -1078,6 +1104,108 @@ WindowsLlvmTools discover_windows_llvm_tools(const std::filesystem::path& vs_ins
         .llvm_ar_exe = find_or_empty("llvm-ar"),
         .llvm_profdata_exe = find_or_empty("llvm-profdata"),
     };
+}
+
+std::string msvc_asan_runtime_lib_name(std::string_view arch) {
+    const ArchSpec spec = normalize_arch_spec(arch);
+    return std::format("clang_rt.asan_dynamic_runtime_thunk-{}.lib", msvc_asan_arch_suffix(spec));
+}
+
+std::optional<std::filesystem::path>
+find_msvc_asan_runtime_in_dirs(std::span<const std::filesystem::path> lib_dirs,
+                               std::string_view arch) {
+    const ArchSpec spec = normalize_arch_spec(arch);
+    const std::string_view suffix = msvc_asan_arch_suffix(spec);
+    const std::array<std::string, 2> candidates = {
+        std::format("clang_rt.asan_dynamic_runtime_thunk-{}.lib", suffix),
+        std::format("clang_rt.asan_dynamic-{}.lib", suffix),
+    };
+    for (const auto& dir : lib_dirs) {
+        if (dir.empty()) {
+            continue;
+        }
+        for (const auto& fname : candidates) {
+            const auto cand = dir / fname;
+            if (is_regular_file_noexcept(cand)) {
+                return cand.lexically_normal();
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::filesystem::path> find_msvc_asan_runtime(const VsEnv& vs) {
+    std::string_view arch_sv = vs.arch;
+    std::string inferred_arch;
+    if (arch_sv.empty() && !vs.cl_exe.empty()) {
+        inferred_arch = vs.cl_exe.parent_path().filename().string();
+        arch_sv = inferred_arch;
+    }
+    const ArchSpec arch_spec = normalize_arch_spec(arch_sv);
+
+    std::vector<std::filesystem::path> dirs;
+    std::set<std::string, std::less<>> seen;
+    auto add_dir = [&](const std::filesystem::path& p) {
+        if (p.empty()) {
+            return;
+        }
+        const auto norm = p.lexically_normal();
+        if (seen.insert(normalized_path_key(norm)).second) {
+            dirs.push_back(norm);
+        }
+    };
+
+    // 1. `<vs.cl_exe>/../../../../lib/<arch>` -> `VC\Tools\MSVC\<ver>\lib\x64`
+    if (!vs.cl_exe.empty()) {
+        std::filesystem::path toolset = vs.cl_exe;
+        bool walked = true;
+        for (int i = 0; i < 4; ++i) {
+            const auto next = toolset.parent_path();
+            if (next.empty() || next == toolset) {
+                walked = false;
+                break;
+            }
+            toolset = next;
+        }
+        if (walked) {
+            add_dir(toolset / "lib" / std::string(arch_spec.target_bin_dir));
+        }
+    }
+
+    // 2. Fallback from `(install_dir, msvc_version)` when `cl_exe` layout is non-standard
+    if (!vs.install_dir.empty() && !vs.msvc_version.empty()) {
+        add_dir(vs.install_dir / "VC" / "Tools" / "MSVC" / vs.msvc_version / "lib" /
+                std::string(arch_spec.target_bin_dir));
+    }
+
+    // 3. `;`-delimited entries in `vs.env_overrides["LIB"]` (or process `LIB` if active Dev Shell)
+    auto append_lib_env = [&](std::string_view lib_env) {
+        std::string_view rem = lib_env;
+        while (true) {
+            const auto sep = rem.find(';');
+            auto entry = trim_ascii(sep == std::string_view::npos ? rem : rem.substr(0, sep));
+            if (entry.size() >= 2 && entry.front() == '"' && entry.back() == '"') {
+                entry = entry.substr(1, entry.size() - 2);
+            }
+            if (!entry.empty()) {
+                add_dir(std::filesystem::path(entry));
+            }
+            if (sep == std::string_view::npos) {
+                break;
+            }
+            rem.remove_prefix(sep + 1);
+        }
+    };
+
+    if (const auto it = vs.env_overrides.find("LIB"); it != vs.env_overrides.end()) {
+        append_lib_env(it->second);
+    } else if (vs.env_overrides.empty()) {
+        if (const auto proc_lib = get_nonempty_env("LIB")) {
+            append_lib_env(*proc_lib);
+        }
+    }
+
+    return find_msvc_asan_runtime_in_dirs(dirs, arch_spec.canonical);
 }
 
 std::expected<VsEnv, std::string> discover_vs_env(argo::process::ProcessRunner& runner,
