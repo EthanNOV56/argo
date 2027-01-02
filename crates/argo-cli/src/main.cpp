@@ -2148,8 +2148,13 @@ struct Dispatcher {
             return std::unexpected(report.error());
         }
 
+#ifdef _WIN32
+        const std::string clangd_label =
+            report->clangd.found ? report->clangd.resolved_path : "clangd (not found)";
+#else
         const std::string clangd_label =
             report->clangd.found ? report->clangd.resolved_path : "clangd-21 (not found)";
+#endif
         reporter.status("Detected", std::format("{} (clangd: {})", report->detected.display_name,
                                                 clangd_label));
         for (const auto& p : report->written_files) {
@@ -2204,6 +2209,12 @@ struct Dispatcher {
                     return std::unexpected(res.error());
                 }
                 reporter.status("Generated", res->string());
+            }
+            if (tc_name == "msvc") {
+                reporter.status(
+                    "Note",
+                    "MSVC .ifc BMIs are skipped for clangd; run `argo ide --toolchain clang` for "
+                    "full C++23 module navigation");
             }
         }
         return 0;

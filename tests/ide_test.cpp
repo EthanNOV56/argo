@@ -139,6 +139,29 @@ int main() {
                 ctx.expect(det.source == ide::DetectionSource::EnvVar, "ZED_TERM source");
             }
             {
+                const EnvMap env = {{"ZED_ENVIRONMENT", "worktree-shell"}};
+                const auto det = ide::detect_ide(tmp->path(), &env);
+                ctx.expect(det.kind == ide::IdeKind::Zed, "ZED_ENVIRONMENT -> Zed");
+                ctx.expect_eq(det.display_name, std::string("Zed"), "ZED_ENVIRONMENT display");
+                ctx.expect_eq(det.evidence, std::string("ZED_ENVIRONMENT"),
+                              "ZED_ENVIRONMENT evidence");
+                ctx.expect(det.source == ide::DetectionSource::EnvVar, "ZED_ENVIRONMENT source");
+            }
+            {
+                const EnvMap env = {{"TERM_PROGRAM", "ZeD"}};
+                const auto det = ide::detect_ide(tmp->path(), &env);
+                ctx.expect(det.kind == ide::IdeKind::Zed,
+                           "TERM_PROGRAM=ZeD (case-insensitive) -> Zed");
+                ctx.expect_eq(det.display_name, std::string("Zed"), "TERM_PROGRAM=ZeD display");
+            }
+            {
+                const EnvMap env = {{"ZED_ENVIRONMENT", "worktree-shell"},
+                                    {"ANTIGRAVITY_AGENT", "1"}};
+                const auto det = ide::detect_ide(tmp->path(), &env);
+                ctx.expect(det.kind == ide::IdeKind::Zed,
+                           "ZED_ENVIRONMENT wins over ANTIGRAVITY_AGENT");
+            }
+            {
                 const EnvMap env = {{"TERM_PROGRAM", "vscode"}};
                 const auto det = ide::detect_ide(tmp->path(), &env);
                 ctx.expect(det.kind == ide::IdeKind::VsCode, "TERM_PROGRAM=vscode -> VsCode");
@@ -316,6 +339,54 @@ int main() {
             ctx.expect(win_ag.kind == ide::IdeKind::VsCode &&
                            win_ag.display_name == "Antigravity",
                        "%APPDATA%\\Antigravity -> Antigravity HostFallback");
+
+            // Non-IDE Antigravity Desktop/CLI directory (no `User/` profile dir) and
+            // `%LOCALAPPDATA%\Antigravity` must not block Zed host detection.
+            ctx.expect(argo::fs::write_text_file(
+                           win_roaming->path() / "Antigravity" / "app_storage.json", "{}\n")
+                           .has_value(),
+                       "write non-IDE Antigravity app_storage.json");
+            ctx.expect(
+                argo::fs::create_directories(win_local->path() / "Antigravity" / "bin").has_value(),
+                "created LOCALAPPDATA/Antigravity/bin");
+            ctx.expect(argo::fs::create_directories(win_roaming->path() / "Zed").has_value(),
+                       "created APPDATA/Zed");
+            const auto win_zed_over_agy_app = ide::detect_ide(win_proj->path(), &win_env);
+            ctx.expect(win_zed_over_agy_app.kind == ide::IdeKind::Zed &&
+                           win_zed_over_agy_app.source == ide::DetectionSource::HostFallback,
+                       "%APPDATA%\\Zed detected despite non-IDE %APPDATA%\\Antigravity app dir");
+
+            // Adding VS Code-style `%APPDATA%\Antigravity\User` makes it a real IDE -> ambiguous.
+            ctx.expect(
+                argo::fs::create_directories(win_roaming->path() / "Antigravity" / "User")
+                    .has_value(),
+                "created APPDATA/Antigravity/User");
+            const auto win_zed_agy_ide_amb = ide::detect_ide(win_proj->path(), &win_env);
+            ctx.expect(win_zed_agy_ide_amb.kind == ide::IdeKind::None,
+                       "both %APPDATA%\\Zed and %APPDATA%\\Antigravity\\User -> None");
+
+            // `%LOCALAPPDATA%\Programs\Zed` fallback works with HOME unset.
+            ctx.expect(argo::fs::remove_all(win_roaming->path() / "Zed").has_value(),
+                       "removed APPDATA/Zed");
+            ctx.expect(argo::fs::remove_all(win_roaming->path() / "Antigravity").has_value(),
+                       "removed APPDATA/Antigravity");
+            ctx.expect(
+                argo::fs::create_directories(win_local->path() / "Programs" / "Zed").has_value(),
+                "created LOCALAPPDATA/Programs/Zed");
+            const auto win_prog_zed = ide::detect_ide(win_proj->path(), &win_env);
+            ctx.expect(win_prog_zed.kind == ide::IdeKind::Zed &&
+                           win_prog_zed.source == ide::DetectionSource::HostFallback,
+                       "%LOCALAPPDATA%\\Programs\\Zed -> Zed HostFallback");
+
+            // `%APPDATA%\Windsurf` detected when Zed is absent.
+            ctx.expect(argo::fs::remove_all(win_local->path() / "Programs" / "Zed").has_value(),
+                       "removed LOCALAPPDATA/Programs/Zed");
+            ctx.expect(argo::fs::create_directories(win_roaming->path() / "Windsurf").has_value(),
+                       "created APPDATA/Windsurf");
+            const auto win_windsurf = ide::detect_ide(win_proj->path(), &win_env);
+            ctx.expect(win_windsurf.kind == ide::IdeKind::VsCode &&
+                           win_windsurf.display_name == "Windsurf",
+                       "%APPDATA%\\Windsurf -> Windsurf HostFallback");
         }
 #endif
     }

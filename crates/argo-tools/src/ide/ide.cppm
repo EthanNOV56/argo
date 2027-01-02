@@ -200,6 +200,27 @@ get_env_var(std::string_view name,
     return res.has_value() && *res;
 }
 
+[[nodiscard]] bool is_vscode_host_config_dir(const std::filesystem::path& path,
+                                             std::string_view dir_name) {
+    if (!is_existing_dir(path)) {
+        return false;
+    }
+    if (dir_name == "Antigravity") {
+        // Antigravity Desktop/CLI creates `%APPDATA%\Antigravity` (with `app_storage.json`,
+        // `bin`, `Cache`, etc.) without a VS Code `User/` profile directory. Avoid mistaking
+        // that non-IDE app directory for an installed VS Code-based Antigravity IDE.
+        if (is_existing_dir(path / "User")) {
+            return true;
+        }
+        std::error_code ec;
+        const auto it = std::filesystem::directory_iterator(path, ec);
+        if (!ec && it != std::filesystem::directory_iterator{}) {
+            return false;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] std::optional<int> parse_positive_int(std::string_view digits) noexcept {
     if (digits.empty()) {
         return std::nullopt;
@@ -421,6 +442,9 @@ DetectedIde detect_ide(const std::filesystem::path& project_dir,
     if (get_env_var("ZED_TERM", env_override)) {
         return DetectedIde{IdeKind::Zed, "Zed", DetectionSource::EnvVar, "ZED_TERM"};
     }
+    if (get_env_var("ZED_ENVIRONMENT", env_override)) {
+        return DetectedIde{IdeKind::Zed, "Zed", DetectionSource::EnvVar, "ZED_ENVIRONMENT"};
+    }
     if (term_program_lower == "zed") {
         return DetectedIde{IdeKind::Zed, "Zed", DetectionSource::EnvVar,
                            std::format("TERM_PROGRAM={}", *term_program)};
@@ -536,14 +560,20 @@ DetectedIde detect_ide(const std::filesystem::path& project_dir,
     if (has_host_env) {
         std::optional<std::filesystem::path> zed_hit;
 #ifdef _WIN32
-        if (localappdata) {
+        if (appdata) {
+            const auto p = std::filesystem::path(*appdata) / "Zed";
+            if (is_existing_dir(p)) {
+                zed_hit = p;
+            }
+        }
+        if (!zed_hit && localappdata) {
             const auto p = std::filesystem::path(*localappdata) / "Zed";
             if (is_existing_dir(p)) {
                 zed_hit = p;
             }
         }
-        if (!zed_hit && appdata) {
-            const auto p = std::filesystem::path(*appdata) / "Zed";
+        if (!zed_hit && localappdata) {
+            const auto p = std::filesystem::path(*localappdata) / "Programs" / "Zed";
             if (is_existing_dir(p)) {
                 zed_hit = p;
             }
@@ -579,17 +609,7 @@ DetectedIde detect_ide(const std::filesystem::path& project_dir,
             const auto base = std::filesystem::path(*appdata);
             for (const auto& cand : kVsCodeHostDirs) {
                 const auto p = base / cand.dir_name;
-                if (is_existing_dir(p)) {
-                    vscode_hit = {p, cand.display_name};
-                    break;
-                }
-            }
-        }
-        if (!vscode_hit && localappdata) {
-            const auto base = std::filesystem::path(*localappdata);
-            for (const auto& cand : kVsCodeHostDirs) {
-                const auto p = base / cand.dir_name;
-                if (is_existing_dir(p)) {
+                if (is_vscode_host_config_dir(p, cand.dir_name)) {
                     vscode_hit = {p, cand.display_name};
                     break;
                 }
@@ -600,7 +620,7 @@ DetectedIde detect_ide(const std::filesystem::path& project_dir,
             const auto base = std::filesystem::path(*home) / ".config";
             for (const auto& cand : kVsCodeHostDirs) {
                 const auto p = base / cand.dir_name;
-                if (is_existing_dir(p)) {
+                if (is_vscode_host_config_dir(p, cand.dir_name)) {
                     vscode_hit = {p, cand.display_name};
                     break;
                 }
@@ -610,7 +630,7 @@ DetectedIde detect_ide(const std::filesystem::path& project_dir,
             const auto base = std::filesystem::path(*xdg);
             for (const auto& cand : kVsCodeHostDirs) {
                 const auto p = base / cand.dir_name;
-                if (is_existing_dir(p)) {
+                if (is_vscode_host_config_dir(p, cand.dir_name)) {
                     vscode_hit = {p, cand.display_name};
                     break;
                 }
@@ -694,38 +714,8 @@ ClangdInfo discover_clangd(argo::process::ProcessRunner& runner) {
                     (std::filesystem::path(*pf) / "LLVM" / "bin" / "clangd.exe").string());
     }
 
-    // Probe Visual Studio installations via vswhere.exe.
-    std::vector<std::string> vswhere_bins;
-    if (const auto pf86 = get_env_var("ProgramFiles(x86)", nullptr)) {
-        push_unique(vswhere_bins, (std::filesystem::path(*pf86) / "Microsoft Visual Studio" /
-                                   "Installer" / "vswhere.exe")
-                                      .string());
-    }
-    push_unique(vswhere_bins,
-                R"(C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe)");
-    for (const auto& vswhere : vswhere_bins) {
-        argo::process::CommandSpec vs_spec;
-        vs_spec.args = {vswhere, "-latest", "-products", "*", "-property", "installationPath"};
-        vs_spec.capture_output = true;
-        const auto vs_res = runner.run(vs_spec);
-        if (vs_res && vs_res->exit_code == 0) {
-            const std::string install_dir = trim_first_line(vs_res->output);
-            if (!install_dir.empty()) {
-                const std::filesystem::path base(install_dir);
-                push_unique(
-                    candidates,
-                    (base / "VC" / "Tools" / "Llvm" / "x64" / "bin" / "clangd.exe").string());
-                push_unique(
-                    candidates,
-                    (base / "VC" / "Tools" / "Llvm" / "ARM64" / "bin" / "clangd.exe").string());
-                push_unique(candidates,
-                            (base / "VC" / "Tools" / "Llvm" / "bin" / "clangd.exe").string());
-                break;
-            }
-        }
-    }
-
-    // Probe standard Visual Studio LLVM locations on disk as fallback.
+    // Probe standard Visual Studio LLVM locations on disk before invoking `vswhere.exe`
+    // so standard VS installs resolve without spawning a slow `vswhere.exe` subprocess.
     constexpr std::array<std::string_view, 8> kVsLlvmFallbacks = {
         R"(C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clangd.exe)",
         R"(C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Tools\Llvm\x64\bin\clangd.exe)",
@@ -755,75 +745,117 @@ ClangdInfo discover_clangd(argo::process::ProcessRunner& runner) {
 #endif
 
     // 3. Probe candidates until one exits cleanly.
-    for (const std::string& cand : candidates) {
-        argo::process::CommandSpec spec;
-        spec.args = {cand, "--version"};
-        spec.capture_output = true;
-        const auto res = runner.run(spec);
-        if (!res || res->exit_code != 0) {
-            continue;
-        }
+    auto probe_candidates = [&](std::span<const std::string> list) -> bool {
+        for (const std::string& cand : list) {
+            argo::process::CommandSpec spec;
+            spec.args = {cand, "--version"};
+            spec.capture_output = true;
+            const auto res = runner.run(spec);
+            if (!res || res->exit_code != 0) {
+                continue;
+            }
 
-        info.found = true;
-        info.binary = cand;
-        info.version_line = trim_first_line(res->output);
-        info.major_version = parse_llvm_major_version(info.version_line);
+            info.found = true;
+            info.binary = cand;
+            info.version_line = trim_first_line(res->output);
+            info.major_version = parse_llvm_major_version(info.version_line);
 
-        const std::filesystem::path bin_path(cand);
-        if (bin_path.is_absolute()) {
-            info.resolved_path = cand;
-        } else {
-            info.resolved_path = cand;
+            const std::filesystem::path bin_path(cand);
+            if (bin_path.is_absolute()) {
+                info.resolved_path = cand;
+            } else {
+                info.resolved_path = cand;
 #ifdef _WIN32
-            if (const auto path_env = get_env_var("PATH", nullptr)) {
-                const std::string probe_name =
-                    ascii_to_lower(cand).ends_with(".exe") ? cand : (cand + ".exe");
-                const std::string_view sv(*path_env);
-                std::size_t pos = 0;
-                while (pos <= sv.size()) {
-                    const auto sep = sv.find(';', pos);
-                    std::string_view dir_sv = (sep == std::string_view::npos)
-                                                  ? sv.substr(pos)
-                                                  : sv.substr(pos, sep - pos);
-                    if (dir_sv.size() >= 2 && dir_sv.front() == '"' && dir_sv.back() == '"') {
-                        dir_sv = dir_sv.substr(1, dir_sv.size() - 2);
-                    }
-                    if (!dir_sv.empty()) {
-                        const auto p = std::filesystem::path(dir_sv) / probe_name;
-                        if (const auto ex = argo::fs::exists(p); ex && *ex) {
-                            info.resolved_path = p.string();
+                if (const auto path_env = get_env_var("PATH", nullptr)) {
+                    const std::string probe_name =
+                        ascii_to_lower(cand).ends_with(".exe") ? cand : (cand + ".exe");
+                    const std::string_view sv(*path_env);
+                    std::size_t pos = 0;
+                    while (pos <= sv.size()) {
+                        const auto sep = sv.find(';', pos);
+                        std::string_view dir_sv = (sep == std::string_view::npos)
+                                                      ? sv.substr(pos)
+                                                      : sv.substr(pos, sep - pos);
+                        if (dir_sv.size() >= 2 && dir_sv.front() == '"' && dir_sv.back() == '"') {
+                            dir_sv = dir_sv.substr(1, dir_sv.size() - 2);
+                        }
+                        if (!dir_sv.empty()) {
+                            const auto p = std::filesystem::path(dir_sv) / probe_name;
+                            if (const auto ex = argo::fs::exists(p); ex && *ex) {
+                                info.resolved_path = p.string();
+                                break;
+                            }
+                        }
+                        if (sep == std::string_view::npos) {
                             break;
                         }
+                        pos = sep + 1;
                     }
-                    if (sep == std::string_view::npos) {
+                }
+#else
+                std::vector<std::filesystem::path> probe_paths = {
+                    std::filesystem::path("/usr/bin") / cand,
+                    std::filesystem::path("/usr/local/bin") / cand,
+                };
+                if (info.major_version) {
+                    probe_paths.push_back(std::filesystem::path(
+                        std::format("/usr/lib/llvm-{}/bin/clangd", *info.major_version)));
+                }
+                for (const auto& p : probe_paths) {
+                    const auto ex = argo::fs::exists(p);
+                    if (ex && *ex) {
+                        info.resolved_path = p.string();
                         break;
                     }
-                    pos = sep + 1;
                 }
+#endif
             }
-#else
-            std::vector<std::filesystem::path> probe_paths = {
-                std::filesystem::path("/usr/bin") / cand,
-                std::filesystem::path("/usr/local/bin") / cand,
-            };
-            if (info.major_version) {
-                probe_paths.push_back(std::filesystem::path(
-                    std::format("/usr/lib/llvm-{}/bin/clangd", *info.major_version)));
-            }
-            for (const auto& p : probe_paths) {
-                const auto ex = argo::fs::exists(p);
-                if (ex && *ex) {
-                    info.resolved_path = p.string();
+
+            info.version_matches = (!info.major_version || !info.clang_major_version ||
+                                    *info.major_version == *info.clang_major_version);
+            return true;
+        }
+        return false;
+    };
+
+    (void)probe_candidates(candidates);
+
+#ifdef _WIN32
+    // Fallback: query Visual Studio installations via `vswhere.exe` only if fast candidates failed.
+    if (!info.found) {
+        std::vector<std::string> vswhere_bins;
+        if (const auto pf86 = get_env_var("ProgramFiles(x86)", nullptr)) {
+            push_unique(vswhere_bins, (std::filesystem::path(*pf86) / "Microsoft Visual Studio" /
+                                       "Installer" / "vswhere.exe")
+                                          .string());
+        }
+        push_unique(vswhere_bins,
+                    R"(C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe)");
+        std::vector<std::string> vs_candidates;
+        for (const auto& vswhere : vswhere_bins) {
+            argo::process::CommandSpec vs_spec;
+            vs_spec.args = {vswhere, "-latest", "-products", "*", "-property", "installationPath"};
+            vs_spec.capture_output = true;
+            const auto vs_res = runner.run(vs_spec);
+            if (vs_res && vs_res->exit_code == 0) {
+                const std::string install_dir = trim_first_line(vs_res->output);
+                if (!install_dir.empty()) {
+                    const std::filesystem::path base(install_dir);
+                    push_unique(
+                        vs_candidates,
+                        (base / "VC" / "Tools" / "Llvm" / "x64" / "bin" / "clangd.exe").string());
+                    push_unique(
+                        vs_candidates,
+                        (base / "VC" / "Tools" / "Llvm" / "ARM64" / "bin" / "clangd.exe").string());
+                    push_unique(vs_candidates,
+                                (base / "VC" / "Tools" / "Llvm" / "bin" / "clangd.exe").string());
                     break;
                 }
             }
-#endif
         }
-
-        info.version_matches = (!info.major_version || !info.clang_major_version ||
-                                *info.major_version == *info.clang_major_version);
-        break;
+        (void)probe_candidates(vs_candidates);
     }
+#endif
 
     return info;
 }

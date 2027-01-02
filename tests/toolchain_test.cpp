@@ -2628,5 +2628,104 @@ int main() {
     }
 #endif
 
+    // 21. MSVC `cl.exe` echoed source-filename filtering (exit 0 silenced, warnings/errors &
+    //     non-zero exits preserved verbatim)
+    {
+        // 21a. Pure `strip_msvc_source_echo` unit checks
+        ctx.expect_eq(argo::toolchain::strip_msvc_source_echo("std.ixx\r\n", "std.ixx"),
+                      std::string(""), "strips exact CRLF echoed std.ixx");
+        ctx.expect_eq(
+            argo::toolchain::strip_msvc_source_echo("SHA256.CPPM\n",
+                                                    R"(crates\argo-core\src\sha256.cppm)"),
+            std::string(""), "strips case-insensitive basename from full path");
+        ctx.expect_eq(argo::toolchain::strip_msvc_source_echo("ui.cppm", "ui.cppm"),
+                      std::string(""), "strips echoed filename without trailing newline");
+
+        const std::string warn_out =
+            "ui.cppm\r\n"
+            "ui.cppm(42): warning C4244: 'conversion' from 'double' to 'int'\r\n"
+            "ui.cppm(10): note: see declaration of 'x'\r\n";
+        ctx.expect_eq(
+            argo::toolchain::strip_msvc_source_echo(warn_out, "src/ui.cppm"),
+            std::string("ui.cppm(42): warning C4244: 'conversion' from 'double' to 'int'\r\n"
+                        "ui.cppm(10): note: see declaration of 'x'\r\n"),
+            "strips echoed filename while preserving warning and note lines verbatim");
+
+        ctx.expect_eq(argo::toolchain::strip_msvc_source_echo("other.cpp\r\n", "main.cpp"),
+                      std::string("other.cpp\r\n"),
+                      "does not strip non-matching filename line");
+
+        // 21b. End-to-end MsvcToolchain compile output filtering on std::cerr
+        class OutputFakeRunner final : public argo::process::ProcessRunner {
+          public:
+            int exit_code = 0;
+            std::string output;
+
+            [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
+            run(const argo::process::CommandSpec&) override {
+                return argo::process::ProcessResult{exit_code, output};
+            }
+        };
+
+        struct ScopedCerrCapture {
+            std::ostringstream oss;
+            std::streambuf* old_buf = nullptr;
+            ScopedCerrCapture() : old_buf(std::cerr.rdbuf(oss.rdbuf())) {}
+            ~ScopedCerrCapture() {
+                std::cerr.rdbuf(old_buf);
+            }
+        };
+
+        argo::toolchain::MsvcConfig echo_cfg;
+        echo_cfg.compiler = R"(C:\VS\bin\cl.exe)";
+        echo_cfg.std_ixx = R"(C:\VS\modules\std.ixx)";
+        const argo::toolchain::MsvcToolchain echo_tc(echo_cfg);
+
+        // Exit 0 + filename-only stdout -> completely silent on stderr
+        {
+            OutputFakeRunner out_runner;
+            out_runner.exit_code = 0;
+            out_runner.output = "main.cpp\r\n";
+            ScopedCerrCapture cap;
+            const auto r = echo_tc.compile_source(
+                "src/main.cpp", tmp->path() / "echo_test" / "main.obj", {}, debug_opts, out_runner);
+            ctx.expect(r.has_value(), "MsvcToolchain::compile_source exit 0 succeeds");
+            ctx.expect_eq(cap.oss.str(), std::string(""),
+                          "MsvcToolchain silences filename-only cl.exe stdout on exit 0");
+        }
+
+        // Exit 0 + filename + warning -> strips filename, preserves warning verbatim
+        {
+            OutputFakeRunner out_runner;
+            out_runner.exit_code = 0;
+            out_runner.output =
+                "sha256.cppm\r\n"
+                "src\\sha256.cppm(19): warning C4101: 'unused': unreferenced local variable\r\n";
+            ScopedCerrCapture cap;
+            const auto r = echo_tc.check_source("src/sha256.cppm", {}, debug_opts, out_runner);
+            ctx.expect(r.has_value(), "MsvcToolchain::check_source exit 0 with warning succeeds");
+            ctx.expect_eq(
+                cap.oss.str(),
+                std::string(
+                    "src\\sha256.cppm(19): warning C4101: 'unused': unreferenced local variable\r\n"),
+                "MsvcToolchain strips filename echo but preserves warning verbatim on exit 0");
+        }
+
+        // Non-zero exit -> preserves full cl.exe output verbatim (including filename + error)
+        {
+            OutputFakeRunner out_runner;
+            out_runner.exit_code = 2;
+            out_runner.output =
+                "main.cpp\r\n"
+                "src\\main.cpp(7): error C2065: 'bad_sym': undeclared identifier\r\n";
+            ScopedCerrCapture cap;
+            const auto r = echo_tc.compile_source(
+                "src/main.cpp", tmp->path() / "echo_test" / "fail.obj", {}, debug_opts, out_runner);
+            ctx.expect(!r.has_value(), "MsvcToolchain::compile_source non-zero exit fails");
+            ctx.expect_eq(cap.oss.str(), out_runner.output,
+                          "MsvcToolchain preserves full cl.exe output verbatim on non-zero exit");
+        }
+    }
+
     return ctx.summary();
 }

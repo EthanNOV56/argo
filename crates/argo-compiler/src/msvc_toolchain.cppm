@@ -46,6 +46,12 @@ probe_msvc_cpp23preview(std::string_view cl_exe,
 // Clears the in-process `/std:c++23preview` probe cache (for unit tests).
 void clear_msvc_probe_cache();
 
+// Strips pure echoed input-filename line(s) emitted by MSVC `cl.exe` (even under `/nologo`)
+// matching the basename of `source_filename` (case-insensitively, ignoring `\r`/`\n`), while
+// preserving all warnings, errors, notes, and any other lines verbatim.
+[[nodiscard]] std::string strip_msvc_source_echo(std::string_view output,
+                                                 std::string_view source_filename);
+
 // Discovers Visual Studio / MSVC (`cl.exe`, `link.exe`, `lib.exe`, `std.ixx`)
 // and probes `/std:c++23preview` support once.
 [[nodiscard]] std::expected<MsvcConfig, std::string>
@@ -347,7 +353,109 @@ void append_msvc_user_compile_flags(std::vector<std::string>& args, const Compil
     }
 }
 
+[[nodiscard]] bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = static_cast<char>(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = static_cast<char>(cb - 'A' + 'a');
+        }
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::expected<void, std::string>
+run_msvc_compile_checked(argo::process::ProcessRunner& runner, std::vector<std::string> args,
+                         std::string_view step_name, const std::filesystem::path& source_path,
+                         const std::map<std::string, std::string>& env_overrides,
+                         std::size_t preserve_prefix) {
+    static std::mutex diag_mtx;
+    const std::vector<std::string> display_args = args;
+
+    detail::ScopedResponseFile rsp_guard;
+    if (args.size() > preserve_prefix &&
+        detail::estimate_command_line_length(args) > detail::kDefaultRspThreshold) {
+        auto spilled = detail::maybe_spill_to_response_file(
+            std::move(args), detail::ResponseFileSyntax::Windows, detail::kDefaultRspThreshold,
+            preserve_prefix);
+        if (!spilled) {
+            return std::unexpected(std::format("{} failed: {}", step_name, spilled.error()));
+        }
+        args = std::move(spilled->first);
+        rsp_guard = std::move(spilled->second);
+    }
+
+    argo::process::CommandSpec spec;
+    spec.args = std::move(args);
+    spec.capture_output = true;
+    spec.env_overrides = env_overrides;
+
+    const auto res = runner.run(spec);
+    if (!res) {
+        const std::string cmd = argo::process::join_shell_command(display_args);
+        return std::unexpected(
+            std::format("{} failed: {}\n  command: {}", step_name, res.error(), cmd));
+    }
+
+    if (res->exit_code != 0) {
+        if (!res->output.empty()) {
+            std::scoped_lock lock(diag_mtx);
+            std::print(std::cerr, "{}", res->output);
+        }
+        const std::string cmd = argo::process::join_shell_command(display_args);
+        return std::unexpected(std::format("{} failed with exit code {}\n  command: {}", step_name,
+                                           res->exit_code, cmd));
+    }
+
+    const std::string filtered =
+        strip_msvc_source_echo(res->output, source_path.filename().string());
+    if (!filtered.empty()) {
+        std::scoped_lock lock(diag_mtx);
+        std::print(std::cerr, "{}", filtered);
+    }
+    return {};
+}
+
 } // namespace
+
+std::string strip_msvc_source_echo(std::string_view output, std::string_view source_filename) {
+    if (output.empty() || source_filename.empty()) {
+        return std::string(output);
+    }
+    const std::size_t sep = source_filename.find_last_of("/\\");
+    const std::string_view target_base =
+        (sep == std::string_view::npos) ? source_filename : source_filename.substr(sep + 1);
+    if (target_base.empty()) {
+        return std::string(output);
+    }
+
+    std::string filtered;
+    filtered.reserve(output.size());
+    std::size_t pos = 0;
+    while (pos < output.size()) {
+        const std::size_t nl = output.find('\n', pos);
+        const std::size_t line_end = (nl == std::string_view::npos) ? output.size() : (nl + 1);
+        const std::string_view raw_line = output.substr(pos, line_end - pos);
+        std::string_view content = raw_line;
+        while (!content.empty() && (content.back() == '\n' || content.back() == '\r')) {
+            content.remove_suffix(1);
+        }
+        if (!ascii_iequals(content, target_base)) {
+            filtered.append(raw_line);
+        }
+        pos = line_end;
+    }
+    return filtered;
+}
 
 std::string msvc_std_flag(const CompileOptions& opts, bool supports_cpp23preview) {
     const std::string_view s = opts.cxx_standard;
@@ -672,9 +780,8 @@ MsvcToolchain::ensure_std_module(const std::filesystem::path& out_dir, const Com
     detail::prepend_wrapper(args, opts);
 
     const std::size_t preserve = opts.wrapper.empty() ? 1 : 2;
-    if (auto r = detail::run_checked(runner, std::move(args), "compile std module",
-                                     config_.env_overrides, /*allow_rsp_spill=*/true,
-                                     detail::ResponseFileSyntax::Windows, preserve);
+    if (auto r = run_msvc_compile_checked(runner, std::move(args), "compile std module",
+                                          config_.std_ixx, config_.env_overrides, preserve);
         !r) {
         std::error_code ec;
         std::filesystem::remove(tmp_ifc, ec);
@@ -711,9 +818,8 @@ std::expected<bool, std::string> MsvcToolchain::precompile_module(
     detail::prepend_wrapper(args, opts);
 
     const std::size_t preserve = opts.wrapper.empty() ? 1 : 2;
-    if (auto r = detail::run_checked(runner, std::move(args), "precompile module",
-                                     config_.env_overrides, /*allow_rsp_spill=*/true,
-                                     detail::ResponseFileSyntax::Windows, preserve);
+    if (auto r = run_msvc_compile_checked(runner, std::move(args), "precompile module", source_cppm,
+                                          config_.env_overrides, preserve);
         !r) {
         std::error_code ec;
         std::filesystem::remove(tmp_ifc, ec);
@@ -749,9 +855,8 @@ std::expected<bool, std::string> MsvcToolchain::build_module_combined(
     detail::prepend_wrapper(args, opts);
 
     const std::size_t preserve = opts.wrapper.empty() ? 1 : 2;
-    if (auto r = detail::run_checked(runner, std::move(args), "compile module",
-                                     config_.env_overrides, /*allow_rsp_spill=*/true,
-                                     detail::ResponseFileSyntax::Windows, preserve);
+    if (auto r = run_msvc_compile_checked(runner, std::move(args), "compile module", source_cppm,
+                                          config_.env_overrides, preserve);
         !r) {
         std::error_code ec;
         std::filesystem::remove(tmp_ifc, ec);
@@ -822,9 +927,8 @@ std::expected<void, std::string> MsvcToolchain::compile_source(
     auto args = source_compile_args(source, output_obj, module_deps, opts);
     detail::prepend_wrapper(args, opts);
     const std::size_t preserve = opts.wrapper.empty() ? 1 : 2;
-    return detail::run_checked(runner, std::move(args), "compile source", config_.env_overrides,
-                               /*allow_rsp_spill=*/true, detail::ResponseFileSyntax::Windows,
-                               preserve);
+    return run_msvc_compile_checked(runner, std::move(args), "compile source", source,
+                                    config_.env_overrides, preserve);
 }
 
 std::expected<void, std::string>
@@ -838,9 +942,8 @@ MsvcToolchain::compile_c_source(const std::filesystem::path& source_c,
     auto args = c_source_compile_args(source_c, output_obj, opts, depfile);
     detail::prepend_wrapper(args, opts);
     const std::size_t preserve = opts.wrapper.empty() ? 1 : 2;
-    return detail::run_checked(runner, std::move(args), "compile C source", config_.env_overrides,
-                               /*allow_rsp_spill=*/true, detail::ResponseFileSyntax::Windows,
-                               preserve);
+    return run_msvc_compile_checked(runner, std::move(args), "compile C source", source_c,
+                                    config_.env_overrides, preserve);
 }
 
 std::expected<void, std::string>
@@ -864,9 +967,8 @@ MsvcToolchain::check_source(const std::filesystem::path& source,
     args.push_back(source.string());
     detail::prepend_wrapper(args, opts);
     const std::size_t preserve = opts.wrapper.empty() ? 1 : 2;
-    return detail::run_checked(runner, std::move(args), "check source", config_.env_overrides,
-                               /*allow_rsp_spill=*/true, detail::ResponseFileSyntax::Windows,
-                               preserve);
+    return run_msvc_compile_checked(runner, std::move(args), "check source", source,
+                                    config_.env_overrides, preserve);
 }
 
 std::expected<void, std::string>

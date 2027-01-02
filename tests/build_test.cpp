@@ -613,6 +613,37 @@ int main() {
                                "compdb ignores fuzz/artifacts/crash.cpp");
                 }
             }
+            ctx.expect(!fc_fake.recorded.empty(),
+                       "generate_compdb with ClangToolchain precompiles BMIs for clangd");
+
+            // MSVC compdb skips `std.ixx` and `.ifc` BMI precompilation because `clangd`
+            // cannot consume MSVC `.ifc` files and strips those flags anyway.
+            argo::toolchain::MsvcConfig msvc_cfg;
+            msvc_cfg.compiler = R"(C:\VS\bin\cl.exe)";
+            msvc_cfg.linker = R"(C:\VS\bin\link.exe)";
+            msvc_cfg.archiver = R"(C:\VS\bin\lib.exe)";
+            msvc_cfg.std_ixx = R"(C:\VS\modules\std.ixx)";
+            msvc_cfg.msvc_version = "14.50.35717";
+            const argo::toolchain::MsvcToolchain msvc_tc(msvc_cfg);
+
+            FakeProcessRunner msvc_compdb_fake;
+            const auto msvc_db = fcomp_proj / "compile_commands_msvc.json";
+            const auto msvc_gen = argo::build::generate_compdb(
+                fcomp_proj, BuildProfile::Debug, msvc_db, msvc_tc, msvc_compdb_fake, 2);
+            ctx.expect(msvc_gen.has_value(), "generate_compdb with MsvcToolchain succeeds");
+            ctx.expect_eq(msvc_compdb_fake.recorded.size(), std::size_t{0},
+                          "generate_compdb with MsvcToolchain invokes 0 BMI compilations");
+
+            FakeProcessRunner msvc_ws_fake;
+            const std::array<std::filesystem::path, 1> msvc_members{fcomp_proj};
+            const auto msvc_ws_db = fcomp_proj / "compile_commands_ws_msvc.json";
+            const auto msvc_ws_gen = argo::build::generate_workspace_compdb(
+                msvc_members, BuildProfile::Debug, msvc_ws_db, msvc_tc, msvc_ws_fake, 2,
+                argo::build::BuildExecOptions{}, /*ensure_bmis=*/true, /*only_if_changed=*/false);
+            ctx.expect(msvc_ws_gen.has_value(),
+                       "generate_workspace_compdb with MsvcToolchain succeeds");
+            ctx.expect_eq(msvc_ws_fake.recorded.size(), std::size_t{0},
+                          "generate_workspace_compdb with MsvcToolchain invokes 0 BMI compilations");
         }
     }
 

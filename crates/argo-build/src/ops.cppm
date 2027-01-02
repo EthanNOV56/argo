@@ -1209,7 +1209,8 @@ compute_defines_fingerprint(std::span<const argo::toolchain::CompileOptions> pkg
 prepare_build_context(const std::filesystem::path& project_dir,
                       argo::toolchain::BuildProfile profile, const BuildExecOptions& exec,
                       const argo::toolchain::Toolchain& toolchain,
-                      argo::process::ProcessRunner& runner, std::size_t jobs) {
+                      argo::process::ProcessRunner& runner, std::size_t jobs,
+                      bool force_fast_scanner = false, ScanCache* shared_scan_cache = nullptr) {
     const auto target_ctx = argo::manifest::host_target_context(toolchain.toolchain_id());
     auto resolved_bg = resolve_graph_for_build(project_dir, exec, target_ctx, runner);
     if (!resolved_bg) {
@@ -1688,14 +1689,22 @@ prepare_build_context(const std::filesystem::path& project_dir,
     const auto deps_dir = profile_dir / "deps";
     const auto root_pkg_dir = deps_dir / root_pkg.name;
 
-    const auto mode = argo::scanner::parse_scanner_mode(root_pkg.manifest.build.scanner);
+    const auto mode = force_fast_scanner
+                          ? std::expected<argo::scanner::ScannerMode, std::string>(
+                                argo::scanner::ScannerMode::Fast)
+                          : argo::scanner::parse_scanner_mode(root_pkg.manifest.build.scanner);
     if (!mode) {
         return std::unexpected(mode.error());
     }
 
     const std::string defines_fp = compute_defines_fingerprint(pkg_opts);
     const auto scan_cache_path = root_pkg_dir / ".scan_cache";
-    auto scan_cache = load_scan_cache(scan_cache_path, root_pkg.manifest.build.scanner, defines_fp);
+    ScanCache local_scan_cache =
+        (force_fast_scanner || shared_scan_cache != nullptr)
+            ? ScanCache{}
+            : load_scan_cache(scan_cache_path, root_pkg.manifest.build.scanner, defines_fp);
+    ScanCache& scan_cache =
+        (force_fast_scanner && shared_scan_cache != nullptr) ? *shared_scan_cache : local_scan_cache;
 
     // Build per-package plans in topological order with a dedicated per-package
     // `DualScanContext` matching `pkg_opts[p]`'s exact preprocessing environment
@@ -1822,10 +1831,12 @@ prepare_build_context(const std::filesystem::path& project_dir,
         }
     }
 
-    if (auto r = argo::fs::create_directories(root_pkg_dir); !r) {
-        return std::unexpected(r.error());
+    if (!force_fast_scanner) {
+        if (auto r = argo::fs::create_directories(root_pkg_dir); !r) {
+            return std::unexpected(r.error());
+        }
+        save_scan_cache(scan_cache_path, scan_cache);
     }
-    save_scan_cache(scan_cache_path, scan_cache);
 
     argo::toolchain::CompileOptions root_opts_copy = root_opts;
     return PreparedBuildContext{
@@ -1962,7 +1973,8 @@ resolve_ctx_std_pcm_path(const PreparedBuildContext& ctx, bool include_root_std_
 // Collects `compile_commands.json` entries for all packages (deps + root + `tests/*.cpp`).
 [[nodiscard]] std::vector<argo::compdb::CompileCommand>
 collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::path& std_pcm,
-                       const argo::toolchain::Toolchain& toolchain) {
+                       const argo::toolchain::Toolchain& toolchain,
+                       const std::set<std::filesystem::path>* skip_files = nullptr) {
     struct CompdbTaggedMod {
         argo::toolchain::ModuleMapping mapping;
         std::string cxx_standard;
@@ -2008,6 +2020,9 @@ collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::p
 
         for (std::size_t i = 0; i < plan.ordered_modules.size(); ++i) {
             const auto& mod = plan.ordered_modules[i];
+            if (skip_files != nullptr && skip_files->contains(canonical_or_normal_dir(mod.source_path))) {
+                continue;
+            }
             const auto pcm_path = pkg_pcm_dir / make_module_bmi_filename(mod.module_name, bmi_ext);
             const auto mappings = collect_transitive_mappings(
                 mod.imports, pkg_ext_modules, plan, local_mod_index, pkg_pcm_dir, bmi_ext);
@@ -2022,6 +2037,9 @@ collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::p
             if (!is_root && src.source_path == pkg_src_dir / "main.cpp") {
                 continue;
             }
+            if (skip_files != nullptr && skip_files->contains(canonical_or_normal_dir(src.source_path))) {
+                continue;
+            }
             const auto obj_path =
                 pkg_obj_dir / make_obj_filename(pkg_src_dir, src.source_path, obj_ext);
             const auto mappings = collect_transitive_mappings(
@@ -2034,6 +2052,9 @@ collect_compdb_entries(const PreparedBuildContext& ctx, const std::filesystem::p
         }
 
         for (const auto& c_src : plan.c_sources) {
+            if (skip_files != nullptr && skip_files->contains(canonical_or_normal_dir(c_src))) {
+                continue;
+            }
             const auto obj_path = pkg_obj_dir / make_obj_filename(pkg_src_dir, c_src, obj_ext);
             entries.push_back(argo::compdb::CompileCommand{
                 .directory = pkg.root_dir,
@@ -3883,14 +3904,21 @@ generate_compdb(const std::filesystem::path& project_dir, argo::toolchain::Build
                 const std::filesystem::path& output_path,
                 const argo::toolchain::Toolchain& toolchain, argo::process::ProcessRunner& runner,
                 std::size_t jobs, const BuildExecOptions& exec) {
-    BuildExecOptions check_exec = exec;
-    check_exec.sync_compdb = false;
-    if (auto r = check_project_impl(project_dir, profile, toolchain, runner, jobs, check_exec,
-                                    /*syntax_check_sources=*/false);
-        !r) {
-        return std::unexpected(r.error());
+    // `clangd` cannot consume MSVC proprietary `.ifc` BMIs (and `argo.compdb` strips
+    // `/ifcOutput`/`/reference`/`/interface`), so skip precompiling `std.ixx` and user
+    // `.ifc` BMIs under MSVC while preserving BMI precompilation for Clang/clang-cl/GCC.
+    const bool is_msvc = (toolchain.toolchain_id() == "msvc");
+    if (!is_msvc) {
+        BuildExecOptions check_exec = exec;
+        check_exec.sync_compdb = false;
+        if (auto r = check_project_impl(project_dir, profile, toolchain, runner, jobs, check_exec,
+                                        /*syntax_check_sources=*/false);
+            !r) {
+            return std::unexpected(r.error());
+        }
     }
-    auto ctx = prepare_build_context(project_dir, profile, exec, toolchain, runner, jobs);
+    auto ctx = prepare_build_context(project_dir, profile, exec, toolchain, runner, jobs,
+                                     /*force_fast_scanner=*/is_msvc);
     if (!ctx) {
         return std::unexpected(ctx.error());
     }
@@ -3926,7 +3954,8 @@ generate_workspace_compdb(std::span<const std::filesystem::path> member_dirs,
         return std::unexpected("no workspace members selected for compile_commands.json");
     }
 
-    if (ensure_bmis) {
+    const bool is_msvc = (toolchain.toolchain_id() == "msvc");
+    if (ensure_bmis && !is_msvc) {
         BuildExecOptions check_exec = exec;
         check_exec.sync_compdb = false;
         for (const auto& dir : member_dirs) {
@@ -3940,9 +3969,12 @@ generate_workspace_compdb(std::span<const std::filesystem::path> member_dirs,
 
     std::vector<argo::compdb::CompileCommand> merged;
     std::set<std::filesystem::path> seen_files;
+    ScanCache shared_scan_cache;
 
     for (const auto& dir : member_dirs) {
-        auto ctx = prepare_build_context(dir, profile, exec, toolchain, runner, jobs);
+        auto ctx = prepare_build_context(dir, profile, exec, toolchain, runner, jobs,
+                                         /*force_fast_scanner=*/is_msvc,
+                                         is_msvc ? &shared_scan_cache : nullptr);
         if (!ctx) {
             return std::unexpected(ctx.error());
         }
@@ -3951,13 +3983,9 @@ generate_workspace_compdb(std::span<const std::filesystem::path> member_dirs,
         if (!std_pcm) {
             return std::unexpected(std_pcm.error());
         }
-        auto entries = collect_compdb_entries(*ctx, *std_pcm, toolchain);
+        auto entries = collect_compdb_entries(*ctx, *std_pcm, toolchain, &seen_files);
         for (auto& entry : entries) {
-            std::error_code ec;
-            auto key = std::filesystem::weakly_canonical(entry.file, ec);
-            if (ec) {
-                key = entry.file.lexically_normal();
-            }
+            auto key = canonical_or_normal_dir(entry.file);
             if (seen_files.insert(std::move(key)).second) {
                 merged.push_back(std::move(entry));
             }
