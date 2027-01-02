@@ -1,6 +1,7 @@
 import std;
 import argo.test;
 import argo.test.support;
+import argo.build.engine;
 import argo.build.ops;
 import argo.build.timings;
 import argo.fs;
@@ -173,8 +174,11 @@ int main() {
             const auto& exec_cmd = bin_fake.recorded[3].args;
             ctx.expect_eq(exec_cmd.size(), std::size_t{3}, "exec command has exe + 2 args");
             if (exec_cmd.size() == 3) {
-                ctx.expect_eq(exec_cmd[0], (bin_proj / "target" / "debug" / "mock_app").string(),
-                              "executes target/debug/mock_app");
+                const auto expected_prof = argo::build::compute_profile_dir(
+                    bin_proj, BuildProfile::Debug, argo::build::BuildExecOptions{},
+                    fake_tc.toolchain_id());
+                ctx.expect_eq(exec_cmd[0], (expected_prof / "mock_app").string(),
+                              "executes expected profile_dir/mock_app");
                 ctx.expect_eq(exec_cmd[1], std::string("--name"), "forwarded arg 1");
                 ctx.expect_eq(exec_cmd[2], std::string("argo"), "forwarded arg 2");
             }
@@ -742,8 +746,10 @@ int main() {
                            "rpath = false produces empty rpath_link_dirs");
                 ctx.expect(off_res->staged_dlls.empty(), "rpath = false stages 0 DLLs");
             }
-            ctx.expect(!argo::fs::exists(app_dir / "target" / "debug" / "vendor_dep.dll")
-                            .value_or(false),
+            const auto msvc_prof = argo::build::compute_profile_dir(
+                app_dir, BuildProfile::Debug, argo::build::BuildExecOptions{},
+                msvc_tc.toolchain_id());
+            ctx.expect(!argo::fs::exists(msvc_prof / "vendor_dep.dll").value_or(false),
                        "vendor_dep.dll is NOT staged when rpath = false");
 
             // Now with rpath = true in transitive dep: DLL MUST be staged
@@ -764,12 +770,318 @@ int main() {
                 ctx.expect_eq(on_res->staged_dlls.size(), std::size_t{1},
                               "transitive rpath = true stages 1 matching DLL");
             }
-            ctx.expect(argo::fs::exists(app_dir / "target" / "debug" / "vendor_dep.dll")
-                           .value_or(false),
+            ctx.expect(argo::fs::exists(msvc_prof / "vendor_dep.dll").value_or(false),
                        "vendor_dep.dll IS staged next to my-app.exe on Windows");
-            ctx.expect(!argo::fs::exists(app_dir / "target" / "debug" / "ignore_me.dll")
-                            .value_or(false),
+            ctx.expect(!argo::fs::exists(msvc_prof / "ignore_me.dll").value_or(false),
                        "unrelated ignore_me.dll is NOT staged");
+        }
+
+        // Issue #23: compute_profile_dir isolates non-default toolchains while keeping
+        // target/<profile> for the default host toolchain.
+        {
+            const std::filesystem::path p_root = tmp->path() / "tc_iso_proj";
+            argo::build::BuildExecOptions e_def;
+            const std::string def_tc(argo::build::default_host_toolchain_id());
+            ctx.expect_eq(
+                argo::build::compute_profile_dir(p_root, BuildProfile::Debug, e_def, def_tc)
+                    .string(),
+                (p_root / "target" / "debug").string(),
+                "default host toolchain uses target/debug (#23)");
+            ctx.expect_eq(
+                argo::build::compute_profile_dir(p_root, BuildProfile::Release, e_def, def_tc)
+                    .string(),
+                (p_root / "target" / "release").string(),
+                "default host toolchain uses target/release (#23)");
+            ctx.expect_eq(
+                argo::build::compute_profile_dir(p_root, BuildProfile::Release, e_def, "clang-cl")
+                    .string(),
+                (p_root / "target" / "clang-cl" / "release").string(),
+                "non-default clang-cl isolates into target/clang-cl/release (#23)");
+            ctx.expect_eq(
+                argo::build::compute_profile_dir(p_root, BuildProfile::Debug, e_def, "gcc")
+                    .string(),
+                (p_root / "target" / "gcc" / "debug").string(),
+                "non-default gcc isolates into target/gcc/debug (#23)");
+            argo::build::BuildExecOptions e_cross;
+            e_cross.target_triple = "aarch64-unknown-linux-gnu";
+            ctx.expect_eq(
+                argo::build::compute_profile_dir(p_root, BuildProfile::Release, e_cross, def_tc)
+                    .string(),
+                (p_root / "target" / "aarch64-unknown-linux-gnu" / "release").string(),
+                "cross-target default toolchain uses target/<triple>/release (#23)");
+            ctx.expect_eq(
+                argo::build::compute_profile_dir(p_root, BuildProfile::Release, e_cross, "gcc")
+                    .string(),
+                (p_root / "target" / "aarch64-unknown-linux-gnu" / "gcc" / "release").string(),
+                "cross-target non-default toolchain uses target/<triple>/<tc>/release (#23)");
+        }
+
+        // Issue #24.2: FileMetaMemo stats each shared header at most once across multiple depfiles
+        {
+            const auto memo_dir = tmp->path() / "memo_test";
+            ctx.expect(argo::fs::create_directories(memo_dir).has_value(), "mkdir memo_test");
+            const auto h1 = memo_dir / "h1.hpp";
+            const auto h2 = memo_dir / "h2.hpp";
+            const auto s1 = memo_dir / "a.cpp";
+            const auto s2 = memo_dir / "b.cpp";
+            const auto d1 = memo_dir / "a.o.d";
+            const auto d2 = memo_dir / "b.o.d";
+            ctx.expect(argo::fs::write_text_file(h1, "#pragma once\n").has_value(), "write h1");
+            ctx.expect(argo::fs::write_text_file(h2, "#pragma once\n").has_value(), "write h2");
+            ctx.expect(argo::fs::write_text_file(s1, "int a(){return 1;}\n").has_value(),
+                       "write s1");
+            ctx.expect(argo::fs::write_text_file(s2, "int b(){return 2;}\n").has_value(),
+                       "write s2");
+            ctx.expect(argo::fs::write_text_file(
+                           d1, std::format("a.o: {} {} {}\n", s1.generic_string(),
+                                           h1.generic_string(), h2.generic_string()))
+                           .has_value(),
+                       "write d1");
+            ctx.expect(argo::fs::write_text_file(
+                           d2, std::format("b.o: {} {} {}\n", s2.generic_string(),
+                                           h1.generic_string(), h2.generic_string()))
+                           .has_value(),
+                       "write d2");
+
+            argo::build::FileMetaMemo memo;
+            const auto r1 = argo::build::inspect_header_deps(
+                d1, s1, argo::toolchain::DepfileFormat::Makefile, &memo);
+            const std::size_t stats_after_first = memo.stat_count();
+            const auto r2 = argo::build::inspect_header_deps(
+                d2, s2, argo::toolchain::DepfileFormat::Makefile, &memo);
+            const std::size_t stats_after_second = memo.stat_count();
+            ctx.expect(r1.status == argo::build::HeaderDepStatus::Valid && r1.headers.size() == 2,
+                       "memo inspect_header_deps d1 valid with 2 headers");
+            ctx.expect(r2.status == argo::build::HeaderDepStatus::Valid && r2.headers.size() == 2,
+                       "memo inspect_header_deps d2 valid with 2 headers");
+            // d2 only needs to stat s2 itself; h1 & h2 were already memoized by d1!
+            ctx.expect_eq(stats_after_second - stats_after_first, std::size_t{1},
+                          "FileMetaMemo avoids re-stating shared headers across depfiles (#24.2)");
+
+            const auto m1 = memo.get(h1);
+            const std::size_t before_repeat_get = memo.stat_count();
+            const auto m2 = memo.get(h1);
+            ctx.expect(m1.has_value() && m2.has_value(), "memo.get returns FileMeta");
+            ctx.expect_eq(memo.stat_count(), before_repeat_get,
+                          "repeat memo.get hits cache with 0 syscalls (#24.2)");
+            memo.invalidate(h1);
+            (void)memo.get(h1);
+            ctx.expect_eq(memo.stat_count(), before_repeat_get + 1,
+                          "memo.invalidate forces fresh stat on next get (#24.2)");
+        }
+
+        // Issue #24.3: ThinLTO sets `CompileOptions::lto_cache_dir` to `<profile>/deps/lto-cache`
+        {
+            const auto lto_proj = tmp->path() / "thin_lto_proj";
+            ctx.expect(argo::fs::create_directories(lto_proj / "src").has_value(), "mkdir lto");
+            ctx.expect(argo::fs::write_text_file(
+                           lto_proj / "Argo.toml",
+                           "[package]\nname = \"thin_lto_proj\"\nversion = \"0.1.0\"\n"
+                           "edition = \"17\"\n\n[profile.release]\nlto = \"thin\"\n")
+                           .has_value(),
+                       "write thin_lto_proj Argo.toml");
+            ctx.expect(argo::fs::write_text_file(lto_proj / "src" / "main.cpp",
+                                                 "int main() { return 0; }\n")
+                           .has_value(),
+                       "write thin_lto_proj main.cpp");
+            FakeProcessRunner lto_fake;
+            const auto lto_built = argo::build::build_project(
+                lto_proj, BuildProfile::Release, fake_tc, lto_fake);
+            ctx.expect(lto_built.has_value(), "thin LTO mock build succeeds");
+            if (lto_built) {
+                ctx.expect_eq(lto_built->effective_opts.lto_cache_dir.string(),
+                              (lto_built->profile_dir / "deps" / "lto-cache").string(),
+                              "lto == thin wires lto_cache_dir to <profile>/deps/lto-cache (#24.3)");
+            }
+        }
+
+        // Issue #22: Incremental `argo check` caching skips `check_source` on repeat runs,
+        // invalidates on `.cpp` edit, header edit, or failed check!
+        {
+            const auto chk_proj = tmp->path() / "inc_check_proj";
+            ctx.expect(argo::fs::create_directories(chk_proj / "src").has_value(), "mkdir chk/src");
+            ctx.expect(argo::fs::create_directories(chk_proj / "include").has_value(),
+                       "mkdir chk/include");
+            ctx.expect(argo::fs::write_text_file(
+                           chk_proj / "Argo.toml",
+                           "[package]\nname = \"inc_check_proj\"\nversion = \"0.1.0\"\n"
+                           "edition = \"17\"\n\n[build]\ninclude_dirs = [\"include\"]\n")
+                           .has_value(),
+                       "write inc_check_proj Argo.toml");
+            const auto chk_hdr = chk_proj / "include" / "cfg.hpp";
+            const auto chk_main = chk_proj / "src" / "main.cpp";
+            ctx.expect(argo::fs::write_text_file(chk_hdr, "#pragma once\n#define V 1\n").has_value(),
+                       "write cfg.hpp");
+            ctx.expect(argo::fs::write_text_file(
+                           chk_main, "#include \"cfg.hpp\"\nint main() { return V - 1; }\n")
+                           .has_value(),
+                       "write main.cpp");
+
+            auto count_check_calls = [](const FakeProcessRunner& r) {
+                std::size_t n = 0;
+                for (const auto& cmd : r.recorded) {
+                    if (std::ranges::find(cmd.args, "-fsyntax-only") != cmd.args.end()) {
+                        ++n;
+                    }
+                }
+                return n;
+            };
+
+            FakeProcessRunner chk_r1;
+            ctx.expect(argo::build::check_project(chk_proj, BuildProfile::Debug, fake_tc, chk_r1)
+                           .has_value(),
+                       "initial check_project succeeds (#22)");
+            ctx.expect_eq(count_check_calls(chk_r1), std::size_t{1},
+                          "initial check_project invokes check_source once (#22)");
+
+            FakeProcessRunner chk_r2;
+            ctx.expect(argo::build::check_project(chk_proj, BuildProfile::Debug, fake_tc, chk_r2)
+                           .has_value(),
+                       "repeat check_project succeeds (#22)");
+            ctx.expect_eq(count_check_calls(chk_r2), std::size_t{0},
+                          "repeat check_project invokes 0 check_source calls (#22)");
+
+            // Edit included header -> must trigger re-check!
+            ctx.expect(argo::fs::write_text_file(chk_hdr, "#pragma once\n#define V 2 // edited\n")
+                           .has_value(),
+                       "edit cfg.hpp");
+            FakeProcessRunner chk_r3;
+            ctx.expect(argo::build::check_project(chk_proj, BuildProfile::Debug, fake_tc, chk_r3)
+                           .has_value(),
+                       "post-header-edit check_project succeeds (#22)");
+            ctx.expect_eq(count_check_calls(chk_r3), std::size_t{1},
+                          "editing included header triggers re-check (#22)");
+
+            // Edit source -> must trigger re-check!
+            ctx.expect(argo::fs::write_text_file(
+                           chk_main,
+                           "#include \"cfg.hpp\"\nint main() { return V - 2; /* changed */ }\n")
+                           .has_value(),
+                       "edit main.cpp");
+            FakeProcessRunner chk_r4;
+            ctx.expect(argo::build::check_project(chk_proj, BuildProfile::Debug, fake_tc, chk_r4)
+                           .has_value(),
+                       "post-source-edit check_project succeeds (#22)");
+            ctx.expect_eq(count_check_calls(chk_r4), std::size_t{1},
+                          "editing .cpp source triggers re-check (#22)");
+
+            // Failed check removes stale stamp -> next run re-checks!
+            ctx.expect(argo::fs::write_text_file(
+                           chk_main, "#include \"cfg.hpp\"\nint main() { return V; }\n")
+                           .has_value(),
+                       "edit main.cpp before failing check");
+            FakeProcessRunner chk_fail;
+            chk_fail.next_exit_code = 1;
+            ctx.expect(!argo::build::check_project(chk_proj, BuildProfile::Debug, fake_tc, chk_fail)
+                            .has_value(),
+                       "failing check_project returns error");
+            FakeProcessRunner chk_after_fail;
+            ctx.expect(
+                argo::build::check_project(chk_proj, BuildProfile::Debug, fake_tc, chk_after_fail)
+                    .has_value(),
+                "check_project after failure succeeds");
+            ctx.expect_eq(count_check_calls(chk_after_fail), std::size_t{1},
+                          "check_project after failure re-checks instead of using stale stamp");
+        }
+
+        // Issue #20 & #22: Unified `build_workspace_members` archives shared upstream crate ONCE,
+        // runs header-only `build.cpp` ONCE without building a `std` BMI!
+        {
+            const auto uws = tmp->path() / "unified_ws_mock";
+            const auto core_d = uws / "crates" / "u-core";
+            const auto app1_d = uws / "crates" / "u-app1";
+            const auto app2_d = uws / "crates" / "u-app2";
+            ctx.expect(argo::fs::create_directories(core_d / "src").has_value(), "mkdir u-core");
+            ctx.expect(argo::fs::create_directories(app1_d / "src").has_value(), "mkdir u-app1");
+            ctx.expect(argo::fs::create_directories(app2_d / "src").has_value(), "mkdir u-app2");
+
+            ctx.expect(argo::fs::write_text_file(
+                           uws / "Argo.toml",
+                           "[workspace]\nmembers = [\"crates/u-core\", \"crates/u-app1\", "
+                           "\"crates/u-app2\"]\n")
+                           .has_value(),
+                       "write unified_ws_mock Argo.toml");
+            ctx.expect(argo::fs::write_text_file(
+                           core_d / "Argo.toml",
+                           "[package]\nname = \"u-core\"\nversion = \"0.1.0\"\nedition = \"17\"\n")
+                           .has_value(),
+                       "write u-core Argo.toml");
+            // Header-only build.cpp (NO `import std;`) -> must NOT build std BMI (#20)!
+            ctx.expect(argo::fs::write_text_file(
+                           core_d / "build.cpp",
+                           "#include <cstdio>\nint main() { std::puts(\"argo:define=CORE_OK=1\"); "
+                           "return 0; }\n")
+                           .has_value(),
+                       "write u-core/build.cpp");
+            ctx.expect(argo::fs::write_text_file(core_d / "src" / "core.cpp",
+                                                 "int core_fn() { return 1; }\n")
+                           .has_value(),
+                       "write u-core/src/core.cpp");
+            ctx.expect(argo::fs::write_text_file(
+                           app1_d / "Argo.toml",
+                           "[package]\nname = \"u-app1\"\nversion = \"0.1.0\"\nedition = \"17\"\n\n"
+                           "[dependencies]\nu-core = { path = \"../u-core\" }\n")
+                           .has_value(),
+                       "write u-app1 Argo.toml");
+            ctx.expect(argo::fs::write_text_file(app1_d / "src" / "main.cpp",
+                                                 "int core_fn(); int main() { return core_fn(); }\n")
+                           .has_value(),
+                       "write u-app1/src/main.cpp");
+            ctx.expect(argo::fs::write_text_file(
+                           app2_d / "Argo.toml",
+                           "[package]\nname = \"u-app2\"\nversion = \"0.1.0\"\nedition = \"17\"\n\n"
+                           "[dependencies]\nu-core = { path = \"../u-core\" }\n")
+                           .has_value(),
+                       "write u-app2 Argo.toml");
+            ctx.expect(argo::fs::write_text_file(app2_d / "src" / "main.cpp",
+                                                 "int core_fn(); int main() { return core_fn(); }\n")
+                           .has_value(),
+                       "write u-app2/src/main.cpp");
+
+            FakeProcessRunner uws_fake;
+            argo::build::BuildExecOptions uws_exec;
+            uws_exec.target_root_override = uws / "target";
+            uws_exec.lockfile_dir = uws;
+            uws_exec.write_lockfile = false;
+            const std::array<std::filesystem::path, 2> sel_members{app1_d, app2_d};
+            const auto uws_res = argo::build::build_workspace_members(
+                sel_members, BuildProfile::Debug, fake_tc, uws_fake, 2, uws_exec);
+            ctx.expect(uws_res.has_value(),
+                       uws_res ? "build_workspace_members succeeds"
+                               : ("build_workspace_members failed: " + uws_res.error()));
+            if (uws_res) {
+                ctx.expect_eq(uws_res->members.size(), std::size_t{2},
+                              "build_workspace_members returned 2 member outputs");
+            }
+            std::size_t ar_core_count = 0;
+            std::size_t build_script_runs = 0;
+            std::size_t std_compiles = 0;
+            for (const auto& cmd : uws_fake.recorded) {
+                if (cmd.args.empty()) {
+                    continue;
+                }
+                if (cmd.args[0] == "ar") {
+                    for (const auto& a : cmd.args) {
+                        if (a.contains("libu-core.a")) {
+                            ++ar_core_count;
+                        }
+                    }
+                }
+                if (cmd.args[0].contains("build_script")) {
+                    ++build_script_runs;
+                }
+                for (const auto& a : cmd.args) {
+                    if (a.ends_with("std.cppm") || a.ends_with("std.ixx")) {
+                        ++std_compiles;
+                    }
+                }
+            }
+            ctx.expect_eq(ar_core_count, std::size_t{1},
+                          "unified workspace build archives u-core AT MOST ONCE (#22)");
+            ctx.expect_eq(build_script_runs, std::size_t{1},
+                          "unified workspace build executes u-core build.cpp AT MOST ONCE (#22)");
+            ctx.expect_eq(std_compiles, std::size_t{0},
+                          "header-only build.cpp & edition=17 crates compile 0 std BMIs (#20)");
         }
     }
 

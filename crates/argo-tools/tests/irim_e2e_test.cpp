@@ -217,10 +217,15 @@ int main() {
         run_irim_workspace_pass(run1_counter);
 
         // Verify standalone staticlib archive for my-lib was skipped
+        argo::build::BuildExecOptions irim_prof_exec;
+        irim_prof_exec.target_root_override = irim_ws / "target";
+        irim_prof_exec.profile_subdir_override = "irim-asan";
+        const auto irim_prof_dir = argo::build::compute_profile_dir(
+            irim_ws, BuildProfile::Debug, irim_prof_exec, real_tc.toolchain_id());
         const auto my_lib_static =
-            irim_ws / "target" / "irim-asan" / real_tc.static_lib_filename("my_lib");
+            irim_prof_dir / real_tc.static_lib_filename("my_lib");
         const auto my_ffi_shared =
-            irim_ws / "target" / "irim-asan" / real_tc.shared_lib_filename("my_ffi");
+            irim_prof_dir / real_tc.shared_lib_filename("my_ffi");
         bool saw_standalone_ar = false;
         for (const auto& cmd : run1_counter.recorded) {
             if (cmd.args.size() >= 2 && cmd.args[0] == "ar" && cmd.args[1] == "rcs") {

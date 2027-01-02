@@ -509,8 +509,9 @@ int main() {
                                 : ("fuzz_hdr initial build failed: " + res1.error()));
                 ctx.expect_eq(count_fuzz_hdr_compiles(r1.recorded), std::size_t{1},
                               "initial fuzz build compiles fuzz_hdr.cpp once");
-                const auto fuzz_obj_dir = fhdr_proj / "target" / "fuzz" / "fuzz" /
-                                          "fuzz_hdr_cache_pkg" / "obj";
+                const auto fuzz_obj_dir =
+                    res1 ? (res1->executable.parent_path() / "obj")
+                         : (fhdr_proj / "target" / "fuzz" / "fuzz" / "fuzz_hdr_cache_pkg" / "obj");
                 const auto expected_dep = argo::build::depfile_path_for(
                     fuzz_obj_dir / ("fuzz_hdr" + std::string(real_tc.object_extension())),
                     real_tc.depfile_format());

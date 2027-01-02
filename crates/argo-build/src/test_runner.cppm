@@ -60,8 +60,13 @@ struct BenchSummary {
 build_test_targets(const std::filesystem::path& project_dir, argo::toolchain::BuildProfile profile,
                    std::string_view filter, const argo::toolchain::Toolchain& toolchain,
                    argo::process::ProcessRunner& runner,
-                   std::size_t jobs = argo::pool::default_job_count(),
-                   const BuildExecOptions& exec = {});
+                   std::size_t jobs = argo::pool::default_job_count());
+
+[[nodiscard]] std::expected<std::vector<std::filesystem::path>, std::string>
+build_test_targets(const std::filesystem::path& project_dir, argo::toolchain::BuildProfile profile,
+                   std::string_view filter, const argo::toolchain::Toolchain& toolchain,
+                   argo::process::ProcessRunner& runner, std::size_t jobs,
+                   const BuildExecOptions& exec);
 
 // Discovers matching `benches/*.cpp` and `[[bench]]` targets, builds package
 // library artifacts + compiles & links benchmark binaries under
@@ -71,8 +76,13 @@ build_test_targets(const std::filesystem::path& project_dir, argo::toolchain::Bu
 build_bench_targets(const std::filesystem::path& project_dir, argo::toolchain::BuildProfile profile,
                     std::string_view filter, const argo::toolchain::Toolchain& toolchain,
                     argo::process::ProcessRunner& runner,
-                    std::size_t jobs = argo::pool::default_job_count(),
-                    const BuildExecOptions& exec = {});
+                    std::size_t jobs = argo::pool::default_job_count());
+
+[[nodiscard]] std::expected<std::vector<std::filesystem::path>, std::string>
+build_bench_targets(const std::filesystem::path& project_dir, argo::toolchain::BuildProfile profile,
+                    std::string_view filter, const argo::toolchain::Toolchain& toolchain,
+                    argo::process::ProcessRunner& runner, std::size_t jobs,
+                    const BuildExecOptions& exec);
 
 // Builds package library modules/archives, discovers `tests/*.cpp` (optionally
 // filtered by substring `filter`), compiles & links each test in parallel,
@@ -99,8 +109,13 @@ test_project(const std::filesystem::path& project_dir, argo::toolchain::BuildPro
 bench_project(const std::filesystem::path& project_dir, std::string_view filter,
               std::span<const std::string> bench_args, const argo::toolchain::Toolchain& toolchain,
               argo::process::ProcessRunner& runner,
-              std::size_t jobs = argo::pool::default_job_count(),
-              const BuildExecOptions& exec = {});
+              std::size_t jobs = argo::pool::default_job_count());
+
+[[nodiscard]] std::expected<BenchSummary, std::string>
+bench_project(const std::filesystem::path& project_dir, std::string_view filter,
+              std::span<const std::string> bench_args, const argo::toolchain::Toolchain& toolchain,
+              argo::process::ProcessRunner& runner, std::size_t jobs,
+              const BuildExecOptions& exec);
 
 // Extended overload supporting CPU affinity pinning (`bopts.pin_cpus`) and
 // multi-run statistical aggregation (`bopts.repeat`).
@@ -385,8 +400,18 @@ plan_targets(const std::filesystem::path& project_dir, std::span<const Discovere
         } else {
             const auto prev_fp = argo::fs::read_text_file(pt.obj_dir / ".fingerprint");
             target_dir_fp_changed[i] = (!prev_fp || *prev_fp != target_fps[i]) ? 1U : 0U;
+            if (target_dir_fp_changed[i] != 0U) {
+                std::error_code rm_ec;
+                std::filesystem::remove(pt.obj_dir / ".fingerprint", rm_ec);
+            }
         }
     }
+    if (any_uses_shared && shared_dir_flags_changed) {
+        std::error_code rm_ec;
+        std::filesystem::remove(shared_fp_path, rm_ec);
+    }
+
+    FileMetaMemo meta_memo;
 
     std::deque<std::atomic<bool>> target_rebuilt;
     for (std::size_t i = 0; i < planned.size(); ++i) {
@@ -400,6 +425,7 @@ plan_targets(const std::filesystem::path& project_dir, std::span<const Discovere
     argo::process::ProcessRunner* runner_ptr = &runner;
     const std::string* fps_ptr = target_fps.data();
     const std::uint8_t* dir_fp_changed_ptr = target_dir_fp_changed.data();
+    FileMetaMemo* memo_ptr = &meta_memo;
 
     for (std::size_t i = 0; i < planned.size(); ++i) {
         const auto& pt = planned[i];
@@ -414,7 +440,7 @@ plan_targets(const std::filesystem::path& project_dir, std::span<const Discovere
                 .id = tu_id,
                 .deps = {},
                 .work = [planned_ptr, built_ptr, tc_ptr, runner_ptr, fps_ptr, dir_fp_changed_ptr,
-                         target_rebuilt_ptr, i, u]() -> std::expected<void, std::string> {
+                         target_rebuilt_ptr, memo_ptr, i, u]() -> std::expected<void, std::string> {
                     const auto& target = planned_ptr[i];
                     const auto& unit = target.units[u];
                     const std::string& target_fp = fps_ptr[i];
@@ -429,7 +455,8 @@ plan_targets(const std::filesystem::path& project_dir, std::span<const Discovere
                     const auto dep_fmt = tc_ptr->depfile_format();
                     const auto depfile = depfile_path_for(unit.obj_path, dep_fmt);
                     auto inputs = unit.inputs;
-                    const auto hdr_check = inspect_header_deps(depfile, unit.source_path, dep_fmt);
+                    const auto hdr_check =
+                        inspect_header_deps(depfile, unit.source_path, dep_fmt, memo_ptr);
                     if (hdr_check.status == HeaderDepStatus::Valid) {
                         inputs.insert(inputs.end(), hdr_check.headers.begin(),
                                       hdr_check.headers.end());
@@ -438,8 +465,12 @@ plan_targets(const std::filesystem::path& project_dir, std::span<const Discovere
 
                     const bool need_compile = unit_flags_changed || built_ptr->flags_changed ||
                                               deps_invalid ||
-                                              !argo::fs::is_up_to_date(unit.obj_path, inputs);
+                                              !memo_ptr->is_up_to_date(unit.obj_path, inputs);
                     if (need_compile) {
+                        if (unit_flags_changed) {
+                            std::error_code rm_ec;
+                            std::filesystem::remove(unit_fp_path, rm_ec);
+                        }
                         if (const auto dep_parent = depfile.parent_path(); !dep_parent.empty()) {
                             if (auto mk = argo::fs::create_directories(dep_parent); !mk) {
                                 return std::unexpected(mk.error());
@@ -462,6 +493,7 @@ plan_targets(const std::filesystem::path& project_dir, std::span<const Discovere
                                 return std::unexpected(r.error());
                             }
                         }
+                        memo_ptr->invalidate(unit.obj_path);
                         if (auto w = argo::fs::write_text_file_atomic(unit_fp_path, target_fp);
                             !w) {
                             return std::unexpected(w.error());
@@ -628,7 +660,9 @@ build_targets_internal(const std::filesystem::path& project_dir,
     }
 
     BuildExecOptions target_exec = exec;
-    target_exec.include_binaries = false;
+    // Issue #18: `argo test` builds crate binaries so integration tests can invoke them via
+    // `ARGO_BIN_EXE_<name>` (Cargo parity); keep `false` for benchmarks.
+    target_exec.include_binaries = (kind == TargetKind::Test);
     target_exec.build_archive_targets = false;
     if (!manifest->dev_dependencies.empty() || !manifest->features.empty() ||
         !exec.feature_selection.requested_features.empty() || exec.feature_selection.all_features ||
@@ -706,9 +740,27 @@ build_targets_internal(const std::filesystem::path& project_dir,
 
     const auto extra_dirs = collect_runtime_extra_dirs(
         toolchain, built->effective_opts, built->profile_dir, built->cdylib_path);
+    std::map<std::string, std::string> base_run_env;
+    if (built->effective_opts.pgo_generate && toolchain.toolchain_id() == "msvc") {
+        base_run_env = toolchain.env_overrides();
+    }
+    for (const auto& [k, v] : exec.env_overrides) {
+        base_run_env.insert_or_assign(k, v);
+    }
     auto run_env = inject_runtime_library_paths(
-        exec.env_overrides, built->effective_opts.link_dirs, extra_dirs,
+        base_run_env, built->effective_opts.link_dirs, extra_dirs,
         toolchain.runtime_lib_env_var());
+    if (kind == TargetKind::Test) {
+        for (const auto& [bin_name, bin_path] : built->binaries) {
+            std::error_code abs_ec;
+            auto abs_bin = std::filesystem::weakly_canonical(bin_path, abs_ec);
+            if (abs_ec) {
+                abs_bin = std::filesystem::absolute(bin_path, abs_ec);
+            }
+            run_env.insert_or_assign("ARGO_BIN_EXE_" + bin_name,
+                                     abs_ec ? bin_path.string() : abs_bin.string());
+        }
+    }
     return BuiltTargets{std::move(*planned), std::move(run_env)};
 }
 
@@ -733,6 +785,14 @@ build_test_targets(const std::filesystem::path& project_dir, argo::toolchain::Bu
 }
 
 std::expected<std::vector<std::filesystem::path>, std::string>
+build_test_targets(const std::filesystem::path& project_dir, argo::toolchain::BuildProfile profile,
+                   std::string_view filter, const argo::toolchain::Toolchain& toolchain,
+                   argo::process::ProcessRunner& runner, std::size_t jobs) {
+    return build_test_targets(project_dir, profile, filter, toolchain, runner, jobs,
+                              BuildExecOptions{});
+}
+
+std::expected<std::vector<std::filesystem::path>, std::string>
 build_bench_targets(const std::filesystem::path& project_dir, argo::toolchain::BuildProfile profile,
                     std::string_view filter, const argo::toolchain::Toolchain& toolchain,
                     argo::process::ProcessRunner& runner, std::size_t jobs,
@@ -748,6 +808,14 @@ build_bench_targets(const std::filesystem::path& project_dir, argo::toolchain::B
         exes.push_back(std::move(pt.exe_path));
     }
     return exes;
+}
+
+std::expected<std::vector<std::filesystem::path>, std::string>
+build_bench_targets(const std::filesystem::path& project_dir, argo::toolchain::BuildProfile profile,
+                    std::string_view filter, const argo::toolchain::Toolchain& toolchain,
+                    argo::process::ProcessRunner& runner, std::size_t jobs) {
+    return build_bench_targets(project_dir, profile, filter, toolchain, runner, jobs,
+                               BuildExecOptions{});
 }
 
 std::expected<TestSummary, std::string>
@@ -859,6 +927,14 @@ bench_project(const std::filesystem::path& project_dir, std::string_view filter,
               const BuildExecOptions& exec) {
     return bench_project(project_dir, filter, bench_args, toolchain, runner, jobs, exec,
                          BenchOptions{});
+}
+
+std::expected<BenchSummary, std::string>
+bench_project(const std::filesystem::path& project_dir, std::string_view filter,
+              std::span<const std::string> bench_args, const argo::toolchain::Toolchain& toolchain,
+              argo::process::ProcessRunner& runner, std::size_t jobs) {
+    return bench_project(project_dir, filter, bench_args, toolchain, runner, jobs,
+                         BuildExecOptions{}, BenchOptions{});
 }
 
 } // namespace argo::build

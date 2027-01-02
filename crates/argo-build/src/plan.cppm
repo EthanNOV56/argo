@@ -4,6 +4,7 @@ import std;
 import argo.fs;
 import argo.graph;
 import argo.manifest;
+import argo.pool;
 import argo.process;
 import argo.scan_deps;
 import argo.scanner;
@@ -121,6 +122,7 @@ struct DualScanContext {
     std::string stdlib_name = {};
     std::map<std::string, std::string> env_overrides = {};
     bool is_msvc_cl = false;
+    std::size_t jobs = 0; // 0 => argo::pool::default_job_count()
 };
 
 // Persistent `(mtime_ns, byte_size) -> ModuleDeps` cache (v2) keyed by
@@ -268,6 +270,47 @@ struct ScannedPackage {
     return mod_name == "std" || mod_name == "std.compat";
 }
 
+[[nodiscard]] std::filesystem::path canonical_identity_for_cache(const std::filesystem::path& p) {
+    std::error_code ec;
+    auto resolved = std::filesystem::weakly_canonical(p, ec);
+    if (!ec) {
+        return resolved;
+    }
+    return p.lexically_normal();
+}
+
+[[nodiscard]] std::string make_scan_cache_key(const std::filesystem::path& file,
+                                              const ScanCache* cache,
+                                              const DualScanContext* dual_ctx) {
+    if (cache != nullptr && cache->defines_fingerprint == "*") {
+        const std::string_view fp =
+            (dual_ctx != nullptr && !dual_ctx->defines_fingerprint.empty())
+                ? std::string_view(dual_ctx->defines_fingerprint)
+                : std::string_view("-");
+        std::string key = canonical_identity_for_cache(file).generic_string();
+        key.push_back('|');
+        key += fp;
+        return key;
+    }
+    return file.string();
+}
+
+void store_scan_cache_entry(ScanCache* cache, const DualScanContext* dual_ctx,
+                            const std::string& key, const std::optional<argo::fs::FileMeta>& meta,
+                            const argo::scanner::ModuleDeps& deps) {
+    if (cache == nullptr || !meta) {
+        return;
+    }
+    if (dual_ctx != nullptr) {
+        cache->scanner_mode = std::string(scanner_mode_str(dual_ctx->mode));
+        if (cache->defines_fingerprint != "*" && !dual_ctx->defines_fingerprint.empty()) {
+            cache->defines_fingerprint = dual_ctx->defines_fingerprint;
+        }
+    }
+    cache->entries.insert_or_assign(key, ScanCacheEntry{meta->mtime_ns, meta->size, deps});
+    cache->dirty = true;
+}
+
 [[nodiscard]] std::expected<ScannedPackage, std::string>
 scan_package_sources(const std::filesystem::path& src_dir,
                      std::span<const std::filesystem::path> files,
@@ -301,14 +344,135 @@ scan_package_sources(const std::filesystem::path& src_dir,
         return scanned;
     }
 
-    for (const auto& file : files) {
-        auto deps = scan_file_cached(file, cache, dual_ctx);
-        if (!deps) {
-            return std::unexpected(deps.error());
+    struct PendingP1689Job {
+        std::size_t file_idx = 0;
+        std::string cache_key = {};
+        std::optional<argo::fs::FileMeta> meta = std::nullopt;
+        std::string source_text = {};
+    };
+
+    std::vector<argo::scanner::ModuleDeps> all_deps(files.size());
+    std::vector<PendingP1689Job> pending_p1689;
+
+    // Pass 1: Serve scan cache hits and pure in-memory fast scans inline (zero subprocesses);
+    // collect only genuine P1689 external-scanner misses for parallel execution.
+    for (std::size_t idx = 0; idx < files.size(); ++idx) {
+        const auto& file = files[idx];
+        const auto key = make_scan_cache_key(file, cache, dual_ctx);
+        const auto meta = (cache != nullptr) ? argo::fs::file_meta(file) : std::nullopt;
+        if (cache != nullptr && meta) {
+            if (const auto it = cache->entries.find(key); it != cache->entries.end() &&
+                                                          it->second.mtime_ns == meta->mtime_ns &&
+                                                          it->second.size == meta->size) {
+                all_deps[idx] = it->second.deps;
+                continue;
+            }
         }
 
+        auto text = argo::fs::read_text_file(file);
+        if (!text) {
+            return std::unexpected(text.error());
+        }
+
+        if (dual_ctx == nullptr || dual_ctx->runner == nullptr ||
+            dual_ctx->mode == argo::scanner::ScannerMode::Fast) {
+            auto deps = argo::scanner::scan_module_deps(*text);
+            store_scan_cache_entry(cache, dual_ctx, key, meta, deps);
+            all_deps[idx] = std::move(deps);
+            continue;
+        }
+
+        if (dual_ctx->mode == argo::scanner::ScannerMode::Auto) {
+            auto fast_deps = argo::scanner::scan_module_deps(*text);
+            if (!fast_deps.has_conditional_import) {
+                store_scan_cache_entry(cache, dual_ctx, key, meta, fast_deps);
+                all_deps[idx] = std::move(fast_deps);
+                continue;
+            }
+        }
+
+        pending_p1689.push_back(PendingP1689Job{
+            .file_idx = idx,
+            .cache_key = key,
+            .meta = meta,
+            .source_text = std::move(*text),
+        });
+    }
+
+    // Pass 2: Execute external P1689 scans concurrently via `argo::pool::run_dag_parallel`,
+    // then merge results and warnings in deterministic file order.
+    if (!pending_p1689.empty()) {
+        std::string resolved_scan_deps = dual_ctx->scan_deps_bin;
+        if (resolved_scan_deps.empty() && !dual_ctx->is_msvc_cl) {
+            if (auto found = argo::scanner::discover_clang_scan_deps(*dual_ctx->runner)) {
+                resolved_scan_deps = std::move(*found);
+            }
+        }
+        const std::size_t scan_jobs =
+            (dual_ctx->jobs > 0) ? dual_ctx->jobs : argo::pool::default_job_count();
+        std::vector<argo::scanner::DualScanResult> p1689_results(pending_p1689.size());
+
+        if (pending_p1689.size() == 1 || scan_jobs <= 1) {
+            for (std::size_t k = 0; k < pending_p1689.size(); ++k) {
+                const auto& job = pending_p1689[k];
+                auto res = argo::scanner::scan_file_dual_engine(
+                    files[job.file_idx], job.source_text, dual_ctx->mode, dual_ctx->compiler,
+                    dual_ctx->extra_compile_flags, resolved_scan_deps, *dual_ctx->runner,
+                    dual_ctx->cxx_standard, dual_ctx->stdlib_name, dual_ctx->env_overrides,
+                    dual_ctx->is_msvc_cl);
+                if (!res) {
+                    return std::unexpected(res.error());
+                }
+                p1689_results[k] = std::move(*res);
+            }
+        } else {
+            std::vector<argo::pool::Task> scan_tasks;
+            scan_tasks.reserve(pending_p1689.size());
+            const PendingP1689Job* jobs_ptr = pending_p1689.data();
+            argo::scanner::DualScanResult* results_ptr = p1689_results.data();
+            for (std::size_t k = 0; k < pending_p1689.size(); ++k) {
+                scan_tasks.push_back(argo::pool::Task{
+                    .id = std::format("scan:{}", k),
+                    .deps = {},
+                    .work = [files, jobs_ptr, results_ptr, dual_ctx, &resolved_scan_deps,
+                             k]() -> std::expected<void, std::string> {
+                        const auto& job = jobs_ptr[k];
+                        auto res = argo::scanner::scan_file_dual_engine(
+                            files[job.file_idx], job.source_text, dual_ctx->mode,
+                            dual_ctx->compiler, dual_ctx->extra_compile_flags,
+                            resolved_scan_deps, *dual_ctx->runner, dual_ctx->cxx_standard,
+                            dual_ctx->stdlib_name, dual_ctx->env_overrides, dual_ctx->is_msvc_cl);
+                        if (!res) {
+                            return std::unexpected(res.error());
+                        }
+                        results_ptr[k] = std::move(*res);
+                        return {};
+                    },
+                });
+            }
+            if (auto r = argo::pool::run_dag_parallel(scan_tasks, scan_jobs); !r) {
+                return std::unexpected(r.error());
+            }
+        }
+
+        for (std::size_t k = 0; k < pending_p1689.size(); ++k) {
+            const auto& job = pending_p1689[k];
+            if (p1689_results[k].warning) {
+                std::println(std::cerr, "Warning: {}", *p1689_results[k].warning);
+            }
+            store_scan_cache_entry(cache, dual_ctx, job.cache_key, job.meta,
+                                   p1689_results[k].deps);
+            all_deps[job.file_idx] = std::move(p1689_results[k].deps);
+        }
+    }
+
+    // Pass 3: Merge scanned module/source declarations in deterministic sorted file order.
+    for (std::size_t idx = 0; idx < files.size(); ++idx) {
+        const auto& file = files[idx];
+        auto& deps = all_deps[idx];
+
         if (!supports_import_std) {
-            for (const auto& imp : deps->imports) {
+            for (const auto& imp : deps.imports) {
                 if (is_std_module_import(imp)) {
                     return std::unexpected(std::format(
                         "package '{}' uses edition \"{}\" (C++{}), which does not include "
@@ -319,45 +483,45 @@ scan_package_sources(const std::filesystem::path& src_dir,
             }
         }
 
-        if (deps->exported_module) {
+        if (deps.exported_module) {
             // Primary module interface (`export module A;`) or interface partition
             // (`export module A:P;`).
-            const std::string& mod_name = *deps->exported_module;
+            const std::string& mod_name = *deps.exported_module;
             if (scanned.modules_by_name.contains(mod_name) || external_mods.contains(mod_name)) {
                 return std::unexpected(std::format("duplicate module '{}'", mod_name));
             }
             const std::string primary =
-                deps->primary_module.empty() ? mod_name : deps->primary_module;
+                deps.primary_module.empty() ? mod_name : deps.primary_module;
             scanned.modules_by_name.emplace(mod_name, ModuleUnit{
                                                           mod_name,
                                                           file,
-                                                          std::move(deps->imports),
-                                                          deps->is_partition,
+                                                          std::move(deps.imports),
+                                                          deps.is_partition,
                                                           /*is_internal_partition=*/false,
                                                           primary,
                                                       });
-        } else if (deps->impl_module && deps->is_partition) {
+        } else if (deps.impl_module && deps.is_partition) {
             // Internal module partition (`module A:P;`): produces a package-private
             // BMI in topological order, never exported to downstream packages.
-            const std::string& mod_name = *deps->impl_module;
+            const std::string& mod_name = *deps.impl_module;
             if (scanned.modules_by_name.contains(mod_name) || external_mods.contains(mod_name)) {
                 return std::unexpected(std::format("duplicate module '{}'", mod_name));
             }
             const std::string primary =
-                deps->primary_module.empty() ? mod_name : deps->primary_module;
+                deps.primary_module.empty() ? mod_name : deps.primary_module;
             scanned.modules_by_name.emplace(mod_name, ModuleUnit{
                                                           mod_name,
                                                           file,
-                                                          std::move(deps->imports),
+                                                          std::move(deps.imports),
                                                           /*is_partition=*/true,
                                                           /*is_internal_partition=*/true,
                                                           primary,
                                                       });
-        } else if (deps->impl_module) {
+        } else if (deps.impl_module) {
             // Module implementation unit (`module A;`): compiles to `.o` only
             // (no BMI), implicitly importing its primary module `A`.
-            const std::string primary = *deps->impl_module;
-            auto imports = std::move(deps->imports);
+            const std::string primary = *deps.impl_module;
+            auto imports = std::move(deps.imports);
             if (std::ranges::find(imports, primary) == imports.end()) {
                 imports.insert(imports.begin(), primary);
             }
@@ -368,7 +532,7 @@ scan_package_sources(const std::filesystem::path& src_dir,
             } else if (file.parent_path() == bin_dir && is_cpp_source_ext(file)) {
                 scanned.extra_bins.push_back(BinaryTarget{file.stem().string(), file});
             }
-            scanned.sources.push_back(SourceUnit{file, std::move(deps->imports), std::nullopt});
+            scanned.sources.push_back(SourceUnit{file, std::move(deps.imports), std::nullopt});
         }
     }
     return scanned;
@@ -790,7 +954,7 @@ void save_scan_cache(const std::filesystem::path& cache_path, const ScanCache& c
 std::expected<argo::scanner::ModuleDeps, std::string>
 scan_file_cached(const std::filesystem::path& file, ScanCache* cache,
                  const DualScanContext* dual_ctx) {
-    const auto key = file.string();
+    const auto key = make_scan_cache_key(file, cache, dual_ctx);
     const auto meta = (cache != nullptr) ? argo::fs::file_meta(file) : std::nullopt;
     if (cache != nullptr && meta) {
         if (const auto it = cache->entries.find(key); it != cache->entries.end() &&
@@ -822,16 +986,7 @@ scan_file_cached(const std::filesystem::path& file, ScanCache* cache,
         deps = argo::scanner::scan_module_deps(*text);
     }
 
-    if (cache != nullptr && meta) {
-        if (dual_ctx != nullptr) {
-            cache->scanner_mode = std::string(scanner_mode_str(dual_ctx->mode));
-            if (!dual_ctx->defines_fingerprint.empty()) {
-                cache->defines_fingerprint = dual_ctx->defines_fingerprint;
-            }
-        }
-        cache->entries.insert_or_assign(key, ScanCacheEntry{meta->mtime_ns, meta->size, deps});
-        cache->dirty = true;
-    }
+    store_scan_cache_entry(cache, dual_ctx, key, meta, deps);
     return deps;
 }
 

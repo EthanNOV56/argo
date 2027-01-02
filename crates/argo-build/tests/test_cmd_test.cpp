@@ -67,24 +67,59 @@ int main() {
                        "error mentions unknown module name");
         }
 
-        // Decoupled lib-only build: `test_project` on a Bin package skips compiling `src/main.cpp`
-        // and skips linking the main binary!
-        const auto skip_main_proj = tmp->path() / "skip_main_app";
-        ctx.expect(write_minimal_project(skip_main_proj, "skip_main_app", false).has_value(),
-                   "scaffold skip_main_app");
-        FakeProcessRunner skip_fake;
-        const auto skip_res =
-            argo::build::test_project(skip_main_proj, BuildProfile::Debug, "", fake_tc, skip_fake);
-        ctx.expect(skip_res.has_value(), "test_project skips main.cpp on Bin package");
-        bool saw_main_cpp = false;
-        for (const auto& cmd : skip_fake.recorded) {
+        // Issue #18: `test_project` builds crate binaries and injects `ARGO_BIN_EXE_<name>`
+        // into test execution env, whereas `bench_project` skips `src/main.cpp`.
+        const auto bin_test_proj = tmp->path() / "bin_test_app";
+        ctx.expect(write_minimal_project(bin_test_proj, "bin_test_app", false).has_value(),
+                   "scaffold bin_test_app");
+        ctx.expect(argo::fs::create_directories(bin_test_proj / "tests").has_value(),
+                   "create bin_test_app/tests");
+        ctx.expect(argo::fs::write_text_file(bin_test_proj / "tests" / "cli_smoke.cpp",
+                                             "int main() { return 0; }\n")
+                       .has_value(),
+                   "write tests/cli_smoke.cpp");
+        ctx.expect(argo::fs::create_directories(bin_test_proj / "benches").has_value(),
+                   "create bin_test_app/benches");
+        ctx.expect(argo::fs::write_text_file(bin_test_proj / "benches" / "b_smoke.cpp",
+                                             "int main() { return 0; }\n")
+                       .has_value(),
+                   "write benches/b_smoke.cpp");
+        FakeProcessRunner bin_test_fake;
+        const auto bt_res =
+            argo::build::test_project(bin_test_proj, BuildProfile::Debug, "", fake_tc, bin_test_fake);
+        ctx.expect(bt_res.has_value(), "test_project builds binary on Bin package (#18)");
+        bool saw_main_in_test = false;
+        bool saw_argo_bin_exe = false;
+        for (const auto& cmd : bin_test_fake.recorded) {
             for (const auto& arg : cmd.args) {
                 if (arg.ends_with("main.cpp")) {
-                    saw_main_cpp = true;
+                    saw_main_in_test = true;
+                }
+            }
+            if (const auto it = cmd.env_overrides.find("ARGO_BIN_EXE_bin_test_app");
+                it != cmd.env_overrides.end()) {
+                saw_argo_bin_exe =
+                    !it->second.empty() && std::filesystem::path(it->second).is_absolute();
+            }
+        }
+        ctx.expect(saw_main_in_test, "test_project compiles src/main.cpp to build crate binary (#18)");
+        ctx.expect(saw_argo_bin_exe,
+                   "test_project injects absolute ARGO_BIN_EXE_<name> into test env (#18)");
+
+        FakeProcessRunner bench_skip_fake;
+        const std::vector<std::string> no_bench_args;
+        const auto bskip_res = argo::build::bench_project(bin_test_proj, "", no_bench_args,
+                                                          fake_tc, bench_skip_fake);
+        ctx.expect(bskip_res.has_value(), "bench_project succeeds on Bin package");
+        bool saw_main_in_bench = false;
+        for (const auto& cmd : bench_skip_fake.recorded) {
+            for (const auto& arg : cmd.args) {
+                if (arg.ends_with("main.cpp")) {
+                    saw_main_in_bench = true;
                 }
             }
         }
-        ctx.expect(!saw_main_cpp, "test_project never compiles src/main.cpp");
+        ctx.expect(!saw_main_in_bench, "bench_project skips src/main.cpp (#18)");
 
         // Issue #7.2: bench_project forwards cpu_affinity and repeats execution `bopts.repeat` times
         const auto bench_mock_proj = tmp->path() / "bench_mock_app";
@@ -749,6 +784,60 @@ int main() {
                     ctx.expect(cc_sum.has_value() && cc_sum->passed == 1 && cc_sum->failed == 0,
                                cc_sum ? "tests/smoke_cc.cc auto-discovered & passed cleanly"
                                       : ("tests/smoke_cc.cc failed: " + cc_sum.error()));
+                }
+
+                // Issue #18 E2E: `argo test` on a clean binary crate builds the crate binary
+                // and injects `ARGO_BIN_EXE_demo-app` so `tests/test_cli.cpp` can execute it!
+                {
+                    const auto demo_app = tmp->path() / "demo-app";
+                    ctx.expect(argo::fs::create_directories(demo_app / "src").has_value(),
+                               "mkdir demo-app/src");
+                    ctx.expect(argo::fs::create_directories(demo_app / "tests").has_value(),
+                               "mkdir demo-app/tests");
+                    ctx.expect(argo::fs::write_text_file(
+                                   demo_app / "Argo.toml",
+                                   "[package]\n"
+                                   "name = \"demo-app\"\n"
+                                   "version = \"0.1.0\"\n"
+                                   "edition = \"23\"\n")
+                                   .has_value(),
+                               "write demo-app Argo.toml");
+                    ctx.expect(argo::fs::write_text_file(
+                                   demo_app / "src" / "main.cpp",
+                                   "import std;\n"
+                                   "int main(int argc, char** argv) {\n"
+                                   "    if (argc >= 2 && std::string_view(argv[1]) == \"--ok\") {\n"
+                                   "        return 0;\n"
+                                   "    }\n"
+                                   "    return 7;\n"
+                                   "}\n")
+                                   .has_value(),
+                               "write demo-app/src/main.cpp");
+                    ctx.expect(argo::fs::write_text_file(
+                                   demo_app / "tests" / "test_cli.cpp",
+                                   "#include <cstdlib>\n"
+                                   "import std;\n"
+                                   "int main() {\n"
+                                   "    const char* exe = std::getenv(\"ARGO_BIN_EXE_demo-app\");\n"
+                                   "    if (exe == nullptr || exe[0] == '\\0') { return 10; }\n"
+                                   "    std::filesystem::path p(exe);\n"
+                                   "    if (!p.is_absolute() || !std::filesystem::is_regular_file(p)) {\n"
+                                   "        return 11;\n"
+                                   "    }\n"
+                                   "    const std::string cmd = \"\\\"\" + p.string() + \"\\\" --ok\";\n"
+                                   "    const int rc = std::system(cmd.c_str());\n"
+                                   "    return rc == 0 ? 0 : 12;\n"
+                                   "}\n")
+                                   .has_value(),
+                               "write demo-app/tests/test_cli.cpp");
+
+                    argo::process::NativeProcessRunner cli_runner;
+                    const auto cli_sum = argo::build::test_project(
+                        demo_app, BuildProfile::Debug, "", real_tc, cli_runner, 2);
+                    ctx.expect(cli_sum.has_value() && cli_sum->passed == 1 && cli_sum->failed == 0,
+                               cli_sum ? "Issue #18 E2E: demo-app built and executed via "
+                                         "ARGO_BIN_EXE_demo-app"
+                                       : ("Issue #18 E2E failed: " + cli_sum.error()));
                 }
             }
         }

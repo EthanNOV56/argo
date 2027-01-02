@@ -803,6 +803,55 @@ struct Dispatcher {
         std::size_t total_tests_built = 0;
         std::size_t total_benches_built = 0;
 
+        const bool use_unified_ws_build =
+            members->size() > 1 && (want_primary || want_examples);
+        if (use_unified_ws_build) {
+            std::vector<std::filesystem::path> member_dirs;
+            member_dirs.reserve(members->size());
+            for (const auto* member : *members) {
+                member_dirs.push_back(member->root_dir);
+                reporter.status("Compiling", std::format("{} v{} ({})", member->name,
+                                                         member->manifest.package.version,
+                                                         member->root_dir.string()));
+            }
+            auto primary_exec = make_exec_options(*ws, *cfg, tc_name);
+            primary_exec.emit_timings = cmd.timings;
+            if (shared_timings) {
+                primary_exec.external_timings_sink = &*shared_timings;
+            }
+            primary_exec.sync_compdb = false;
+            primary_exec.include_binaries = want_primary;
+            primary_exec.build_examples = want_examples;
+            primary_exec.example_filter = cmd.example_filter.value_or("");
+
+            const auto ws_built = argo::build::build_workspace_members(
+                member_dirs, cmd.profile, **tc, runner, jobs, primary_exec);
+            if (!ws_built) {
+                return std::unexpected(ws_built.error());
+            }
+            bool found_requested_bin = !cmd.bin.has_value();
+            for (const auto& mres : ws_built->members) {
+                if (cmd.bin && mres.output.binaries.contains(*cmd.bin)) {
+                    found_requested_bin = true;
+                }
+                if (mres.output.staticlib_path && mres.output.staticlib_rebuilt) {
+                    reporter.status("Archiving", mres.output.staticlib_path->string());
+                }
+                if (mres.output.cdylib_path && mres.output.cdylib_rebuilt) {
+                    reporter.status("Linking", mres.output.cdylib_path->string());
+                }
+            }
+            if (!found_requested_bin) {
+                return std::unexpected(std::format("no binary target named '{}'", *cmd.bin));
+            }
+            total_cas_hits += ws_built->cas_hits;
+            total_cas_misses += ws_built->cas_misses;
+            if (ws_built->cas_hits > 0 || ws_built->cas_misses > 0) {
+                reporter.status("CAS", std::format("{} hit(s), {} miss(es)", ws_built->cas_hits,
+                                                   ws_built->cas_misses));
+            }
+        }
+
         for (const auto* member : *members) {
             auto exec = make_exec_options(*ws, *cfg, tc_name);
             exec.emit_timings = cmd.timings;
@@ -812,7 +861,7 @@ struct Dispatcher {
             }
             exec.sync_compdb = !ws->is_workspace;
 
-            bool announced_member = false;
+            bool announced_member = use_unified_ws_build;
             auto announce_member = [&]() {
                 if (!announced_member) {
                     reporter.status("Compiling", std::format("{} v{} ({})", member->name,
@@ -822,7 +871,7 @@ struct Dispatcher {
                 }
             };
 
-            if (want_primary || want_examples) {
+            if (!use_unified_ws_build && (want_primary || want_examples)) {
                 auto primary_exec = exec;
                 primary_exec.include_binaries = want_primary;
                 primary_exec.build_examples = want_examples;
@@ -1376,8 +1425,8 @@ struct Dispatcher {
                     "module-aware static analysis");
                 emitted_msvc_module_warn = true;
             }
-            const auto compdb_dir = (ws->is_workspace ? ws->root_dir : member->root_dir) /
-                                    "target" / argo::build::profile_dir_name(cmd.profile);
+            const auto compdb_dir =
+                argo::build::compute_profile_dir(member->root_dir, cmd.profile, exec, tc_name);
             const auto compdb_file = compdb_dir / "compile_commands.json";
             if (auto r = argo::build::generate_compdb(member->root_dir, cmd.profile, compdb_file,
                                                       **tc, runner, jobs, exec);
@@ -2421,8 +2470,8 @@ struct Dispatcher {
         const auto exec = make_exec_options(*ws, *cfg, tc_name);
 
         for (const auto* member : *members) {
-            const auto compdb_dir =
-                (ws->is_workspace ? ws->root_dir : member->root_dir) / "target" / "debug";
+            const auto compdb_dir = argo::build::compute_profile_dir(
+                member->root_dir, argo::toolchain::BuildProfile::Debug, exec, tc_name);
             const auto compdb_file = compdb_dir / "compile_commands.json";
             if (auto r = argo::build::generate_compdb(member->root_dir,
                                                       argo::toolchain::BuildProfile::Debug,

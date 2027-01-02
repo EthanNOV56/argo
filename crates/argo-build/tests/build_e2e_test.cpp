@@ -9,11 +9,14 @@ import argo.fs;
 import argo.process;
 import argo.process.native;
 import argo.toolchain;
+import argo.toolchain.clang_cl;
+import argo.toolchain.msvc;
 import argo.toolchain.test_support;
 import argo.toolchain.vs_env;
 
 using argo::test::discover_test_toolchain;
 using argo::test::FakeProcessRunner;
+using argo::test::RecordingNativeRunner;
 using argo::test::write_minimal_project;
 
 int main() {
@@ -147,10 +150,10 @@ int main() {
                     after_cutoff_noop.recorded.size(), std::size_t{0},
                     "post-Early-Cutoff no-op runs 0 commands (restat stamp prevents loop)");
 
-                const auto scan_cache_exists = argo::fs::exists(
-                    multi / "target" / "debug" / "deps" / "multi_mod_app" / ".scan_cache");
+                const auto scan_cache_exists =
+                    argo::fs::exists(multi / "target" / "debug" / "deps" / ".scan_cache");
                 ctx.expect(scan_cache_exists.has_value() && *scan_cache_exists,
-                           "persistent .scan_cache written to target/debug/deps/<pkg>/");
+                           "persistent workspace .scan_cache written to target/debug/deps/");
             }
 
             // Touching src/main.cpp only compiles main.cpp + links (2 commands, skips std & .cppm!)
@@ -1005,6 +1008,295 @@ int main() {
                                "i16 rpath=false binary fails under clean PATH (DLL missing)");
                 }
             }
+
+            // 10. Issue #17 regression: failed partial rebuild after flag change MUST invalidate
+            //     stale `.fingerprint` so reverting flags recompiles ALL units cleanly (no LNK1107!)
+            {
+                const auto foo_dir = tmp->path() / "issue17_foo";
+                ctx.expect(argo::fs::create_directories(foo_dir / "src").has_value(),
+                           "i17 mkdir foo/src");
+                ctx.expect(argo::fs::write_text_file(
+                               foo_dir / "Argo.toml",
+                               "[package]\nname = \"foo\"\nversion = \"0.1.0\"\nedition = \"17\"\n")
+                               .has_value(),
+                           "i17 write Argo.toml (flags A)");
+                ctx.expect(argo::fs::write_text_file(
+                               foo_dir / "src" / "a.cpp",
+                               "#ifdef FLAG_B\nint foo_val() { return 999; }\n"
+                               "#else\nint foo_val() { return 42; }\n#endif\n")
+                               .has_value(),
+                           "i17 write src/a.cpp");
+                ctx.expect(argo::fs::write_text_file(
+                               foo_dir / "src" / "main.cpp",
+                               "int foo_val();\nint main() { return foo_val() == 42 ? 0 : 1; }\n")
+                               .has_value(),
+                           "i17 write src/main.cpp");
+
+                // Build 1 (flags A): succeeds & runs cleanly (exits 0)
+                const std::vector<std::string> no_args;
+                const auto run1 = argo::build::run_project(
+                    foo_dir, BuildProfile::Debug, no_args, real_tc, real_runner, 1);
+                ctx.expect(run1.has_value() && *run1 == 0,
+                           "i17 build 1 (flags A) compiles & exits 0");
+
+                const auto fp_file =
+                    argo::build::compute_profile_dir(foo_dir, BuildProfile::Debug,
+                                                     argo::build::BuildExecOptions{},
+                                                     real_tc.toolchain_id()) /
+                    "deps" / "foo" / ".fingerprint";
+                ctx.expect(argo::fs::exists(fp_file).value_or(false),
+                           "i17 .fingerprint exists after successful build 1");
+
+                // Build 2 (flags B + compile error in main.cpp): `a.cpp` compiles FIRST (-j 1,
+                // sorted order `a.cpp` before `main.cpp`) overwriting `a.obj` with FLAG_B (and /GL
+                // on MSVC!), then `main.cpp` fails!
+                const std::string flag_b =
+                    real_tc.uses_msvc_flags() ? "\"/DFLAG_B=1\", \"/GL\"" : "\"-DFLAG_B=1\"";
+                ctx.expect(argo::fs::write_text_file(
+                               foo_dir / "Argo.toml",
+                               std::format("[package]\nname = \"foo\"\nversion = \"0.1.0\"\n"
+                                           "edition = \"17\"\n\n[build]\nflags = [{}]\n",
+                                           flag_b))
+                               .has_value(),
+                           "i17 update Argo.toml (flags B)");
+                ctx.expect(argo::fs::write_text_file(
+                               foo_dir / "src" / "main.cpp",
+                               "int foo_val();\nint main() { return BROKEN_SYM; }\n")
+                               .has_value(),
+                           "i17 break src/main.cpp");
+
+                const auto build2 = argo::build::build_project(
+                    foo_dir, BuildProfile::Debug, real_tc, real_runner, /*jobs=*/1);
+                ctx.expect(!build2.has_value(),
+                           "i17 build 2 fails on broken main.cpp after compiling a.cpp");
+                ctx.expect(!argo::fs::exists(fp_file).value_or(true),
+                           "i17 stale .fingerprint removed before partial rebuild (#17)");
+
+                // Build 3: revert flags back to A and fix main.cpp -> MUST recompile `a.cpp`
+                // cleanly (no stale FLAG_B / `/GL` LNK1107 mixed object!) and exit 0!
+                ctx.expect(argo::fs::write_text_file(
+                               foo_dir / "Argo.toml",
+                               "[package]\nname = \"foo\"\nversion = \"0.1.0\"\nedition = \"17\"\n")
+                               .has_value(),
+                           "i17 revert Argo.toml (flags A)");
+                ctx.expect(argo::fs::write_text_file(
+                               foo_dir / "src" / "main.cpp",
+                               "int foo_val();\nint main() { return foo_val() == 42 ? 0 : 1; }\n")
+                               .has_value(),
+                           "i17 fix src/main.cpp");
+
+                const auto run3 = argo::build::run_project(
+                    foo_dir, BuildProfile::Debug, no_args, real_tc, real_runner, 2);
+                ctx.expect(run3.has_value() && *run3 == 0,
+                           run3 ? "i17 build 3 cleanly recompiled a.cpp (foo_val()==42, zero LNK1107)"
+                                : ("i17 build 3 failed: " + run3.error()));
+            }
+
+            // 11. Issue #22 E2E: unified `build_workspace_members` compiles & archives shared
+            //     upstream crate ONCE and repeat build runs 0 compile/link/archive commands!
+            {
+                const auto uws = tmp->path() / "issue22_ws";
+                const auto core_d = uws / "crates" / "c22-core";
+                const auto app1_d = uws / "crates" / "c22-app1";
+                const auto app2_d = uws / "crates" / "c22-app2";
+                ctx.expect(argo::fs::create_directories(core_d / "src").has_value(), "i22 core");
+                ctx.expect(argo::fs::create_directories(app1_d / "src").has_value(), "i22 app1");
+                ctx.expect(argo::fs::create_directories(app2_d / "src").has_value(), "i22 app2");
+                ctx.expect(argo::fs::write_text_file(
+                               uws / "Argo.toml",
+                               "[workspace]\nmembers = [\"crates/c22-core\", \"crates/c22-app1\", "
+                               "\"crates/c22-app2\"]\n")
+                               .has_value(),
+                           "i22 ws Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               core_d / "Argo.toml",
+                               "[package]\nname = \"c22-core\"\nversion = \"0.1.0\"\n"
+                               "edition = \"23\"\n")
+                               .has_value(),
+                           "i22 core Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               core_d / "src" / "lib.cppm",
+                               "export module c22.core;\n"
+                               "export int c22_base() { return 21; }\n")
+                               .has_value(),
+                           "i22 core lib.cppm");
+                ctx.expect(argo::fs::write_text_file(
+                               app1_d / "Argo.toml",
+                               "[package]\nname = \"c22-app1\"\nversion = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n[dependencies]\n"
+                               "c22-core = { path = \"../c22-core\" }\n")
+                               .has_value(),
+                           "i22 app1 Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               app1_d / "src" / "main.cpp",
+                               "import c22.core;\n"
+                               "int main() { return c22_base() * 2 == 42 ? 0 : 1; }\n")
+                               .has_value(),
+                           "i22 app1 main.cpp");
+                ctx.expect(argo::fs::write_text_file(
+                               app2_d / "Argo.toml",
+                               "[package]\nname = \"c22-app2\"\nversion = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n[dependencies]\n"
+                               "c22-core = { path = \"../c22-core\" }\n")
+                               .has_value(),
+                           "i22 app2 Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               app2_d / "src" / "main.cpp",
+                               "import c22.core;\n"
+                               "int main() { return c22_base() + 21 == 42 ? 0 : 1; }\n")
+                               .has_value(),
+                           "i22 app2 main.cpp");
+
+                argo::build::BuildExecOptions wexec;
+                wexec.target_root_override = uws / "target";
+                wexec.lockfile_dir = uws;
+                wexec.write_lockfile = false;
+                const std::array<std::filesystem::path, 3> all_m{core_d, app1_d, app2_d};
+                RecordingNativeRunner r1;
+                const auto wb1 = argo::build::build_workspace_members(
+                    all_m, BuildProfile::Debug, real_tc, r1, 4, wexec);
+                ctx.expect(wb1.has_value() && wb1->members.size() == 3,
+                           wb1 ? "i22 unified build_workspace_members succeeded for 3 members"
+                               : ("i22 unified build failed: " + wb1.error()));
+                if (wb1 && wb1->members.size() == 3) {
+                    const auto core_lib_name = real_tc.static_lib_filename("c22-core");
+                    std::size_t core_ar_calls = 0;
+                    for (const auto& cmd : r1.recorded) {
+                        for (const auto& a : cmd.args) {
+                            if (a.contains(core_lib_name)) {
+                                const auto tool =
+                                    std::filesystem::path(cmd.args[0]).filename().string();
+                                if (tool.contains("lib") || tool.contains("ar")) {
+                                    ++core_ar_calls;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ctx.expect_eq(core_ar_calls, std::size_t{1},
+                                  "i22 c22-core archived AT MOST ONCE across 3-crate workspace");
+
+                    for (std::size_t idx : {std::size_t{1}, std::size_t{2}}) {
+                        ctx.expect(wb1->members[idx].output.executable.has_value(),
+                                   "i22 member exe produced");
+                        if (wb1->members[idx].output.executable) {
+                            argo::process::CommandSpec run_s;
+                            run_s.args = {wb1->members[idx].output.executable->string()};
+                            run_s.capture_output = true;
+                            const auto rr = real_runner.run(run_s);
+                            ctx.expect(rr.has_value() && rr->exit_code == 0,
+                                       "i22 built workspace binary exits 0");
+                        }
+                    }
+
+                    // Immediate repeat build must invoke 0 commands!
+                    FakeProcessRunner noop_ws;
+                    const auto wb2 = argo::build::build_workspace_members(
+                        all_m, BuildProfile::Debug, real_tc, noop_ws, 4, wexec);
+                    ctx.expect(wb2.has_value(), "i22 repeat build_workspace_members succeeds");
+                    ctx.expect_eq(noop_ws.recorded.size(), std::size_t{0},
+                                  "i22 repeat build_workspace_members invokes 0 commands");
+                }
+            }
+
+#ifdef _WIN32
+            // 12. Issue #23 E2E: MSVC (`target/debug`) and clang-cl (`target/clang-cl/debug`)
+            //     coexist in the same project without invalidating each other!
+            if (auto msvc_cfg = argo::toolchain::discover_msvc_config(real_runner); msvc_cfg) {
+                if (auto ccl_cfg = argo::toolchain::discover_clang_cl_config(real_runner);
+                    ccl_cfg) {
+                    const argo::toolchain::MsvcToolchain msvc_tc(*msvc_cfg);
+                    const argo::toolchain::ClangClToolchain ccl_tc(*ccl_cfg);
+
+                    const auto co_dir = tmp->path() / "issue23_coexist";
+                    ctx.expect(argo::fs::create_directories(co_dir / "src").has_value(),
+                               "i23 mkdir coexist");
+                    ctx.expect(argo::fs::write_text_file(
+                                   co_dir / "Argo.toml",
+                                   "[package]\nname = \"coexist\"\nversion = \"0.1.0\"\n"
+                                   "edition = \"17\"\n")
+                                   .has_value(),
+                               "i23 write Argo.toml");
+                    ctx.expect(argo::fs::write_text_file(co_dir / "src" / "main.cpp",
+                                                         "int main() { return 0; }\n")
+                                   .has_value(),
+                               "i23 write main.cpp");
+
+                    const auto b_msvc = argo::build::build_project(
+                        co_dir, BuildProfile::Debug, msvc_tc, real_runner, 2);
+                    const auto b_ccl = argo::build::build_project(
+                        co_dir, BuildProfile::Debug, ccl_tc, real_runner, 2);
+                    ctx.expect(b_msvc.has_value() && b_ccl.has_value(),
+                               "i23 both MSVC and clang-cl builds succeed in same project");
+                    if (b_msvc && b_ccl) {
+                        ctx.expect_eq(b_msvc->profile_dir.string(),
+                                      (co_dir / "target" / "debug").string(),
+                                      "i23 MSVC uses target/debug");
+                        ctx.expect_eq(b_ccl->profile_dir.string(),
+                                      (co_dir / "target" / "clang-cl" / "debug").string(),
+                                      "i23 clang-cl isolates into target/clang-cl/debug");
+
+                        FakeProcessRunner msvc_noop;
+                        const auto m_rep = argo::build::build_project(
+                            co_dir, BuildProfile::Debug, msvc_tc, msvc_noop, 2);
+                        ctx.expect(m_rep.has_value() && msvc_noop.recorded.empty(),
+                                   "i23 MSVC build NOT invalidated by clang-cl (0 cmds)");
+
+                        FakeProcessRunner ccl_noop;
+                        const auto c_rep = argo::build::build_project(
+                            co_dir, BuildProfile::Debug, ccl_tc, ccl_noop, 2);
+                        ctx.expect(c_rep.has_value() && ccl_noop.recorded.empty(),
+                                   "i23 clang-cl build NOT invalidated by MSVC (0 cmds)");
+                    }
+                }
+            }
+
+            // 13. Issue #25 E2E: Native MSVC PGO generate -> run -> merge -> use -> run!
+            if (auto msvc_cfg = argo::toolchain::discover_msvc_config(real_runner); msvc_cfg) {
+                const argo::toolchain::MsvcToolchain msvc_tc(*msvc_cfg);
+                const auto pgo_dir = tmp->path() / "issue25_msvc_pgo";
+                ctx.expect(argo::fs::create_directories(pgo_dir / "src").has_value(),
+                           "i25 mkdir pgo/src");
+                ctx.expect(argo::fs::write_text_file(
+                               pgo_dir / "Argo.toml",
+                               "[package]\nname = \"pgo-msvc-app\"\nversion = \"0.1.0\"\n"
+                               "edition = \"17\"\n")
+                               .has_value(),
+                           "i25 write Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               pgo_dir / "src" / "main.cpp",
+                               "int hot_work(int n) {\n"
+                               "    int acc = 0;\n"
+                               "    for (int i = 0; i < n; ++i) { acc += (i & 7); }\n"
+                               "    return acc;\n"
+                               "}\n"
+                               "int main() { return hot_work(1000) > 0 ? 0 : 1; }\n")
+                               .has_value(),
+                           "i25 write main.cpp");
+
+                argo::build::BuildExecOptions gen_exec;
+                gen_exec.pgo_generate = true;
+                gen_exec.toolchain_name = "msvc";
+                const std::vector<std::string> no_args;
+                const auto gen_rc = argo::build::run_project(
+                    pgo_dir, BuildProfile::Release, no_args, msvc_tc, real_runner, 2, "",
+                    gen_exec);
+                ctx.expect(gen_rc.has_value() && *gen_rc == 0,
+                           gen_rc ? "i25 MSVC PGO generate + run_project exited 0 (pgort140.dll ok)"
+                                  : ("i25 MSVC PGO generate/run failed: " + gen_rc.error()));
+
+                const auto rel_dir = pgo_dir / "target" / "release";
+                argo::build::BuildExecOptions use_exec;
+                use_exec.pgo_use = rel_dir;
+                use_exec.toolchain_name = "msvc";
+                const auto use_rc = argo::build::run_project(
+                    pgo_dir, BuildProfile::Release, no_args, msvc_tc, real_runner, 2, "",
+                    use_exec);
+                ctx.expect(use_rc.has_value() && *use_rc == 0,
+                           use_rc ? "i25 MSVC PGO use + run_project succeeded & exited 0"
+                                  : ("i25 MSVC PGO use/run failed: " + use_rc.error()));
+            }
+#endif
         }
     }
 
