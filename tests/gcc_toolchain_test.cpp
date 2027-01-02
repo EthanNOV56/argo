@@ -76,6 +76,16 @@ class FakeProcessRunner final : public argo::process::ProcessRunner {
                                [prefix](const std::string& a) { return a.starts_with(prefix); });
 }
 
+[[nodiscard]] bool has_arg_pair(const std::vector<std::string>& args, std::string_view first,
+                                std::string_view second) {
+    for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == first && args[i + 1] == second) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 int main() {
@@ -632,6 +642,104 @@ int main() {
                        "GCC link error includes -lpthread");
             ctx.expect(fail_res.error().find("-l:thostmduserapi_se.so") != std::string::npos,
                        "GCC link error includes -l:thostmduserapi_se.so");
+        }
+    }
+
+    // 8. Issue #9: GCC std_fingerprint & ensure_std_module include PCM/GCM-compat flags
+    {
+        const auto base_std_fp = tc.std_fingerprint(release_opts);
+        const std::array<std::string_view, 8> gcm_flags = {
+            "-fno-math-errno",
+            "-ffast-math",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-march=native",
+            "-mavx2",
+            "-D_GLIBCXX_DEBUG",
+            "-D_GLIBCXX_ASSERTIONS",
+        };
+        for (const auto flag : gcm_flags) {
+            auto opts = release_opts;
+            opts.flags = {std::string(flag)};
+            ctx.expect(tc.std_fingerprint(opts) != base_std_fp,
+                       std::format("GCC std_fingerprint invalidates on {}", flag));
+        }
+
+        auto gcm_opts = release_opts;
+        gcm_opts.flags = {"-Wall", "-march=native", "-fno-math-errno", "-fno-exceptions",
+                          "-D_GLIBCXX_ASSERTIONS"};
+        FakeProcessRunner gcm_fake;
+        gcm_fake.create_fake_gcm_and_obj = true;
+        gcm_fake.fake_gcm_bytes = "FAKE_GCM_COMPAT";
+        const auto gcm_std_dir = tmp->path() / "gcc_std_compat";
+        ctx.expect(tc.ensure_std_module(gcm_std_dir, gcm_opts, gcm_fake).has_value(),
+                   "GCC ensure_std_module succeeds with GCM-compat flags");
+        ctx.expect_eq(gcm_fake.recorded.size(), std::size_t{1},
+                      "GCC ensure_std_module runs 1 command");
+        if (gcm_fake.recorded.size() == 1) {
+            const auto& cmd = gcm_fake.recorded[0].args;
+            ctx.expect(has_arg(cmd, "-march=native"),
+                       "GCC ensure_std_module passes -march=native");
+            ctx.expect(has_arg(cmd, "-fno-math-errno"),
+                       "GCC ensure_std_module passes -fno-math-errno");
+            ctx.expect(has_arg(cmd, "-fno-exceptions"),
+                       "GCC ensure_std_module passes -fno-exceptions");
+            ctx.expect(has_arg(cmd, "-D_GLIBCXX_ASSERTIONS"),
+                       "GCC ensure_std_module passes -D_GLIBCXX_ASSERTIONS");
+            ctx.expect(!has_arg(cmd, "-Wall"),
+                       "GCC ensure_std_module omits non-GCM warning flags like -Wall");
+        }
+    }
+
+    // 9. Issue #10.3: GCC CompileOptions::system_include_dirs -> `-isystem <dir>` + fingerprint
+    {
+        auto sys_opts = debug_opts;
+        sys_opts.system_include_dirs = {"/third_party/include", "", "/opt/sdk/inc"};
+
+        auto reg_opts = debug_opts;
+        reg_opts.include_dirs = {"/third_party/include", "/opt/sdk/inc"};
+
+        ctx.expect(tc.fingerprint(sys_opts) != tc.fingerprint(debug_opts),
+                   "GCC fingerprint invalidates on system_include_dirs");
+        ctx.expect(tc.fingerprint(sys_opts) != tc.fingerprint(reg_opts),
+                   "GCC fingerprint distinguishes system_include_dirs from include_dirs");
+        ctx.expect_eq(tc.std_fingerprint(sys_opts), tc.std_fingerprint(debug_opts),
+                      "GCC std_fingerprint ignores system_include_dirs");
+
+        const std::array<ModuleMapping, 1> deps{
+            ModuleMapping{"std", tmp->path() / "std_cache" / "std.gcm"},
+        };
+        const auto src_args =
+            tc.source_compile_args("src/main.cpp", "obj/main.o", deps, sys_opts);
+        const auto mod_args = tc.module_compile_args("src/a.cppm", "pcm/a.gcm", deps, sys_opts);
+        const auto c_args = tc.c_source_compile_args("src/c.c", "obj/c.o", sys_opts);
+
+        ctx.expect(has_arg_pair(src_args, "-isystem", "/third_party/include") &&
+                       has_arg_pair(src_args, "-isystem", "/opt/sdk/inc"),
+                   "GCC source_compile_args emits -isystem <dir>");
+        ctx.expect(!has_arg_pair(src_args, "-isystem", ""),
+                   "GCC source_compile_args skips empty system_include_dirs entries");
+        ctx.expect(has_arg_pair(mod_args, "-isystem", "/third_party/include") &&
+                       has_arg_pair(mod_args, "-isystem", "/opt/sdk/inc"),
+                   "GCC module_compile_args emits -isystem <dir>");
+        ctx.expect(has_arg_pair(c_args, "-isystem", "/third_party/include") &&
+                       has_arg_pair(c_args, "-isystem", "/opt/sdk/inc"),
+                   "GCC c_source_compile_args emits -isystem <dir>");
+
+        FakeProcessRunner sys_fake;
+        const auto b_gcm = tmp->path() / "sys_pcm" / "b.gcm";
+        const auto b_obj = tmp->path() / "sys_obj" / "b.o";
+        ctx.expect(
+            tc.build_module_combined("src/b.cppm", b_gcm, b_obj, deps, sys_opts, sys_fake)
+                .has_value(),
+            "GCC build_module_combined with system_include_dirs succeeds");
+        ctx.expect(tc.check_source("src/main.cpp", deps, sys_opts, sys_fake).has_value(),
+                   "GCC check_source with system_include_dirs succeeds");
+        if (sys_fake.recorded.size() == 2) {
+            ctx.expect(has_arg_pair(sys_fake.recorded[0].args, "-isystem", "/third_party/include"),
+                       "GCC build_module_combined emits -isystem <dir>");
+            ctx.expect(has_arg_pair(sys_fake.recorded[1].args, "-isystem", "/third_party/include"),
+                       "GCC check_source emits -isystem <dir>");
         }
     }
 

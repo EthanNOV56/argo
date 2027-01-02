@@ -6,7 +6,7 @@ license = { workspace = true }
 description = "Practical TOML 1.0 parser, comment-preserving editor, and Argo manifest/lockfile/config models"
 
 [build]
-flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type"]
+flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type", "-Wdeprecated-copy-dtor"]
 
 [dependencies]
 argo-core = { workspace = true }

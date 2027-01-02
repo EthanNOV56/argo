@@ -53,6 +53,13 @@ namespace {
 
 struct FdGuard {
     int fd = -1;
+
+    FdGuard() = default;
+    FdGuard(const FdGuard&) = delete;
+    FdGuard& operator=(const FdGuard&) = delete;
+    FdGuard(FdGuard&&) = delete;
+    FdGuard& operator=(FdGuard&&) = delete;
+
     ~FdGuard() {
         close_now();
     }
@@ -67,6 +74,12 @@ struct FdGuard {
 struct SpawnActionsGuard {
     posix_spawn_file_actions_t actions{};
     bool active = false;
+
+    SpawnActionsGuard() = default;
+    SpawnActionsGuard(const SpawnActionsGuard&) = delete;
+    SpawnActionsGuard& operator=(const SpawnActionsGuard&) = delete;
+    SpawnActionsGuard(SpawnActionsGuard&&) = delete;
+    SpawnActionsGuard& operator=(SpawnActionsGuard&&) = delete;
 
     [[nodiscard]] int init() noexcept {
         const int rc = ::posix_spawn_file_actions_init(&actions);
@@ -89,6 +102,8 @@ struct ThreadAffinityGuard {
     ThreadAffinityGuard() = default;
     ThreadAffinityGuard(const ThreadAffinityGuard&) = delete;
     ThreadAffinityGuard& operator=(const ThreadAffinityGuard&) = delete;
+    ThreadAffinityGuard(ThreadAffinityGuard&&) = delete;
+    ThreadAffinityGuard& operator=(ThreadAffinityGuard&&) = delete;
 
     [[nodiscard]] std::expected<void, std::string> apply(std::string_view spec) {
         const auto cpus = parse_cpu_list(spec);

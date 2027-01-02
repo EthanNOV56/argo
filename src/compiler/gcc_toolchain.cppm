@@ -433,7 +433,7 @@ void append_gcc_codegen_flags(std::vector<std::string>& args, const CompileOptio
     }
     append_gcc_lto_flag(args, opts);
     for (const auto& flag : opts.flags) {
-        if (detail::is_abi_flag(flag)) {
+        if (detail::is_pcm_compat_flag(flag)) {
             args.push_back(flag);
         }
     }
@@ -454,6 +454,12 @@ void append_gcc_user_compile_flags(std::vector<std::string>& args, const Compile
     }
     for (const auto& inc : opts.include_dirs) {
         args.push_back("-I" + inc);
+    }
+    for (const auto& sys_inc : opts.system_include_dirs) {
+        if (!sys_inc.empty()) {
+            args.push_back("-isystem");
+            args.push_back(sys_inc);
+        }
     }
     for (const auto& def : opts.defines) {
         args.push_back("-D" + def);
@@ -605,6 +611,7 @@ std::string GccToolchain::fingerprint(const CompileOptions& opts) const {
     };
     append_list("F", opts.flags);
     append_list("I", opts.include_dirs);
+    append_list("SI", opts.system_include_dirs);
     append_list("D", opts.defines);
     append_list("L", opts.links);
     append_list("LD", opts.link_dirs);
@@ -627,7 +634,7 @@ std::string GccToolchain::std_fingerprint(const CompileOptions& opts) const {
         payload += lto;
     }
     for (const auto& flag : opts.flags) {
-        if (detail::is_abi_flag(flag)) {
+        if (detail::is_pcm_compat_flag(flag)) {
             payload += '\x1f';
             payload += flag;
         }
@@ -691,6 +698,12 @@ std::vector<std::string> GccToolchain::c_source_compile_args(
     append_gcc_pgo_flags(args, opts);
     for (const auto& inc : opts.include_dirs) {
         args.push_back("-I" + inc);
+    }
+    for (const auto& sys_inc : opts.system_include_dirs) {
+        if (!sys_inc.empty()) {
+            args.push_back("-isystem");
+            args.push_back(sys_inc);
+        }
     }
     for (const auto& def : opts.defines) {
         args.push_back("-D" + def);

@@ -180,6 +180,37 @@ int main() {
                 std::ranges::find(args, "--warnings-as-errors=*") != args.end();
             ctx.expect(!has_quiet, "quiet=false omits --quiet");
             ctx.expect(has_werror, "deny_warnings passes --warnings-as-errors=*");
+            const bool has_checks = std::ranges::any_of(
+                args, [](const std::string& a) { return a.starts_with("--checks="); });
+            ctx.expect(!has_checks, "empty checks_override omits --checks=");
+        }
+    }
+
+    // 3c. ClippyOptions::checks_override passes `--checks=<override>`
+    {
+        ThreadSafeMockTidyRunner runner;
+        runner.available_tools = {"clang-tidy-21"};
+        argo::build::ClippyOptions opts;
+        opts.checks_override = "-*,bugprone-use-after-move,concurrency-mt-unsafe";
+        opts.jobs = 1;
+        const std::vector<std::filesystem::path> files = {"/proj/src/a.cpp"};
+        const auto res = argo::build::run_clippy_on_files("/proj", files, opts, runner);
+        ctx.expect(res.has_value(), "checks_override run succeeds");
+        const argo::process::CommandSpec* lint_cmd = nullptr;
+        for (const auto& cmd : runner.recorded) {
+            if (cmd.args.size() >= 2 && cmd.args[1] != "--version") {
+                lint_cmd = &cmd;
+                break;
+            }
+        }
+        ctx.expect(lint_cmd != nullptr, "invoked clang-tidy with checks_override");
+        if (lint_cmd != nullptr) {
+            const auto& args = lint_cmd->args;
+            const bool has_checks =
+                std::ranges::find(
+                    args, "--checks=-*,bugprone-use-after-move,concurrency-mt-unsafe") !=
+                args.end();
+            ctx.expect(has_checks, "checks_override passes --checks=<filter> to clang-tidy");
         }
     }
 

@@ -87,16 +87,39 @@ int main() {
             ctx.expect(fmt_cfg->contains("BasedOnStyle: LLVM"), ".clang-format sets LLVM style");
         }
         if (const auto tidy_cfg = argo::fs::read_text_file(proj / ".clang-tidy")) {
-            ctx.expect(tidy_cfg->contains("misc-const-correctness"),
-                       ".clang-tidy enables misc-const-correctness");
             ctx.expect(tidy_cfg->contains("bugprone-use-after-move"),
                        ".clang-tidy enables bugprone-use-after-move");
+            ctx.expect(tidy_cfg->contains("bugprone-dangling-handle"),
+                       ".clang-tidy enables bugprone-dangling-handle");
+            ctx.expect(tidy_cfg->contains("bugprone-unchecked-optional-access"),
+                       ".clang-tidy enables bugprone-unchecked-optional-access");
+            ctx.expect(tidy_cfg->contains("bugprone-infinite-loop"),
+                       ".clang-tidy enables bugprone-infinite-loop");
+            ctx.expect(tidy_cfg->contains("bugprone-suspicious-stringview-data-usage"),
+                       ".clang-tidy enables bugprone-suspicious-stringview-data-usage");
+            ctx.expect(tidy_cfg->contains("performance-unnecessary-copy-initialization"),
+                       ".clang-tidy enables performance-unnecessary-copy-initialization");
+            ctx.expect(tidy_cfg->contains("performance-unnecessary-value-param"),
+                       ".clang-tidy enables performance-unnecessary-value-param");
+            ctx.expect(tidy_cfg->contains("performance-move-const-arg"),
+                       ".clang-tidy enables performance-move-const-arg");
+            ctx.expect(tidy_cfg->contains("performance-no-automatic-move"),
+                       ".clang-tidy enables performance-no-automatic-move");
+            ctx.expect(tidy_cfg->contains("performance-trivially-destructible"),
+                       ".clang-tidy enables performance-trivially-destructible");
+            ctx.expect(tidy_cfg->contains("concurrency-mt-unsafe"),
+                       ".clang-tidy enables concurrency-mt-unsafe");
             ctx.expect(tidy_cfg->contains("google-explicit-constructor"),
                        ".clang-tidy enables google-explicit-constructor");
             ctx.expect(tidy_cfg->contains("modernize-use-nodiscard"),
                        ".clang-tidy enables modernize-use-nodiscard");
-            ctx.expect(tidy_cfg->contains("misc-const-correctness.AnalyzePointers"),
-                       ".clang-tidy disables AnalyzePointers for C API interop");
+            ctx.expect(tidy_cfg->contains("modernize-use-override"),
+                       ".clang-tidy enables modernize-use-override");
+            ctx.expect(tidy_cfg->contains("misc-const-correctness"),
+                       ".clang-tidy enables misc-const-correctness");
+            ctx.expect(tidy_cfg->contains("misc-const-correctness.AnalyzePointers") &&
+                           tidy_cfg->contains("value: false"),
+                       ".clang-tidy sets misc-const-correctness.AnalyzePointers: false");
             ctx.expect(tidy_cfg->contains("misc-const-correctness.AllowedTypes"),
                        ".clang-tidy exempts lock guards in AllowedTypes");
         }

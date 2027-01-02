@@ -24,6 +24,31 @@ class FakeProcessRunner final : public argo::process::ProcessRunner {
     return std::ranges::find(args, target) != args.end();
 }
 
+[[nodiscard]] bool has_arg_pair(const std::vector<std::string>& args, std::string_view first,
+                                std::string_view second) {
+    for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == first && args[i + 1] == second) {
+            return true;
+        }
+    }
+    return false;
+}
+
+class CapturingProcessRunner final : public argo::process::ProcessRunner {
+  public:
+    argo::process::PosixProcessRunner inner;
+    std::vector<std::string> outputs;
+
+    [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
+    run(const argo::process::CommandSpec& spec) override {
+        auto res = inner.run(spec);
+        if (res) {
+            outputs.push_back(res->output);
+        }
+        return res;
+    }
+};
+
 } // namespace
 
 int main() {
@@ -823,6 +848,223 @@ int main() {
                        "link error includes -lpthread");
             ctx.expect(fail_res.error().find("-l:thostmduserapi_se.so") != std::string::npos,
                        "link error includes -l:thostmduserapi_se.so");
+        }
+    }
+
+    // 14. Issue #9: PCM-compatibility flags in std_fingerprint, ensure_std_module,
+    //     compile_pcm_to_obj, and real Clang 21 E2E (`import std;` with -march=native -fno-math-errno)
+    {
+        const auto base_std_fp = tc.std_fingerprint(release_opts);
+        const std::array<std::string_view, 11> pcm_flags = {
+            "-fno-math-errno",
+            "-ffast-math",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-march=native",
+            "-ffp-contract=fast",
+            "-fsigned-char",
+            "-mavx2",
+            "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST",
+            "-D_GLIBCXX_DEBUG",
+            "-D_GLIBCXX_ASSERTIONS",
+        };
+        for (const auto flag : pcm_flags) {
+            auto opts = release_opts;
+            opts.flags = {std::string(flag)};
+            ctx.expect(tc.std_fingerprint(opts) != base_std_fp,
+                       std::format("Clang std_fingerprint invalidates on {}", flag));
+        }
+
+        auto combined_opts = release_opts;
+        combined_opts.flags = {
+            "-Wall",
+            "-march=native",
+            "-fno-math-errno",
+            "-ffast-math",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-fsanitize=address",
+            "-fno-omit-frame-pointer",
+            "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST",
+        };
+
+        FakeProcessRunner fake;
+        const auto std_dir = tmp->path() / "std_pcm_compat";
+        ctx.expect(tc.ensure_std_module(std_dir, combined_opts, fake).has_value(),
+                   "ensure_std_module succeeds with PCM-compat flags");
+        ctx.expect(tc.compile_pcm_to_obj("pcm/u.pcm", "obj/u.o", std_only, combined_opts, fake)
+                       .has_value(),
+                   "compile_pcm_to_obj succeeds with PCM-compat flags");
+        ctx.expect_eq(fake.recorded.size(), std::size_t{2}, "2 PCM-compat commands recorded");
+        if (fake.recorded.size() == 2) {
+            const auto& std_cmd = fake.recorded[0].args;
+            ctx.expect(has_arg(std_cmd, "-march=native"), "ensure_std_module passes -march=native");
+            ctx.expect(has_arg(std_cmd, "-fno-math-errno"),
+                       "ensure_std_module passes -fno-math-errno");
+            ctx.expect(has_arg(std_cmd, "-ffast-math"), "ensure_std_module passes -ffast-math");
+            ctx.expect(has_arg(std_cmd, "-fno-exceptions"),
+                       "ensure_std_module passes -fno-exceptions");
+            ctx.expect(has_arg(std_cmd, "-fno-rtti"), "ensure_std_module passes -fno-rtti");
+            ctx.expect(has_arg(std_cmd, "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST"),
+                       "ensure_std_module passes -D_LIBCPP_HARDENING_MODE*");
+            ctx.expect(!has_arg(std_cmd, "-Wall"),
+                       "ensure_std_module omits non-PCM warning flags like -Wall");
+
+            const auto& obj_cmd = fake.recorded[1].args;
+            ctx.expect(has_arg(obj_cmd, "-march=native"),
+                       "compile_pcm_to_obj passes -march=native");
+            ctx.expect(has_arg(obj_cmd, "-fno-math-errno"),
+                       "compile_pcm_to_obj passes -fno-math-errno");
+            ctx.expect(has_arg(obj_cmd, "-ffast-math"), "compile_pcm_to_obj passes -ffast-math");
+            ctx.expect(has_arg(obj_cmd, "-fsanitize=address"),
+                       "compile_pcm_to_obj passes -fsanitize=address");
+            ctx.expect(has_arg(obj_cmd, "-fno-omit-frame-pointer"),
+                       "compile_pcm_to_obj passes -fno-omit-frame-pointer");
+            ctx.expect(!has_arg(obj_cmd, "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST"),
+                       "compile_pcm_to_obj omits preprocessor -D* flags on .pcm input");
+            ctx.expect(!has_arg(obj_cmd, "-Wall"), "compile_pcm_to_obj omits -Wall");
+        }
+
+        // Real Clang 21 E2E: build std.pcm + consumer `.cpp` doing `import std;`
+        // with `-O3 -march=native -fno-math-errno` -> ZERO config-mismatch errors and ZERO warnings
+        if (const auto discovered = argo::toolchain::discover_clang_config()) {
+            auto real_cfg = *discovered;
+            real_cfg.use_global_std_cache = false;
+            const ClangToolchain real_tc(real_cfg);
+            CapturingProcessRunner cap_runner;
+
+            const auto e2e_dir = tmp->path() / "real_clang_pcm_flags_e2e";
+            const auto e2e_std_dir = e2e_dir / "std";
+            ctx.expect(argo::fs::create_directories(e2e_dir).has_value(),
+                       "create real PCM flags E2E dir");
+
+            CompileOptions pcm_opts = CompileOptions::for_profile(BuildProfile::Release);
+            pcm_opts.opt_level = 3;
+            pcm_opts.flags = {"-march=native", "-fno-math-errno"};
+
+            const auto std_paths = real_tc.ensure_std_module(e2e_std_dir, pcm_opts, cap_runner);
+            ctx.expect(std_paths.has_value(),
+                       "real Clang ensure_std_module with -O3 -march=native -fno-math-errno "
+                       "succeeds");
+            if (std_paths) {
+                ctx.expect(!cap_runner.outputs.empty() && cap_runner.outputs.back().empty(),
+                           "real Clang ensure_std_module produces ZERO warnings");
+
+                const auto consumer_cpp = e2e_dir / "consumer.cpp";
+                const auto consumer_o = e2e_dir / "consumer.o";
+                const auto consumer_exe = e2e_dir / "consumer";
+                ctx.expect(argo::fs::write_text_file(
+                               consumer_cpp,
+                               "import std;\n"
+                               "int main() {\n"
+                               "    return std::sqrt(16.0) == 4.0 ? 0 : 1;\n"
+                               "}\n")
+                               .has_value(),
+                           "write import std consumer.cpp");
+
+                const std::array<ModuleMapping, 1> std_dep{ModuleMapping{"std", std_paths->pcm}};
+                const auto comp_res = real_tc.compile_source(consumer_cpp, consumer_o, std_dep,
+                                                             pcm_opts, cap_runner);
+                ctx.expect(comp_res.has_value(),
+                           "real Clang compile_source(import std;) with -O3 -march=native "
+                           "-fno-math-errno has ZERO -Wmodule-file-config-mismatch errors");
+                ctx.expect(cap_runner.outputs.size() >= 2 && cap_runner.outputs.back().empty(),
+                           "real Clang compile_source produces ZERO warnings");
+
+                const std::array<std::filesystem::path, 2> link_objs{consumer_o, std_paths->obj};
+                ctx.expect(
+                    real_tc.link_executable(link_objs, consumer_exe, pcm_opts, cap_runner)
+                        .has_value(),
+                    "real Clang link_executable with -march=native -fno-math-errno succeeds");
+
+                const auto run_res = cap_runner.inner.run(argo::process::CommandSpec{
+                    {consumer_exe.string()}, std::nullopt, /*capture_output=*/true});
+                ctx.expect(run_res.has_value() && run_res->exit_code == 0,
+                           "real Clang import std binary runs and exits 0");
+
+                // Also verify user module .cppm -> .pcm -> .o with codegen + -D hardening flag
+                // produces ZERO unused-argument warnings on compile_pcm_to_obj
+                auto harden_opts = pcm_opts;
+                harden_opts.flags.push_back("-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST");
+                const auto harden_std =
+                    real_tc.ensure_std_module(e2e_dir / "std_harden", harden_opts, cap_runner);
+                ctx.expect(harden_std.has_value(),
+                           "real Clang ensure_std_module with hardening define succeeds");
+                if (harden_std) {
+                    const auto u_cppm = e2e_dir / "u.cppm";
+                    const auto u_pcm = e2e_dir / "u.pcm";
+                    const auto u_o = e2e_dir / "u.o";
+                    ctx.expect(argo::fs::write_text_file(
+                                   u_cppm,
+                                   "export module u;\n"
+                                   "import std;\n"
+                                   "export double root4() { return std::sqrt(16.0); }\n")
+                                   .has_value(),
+                               "write u.cppm");
+                    const std::array<ModuleMapping, 1> h_dep{
+                        ModuleMapping{"std", harden_std->pcm}};
+                    ctx.expect(real_tc.precompile_module(u_cppm, u_pcm, h_dep, harden_opts,
+                                                         cap_runner)
+                                   .has_value(),
+                               "real Clang precompile_module with hardening + PCM flags succeeds");
+                    const std::size_t before_obj_idx = cap_runner.outputs.size();
+                    ctx.expect(real_tc.compile_pcm_to_obj(u_pcm, u_o, h_dep, harden_opts,
+                                                          cap_runner)
+                                   .has_value(),
+                               "real Clang compile_pcm_to_obj succeeds");
+                    ctx.expect(cap_runner.outputs.size() > before_obj_idx &&
+                                   cap_runner.outputs.back().empty(),
+                               "real Clang compile_pcm_to_obj produces ZERO warnings");
+                }
+            }
+        }
+    }
+
+    // 15. Issue #10.3: CompileOptions::system_include_dirs -> `-isystem <dir>` + fingerprint
+    {
+        auto sys_opts = debug_opts;
+        sys_opts.system_include_dirs = {"/third_party/include", "", "/opt/sdk/inc"};
+
+        auto reg_opts = debug_opts;
+        reg_opts.include_dirs = {"/third_party/include", "/opt/sdk/inc"};
+
+        ctx.expect(tc.fingerprint(sys_opts) != tc.fingerprint(debug_opts),
+                   "Clang fingerprint invalidates on system_include_dirs");
+        ctx.expect(tc.fingerprint(sys_opts) != tc.fingerprint(reg_opts),
+                   "Clang fingerprint distinguishes system_include_dirs from include_dirs");
+        ctx.expect_eq(tc.std_fingerprint(sys_opts), tc.std_fingerprint(debug_opts),
+                      "Clang std_fingerprint ignores system_include_dirs");
+
+        const auto src_args =
+            tc.source_compile_args("src/main.cpp", "obj/main.o", std_only, sys_opts);
+        const auto mod_args =
+            tc.module_compile_args("src/a.cppm", "pcm/a.pcm", std_only, sys_opts);
+        const auto c_args = tc.c_source_compile_args("src/c.c", "obj/c.o", sys_opts);
+
+        ctx.expect(has_arg_pair(src_args, "-isystem", "/third_party/include") &&
+                       has_arg_pair(src_args, "-isystem", "/opt/sdk/inc"),
+                   "Clang source_compile_args emits -isystem <dir>");
+        ctx.expect(!has_arg_pair(src_args, "-isystem", ""),
+                   "Clang source_compile_args skips empty system_include_dirs entries");
+        ctx.expect(has_arg_pair(mod_args, "-isystem", "/third_party/include") &&
+                       has_arg_pair(mod_args, "-isystem", "/opt/sdk/inc"),
+                   "Clang module_compile_args emits -isystem <dir>");
+        ctx.expect(has_arg_pair(c_args, "-isystem", "/third_party/include") &&
+                       has_arg_pair(c_args, "-isystem", "/opt/sdk/inc"),
+                   "Clang c_source_compile_args emits -isystem <dir>");
+
+        FakeProcessRunner sys_fake;
+        ctx.expect(tc.build_module_combined("src/b.cppm", "pcm/b.pcm", "obj/b.o", std_only,
+                                            sys_opts, sys_fake)
+                       .has_value(),
+                   "Clang build_module_combined with system_include_dirs succeeds");
+        ctx.expect(tc.check_source("src/main.cpp", std_only, sys_opts, sys_fake).has_value(),
+                   "Clang check_source with system_include_dirs succeeds");
+        if (sys_fake.recorded.size() == 2) {
+            ctx.expect(has_arg_pair(sys_fake.recorded[0].args, "-isystem", "/third_party/include"),
+                       "Clang build_module_combined emits -isystem <dir>");
+            ctx.expect(has_arg_pair(sys_fake.recorded[1].args, "-isystem", "/third_party/include"),
+                       "Clang check_source emits -isystem <dir>");
         }
     }
 

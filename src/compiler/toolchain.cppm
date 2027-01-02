@@ -34,6 +34,7 @@ struct CompileOptions {
     std::filesystem::path pgo_use = {};      // Emits PGO profile-use flag when non-empty
     std::filesystem::path depfile = {};       // Optional -MMD -MF <depfile> output path
     std::vector<std::string> link_flags = {}; // Raw linker flags emitted at link time only
+    std::vector<std::string> system_include_dirs = {}; // Emits -isystem <dir>
 
     [[nodiscard]] static CompileOptions for_profile(BuildProfile profile);
 };
@@ -95,8 +96,16 @@ merge_pgo_profiles(const std::filesystem::path& raw_prof_dir,
 // Shared internal helpers reused by concrete toolchain backends (Clang & GCC).
 namespace detail {
 
-// Returns true for codegen/sanitizer flags that must also apply to `std` BMI,
-// `.pcm -> .o`, and final linking so ABI & runtime instrumentation match.
+// Returns true for compiler flags that affect Clang PCM / GCC GCM module
+// configuration compatibility (floating-point/math, language/ABI dialect,
+// target CPU/ISA, sanitizer, and stdlib hardening flags).
+[[nodiscard]] bool is_pcm_compat_flag(std::string_view flag) noexcept;
+
+// Returns true for PCM-compatibility flags that are also codegen-safe when
+// compiling an already-precompiled `.pcm` to `.o` (omits preprocessor `-D*`).
+[[nodiscard]] bool is_pcm_codegen_flag(std::string_view flag) noexcept;
+
+// Alias for `is_pcm_compat_flag` retained for ABI/sanitizer flag callers.
 [[nodiscard]] bool is_abi_flag(std::string_view flag) noexcept;
 
 // Auto-detects the fastest installed linker (`mold` > `lld` > default).
@@ -160,13 +169,14 @@ class Toolchain {
 
     // Returns a deterministic 16-char hex fingerprint capturing the compiler,
     // linker, target triple, and compile/link flags (`opt_level`, `debug`,
-    // `flags`, `include_dirs`, `defines`, `links`, `link_dirs`, `link_flags`).
+    // `flags`, `include_dirs`, `system_include_dirs`, `defines`, `links`,
+    // `link_dirs`, `link_flags`).
     [[nodiscard]] virtual std::string fingerprint(const CompileOptions& opts) const = 0;
 
     // Returns a deterministic 16-char hex fingerprint capturing ONLY the inputs
     // that affect `std` BMI/`std.o` (compiler, std module source, `opt_level`,
-    // `debug`, `target_triple`, and ABI/sanitizer flags) so `std` BMIs can be
-    // shared across projects.
+    // `debug`, `target_triple`, `pic`, `lto`, and PCM-compatibility / ABI flags)
+    // so `std` BMIs can be shared across projects.
     [[nodiscard]] virtual std::string std_fingerprint(const CompileOptions& opts) const = 0;
 
     // Returns the exact argv command used to precompile a `.cppm` module (for compdb/tooling).
@@ -392,10 +402,115 @@ CompileOptions CompileOptions::for_profile(BuildProfile profile) {
 
 namespace detail {
 
+bool is_pcm_compat_flag(std::string_view flag) noexcept {
+    static constexpr auto kExactFlags = std::to_array<std::string_view>({
+        // Floating-point & math flags
+        "-fno-math-errno",
+        "-fmath-errno",
+        "-ffast-math",
+        "-fno-fast-math",
+        "-fno-trapping-math",
+        "-ftrapping-math",
+        "-frounding-math",
+        "-fno-rounding-math",
+        "-fno-signed-zeros",
+        "-fsigned-zeros",
+        "-freciprocal-math",
+        "-fno-reciprocal-math",
+        "-fassociative-math",
+        "-fno-associative-math",
+        "-ffinite-math-only",
+        "-fno-finite-math-only",
+        "-funsafe-math-optimizations",
+        "-fno-unsafe-math-optimizations",
+        "-fhonor-infinities",
+        "-fno-honor-infinities",
+        "-fhonor-nans",
+        "-fno-honor-nans",
+        // Language / ABI dialect flags
+        "-fno-exceptions",
+        "-fexceptions",
+        "-fno-rtti",
+        "-frtti",
+        "-fsigned-char",
+        "-funsigned-char",
+        "-fwrapv",
+        "-fno-wrapv",
+        "-fstrict-aliasing",
+        "-fno-strict-aliasing",
+        "-fshort-enums",
+        "-fno-short-enums",
+        "-fchar8_t",
+        "-fno-char8_t",
+        "-fstrict-overflow",
+        "-fno-strict-overflow",
+        "-fno-sized-deallocation",
+        "-fsized-deallocation",
+        // Target ISA single-token flags
+        "-mfma",
+        "-mno-fma",
+        "-mpopcnt",
+        "-mno-popcnt",
+        "-msha",
+        "-mno-sha",
+        "-maes",
+        "-mno-aes",
+        "-mpclmul",
+        "-mno-pclmul",
+        "-mf16c",
+        "-mno-f16c",
+        "-mssse3",
+        "-mno-ssse3",
+        // Frame pointer & stdlib hardening exact flags
+        "-fno-omit-frame-pointer",
+        "-D_GLIBCXX_DEBUG",
+        "-D_GLIBCXX_DEBUG_PEDANTIC",
+        "-D_GLIBCXX_ASSERTIONS",
+    });
+    for (const auto exact : kExactFlags) {
+        if (flag == exact) {
+            return true;
+        }
+    }
+
+    static constexpr auto kPrefixes = std::to_array<std::string_view>({
+        // Floating-point parameterized flags
+        "-ffp-contract=",
+        "-ffp-model=",
+        "-ffp-exception-behavior=",
+        // Target CPU / ISA parameterized & family flags
+        "-march=",
+        "-mcpu=",
+        "-mtune=",
+        "-mfpu=",
+        "-mabi=",
+        "-mavx",
+        "-mno-avx",
+        "-msse",
+        "-mno-sse",
+        "-mbmi",
+        "-mno-bmi",
+        // Sanitizer & stdlib hardening flags
+        "-fsanitize=",
+        "-D_LIBCPP_HARDENING_MODE",
+        "-D_LIBCPP_ENABLE_",
+        "-D_GLIBCXX_DEBUG=",
+        "-D_GLIBCXX_ASSERTIONS=",
+    });
+    for (const auto prefix : kPrefixes) {
+        if (flag.starts_with(prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_pcm_codegen_flag(std::string_view flag) noexcept {
+    return is_pcm_compat_flag(flag) && !flag.starts_with("-D");
+}
+
 bool is_abi_flag(std::string_view flag) noexcept {
-    return flag.starts_with("-fsanitize=") || flag == "-fno-omit-frame-pointer" ||
-           flag.starts_with("-D_LIBCPP_HARDENING_MODE") ||
-           flag.starts_with("-D_LIBCPP_ENABLE_");
+    return is_pcm_compat_flag(flag);
 }
 
 std::string detect_fast_linker() {
@@ -640,9 +755,11 @@ void append_clang_pgo_flags(std::vector<std::string>& args, const CompileOptions
 }
 
 // Appends optional `--target=`, `-O<n>`, optional `-g`, `-fPIC`, LTO, and
-// ABI/sanitizer flags (safe for `std.cppm` & `.pcm -> .o`).
+// PCM-compatibility / codegen flags. When `include_preprocessor_defines` is
+// false (compiling an already-precompiled `.pcm` to `.o`), preprocessor `-D*`
+// flags are omitted to avoid `-Wunused-command-line-argument`.
 void append_codegen_flags(std::vector<std::string>& args, const CompileOptions& opts,
-                          bool include_pgo) {
+                          bool include_pgo, bool include_preprocessor_defines) {
     if (!opts.target_triple.empty()) {
         args.push_back("--target=" + opts.target_triple);
     }
@@ -658,14 +775,16 @@ void append_codegen_flags(std::vector<std::string>& args, const CompileOptions& 
         append_clang_pgo_flags(args, opts);
     }
     for (const auto& flag : opts.flags) {
-        if (detail::is_abi_flag(flag)) {
+        const bool keep = include_preprocessor_defines ? detail::is_pcm_compat_flag(flag)
+                                                       : detail::is_pcm_codegen_flag(flag);
+        if (keep) {
             args.push_back(flag);
         }
     }
 }
 
 // Appends full user compilation flags (`--target=`, `-O<n>`, `-g`, `-fPIC`,
-// optional LTO/PGO, `-I`, `-D`, and all custom `opts.flags`).
+// optional LTO/PGO, `-I`, `-isystem`, `-D`, and all custom `opts.flags`).
 void append_user_compile_flags(std::vector<std::string>& args, const CompileOptions& opts,
                                bool include_codegen_opt) {
     if (!opts.target_triple.empty()) {
@@ -684,6 +803,12 @@ void append_user_compile_flags(std::vector<std::string>& args, const CompileOpti
     }
     for (const auto& inc : opts.include_dirs) {
         args.push_back("-I" + inc);
+    }
+    for (const auto& sys_inc : opts.system_include_dirs) {
+        if (!sys_inc.empty()) {
+            args.push_back("-isystem");
+            args.push_back(sys_inc);
+        }
     }
     for (const auto& def : opts.defines) {
         args.push_back("-D" + def);
@@ -1066,6 +1191,7 @@ std::string ClangToolchain::fingerprint(const CompileOptions& opts) const {
     };
     append_list("F", opts.flags);
     append_list("I", opts.include_dirs);
+    append_list("SI", opts.system_include_dirs);
     append_list("D", opts.defines);
     append_list("L", opts.links);
     append_list("LD", opts.link_dirs);
@@ -1089,7 +1215,7 @@ std::string ClangToolchain::std_fingerprint(const CompileOptions& opts) const {
         payload += lto;
     }
     for (const auto& flag : opts.flags) {
-        if (detail::is_abi_flag(flag)) {
+        if (detail::is_pcm_compat_flag(flag)) {
             payload += '\x1f';
             payload += flag;
         }
@@ -1144,6 +1270,12 @@ std::vector<std::string> ClangToolchain::c_source_compile_args(
     for (const auto& inc : opts.include_dirs) {
         args.push_back("-I" + inc);
     }
+    for (const auto& sys_inc : opts.system_include_dirs) {
+        if (!sys_inc.empty()) {
+            args.push_back("-isystem");
+            args.push_back(sys_inc);
+        }
+    }
     for (const auto& def : opts.defines) {
         args.push_back("-D" + def);
     }
@@ -1197,7 +1329,7 @@ ClangToolchain::ensure_std_module(const std::filesystem::path& out_dir, const Co
     // Single-invocation Reduced BMI + object compilation for `std.cppm` avoids
     // serializing + deserializing the 33 MB `std.pcm` twice on cold builds.
     std::vector<std::string> args = {config_.compiler, "-std=c++23", "-stdlib=libc++"};
-    append_codegen_flags(args, opts, /*include_pgo=*/false);
+    append_codegen_flags(args, opts, /*include_pgo=*/false, /*include_preprocessor_defines=*/true);
     args.push_back("-Wno-reserved-module-identifier");
     args.push_back("-I" + config_.std_cppm.parent_path().string());
     args.push_back("-fmodules-reduced-bmi");
@@ -1286,10 +1418,11 @@ std::expected<void, std::string> ClangToolchain::compile_pcm_to_obj(
     const std::filesystem::path& input_pcm, const std::filesystem::path& output_obj,
     std::span<const ModuleMapping> module_deps, const CompileOptions& opts,
     argo::process::ProcessRunner& runner) const {
-    // Omit `-stdlib=libc++` and warning flags (Clang warns on unused flags for .pcm input),
-    // but DO include `append_module_files` and ABI/sanitizer flags.
+    // Omit `-stdlib=libc++`, warning flags, and preprocessor `-D*` defines
+    // (Clang warns on unused flags for `.pcm` input), while forwarding
+    // `append_module_files` and codegen-safe PCM/ABI flags.
     std::vector<std::string> args = {config_.compiler};
-    append_codegen_flags(args, opts, /*include_pgo=*/true);
+    append_codegen_flags(args, opts, /*include_pgo=*/true, /*include_preprocessor_defines=*/false);
     append_module_files(args, module_deps);
     args.push_back("-c");
     args.push_back(input_pcm.string());

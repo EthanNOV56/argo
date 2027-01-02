@@ -18,6 +18,7 @@ struct ClippyOptions {
     bool quiet = true;
     bool deny_warnings = false;
     std::string tidy_override = {};
+    std::string checks_override = {};
     std::vector<std::string> extra_args = {};
     std::size_t jobs = 0; // 0 => argo::pool::default_job_count()
 };
@@ -211,6 +212,7 @@ run_clippy_on_files(const std::filesystem::path& compdb_dir,
     const bool apply_fix = opts.fix;
     const bool quiet = opts.quiet;
     const bool deny_warnings = opts.deny_warnings;
+    const std::string checks_override = opts.checks_override;
     const std::vector<std::string> extra_args = opts.extra_args;
     argo::process::ProcessRunner* runner_ptr = &runner;
 
@@ -220,15 +222,19 @@ run_clippy_on_files(const std::filesystem::path& compdb_dir,
 
         argo::pool::Task task;
         task.id = std::format("clippy:{}:{}", idx, file_path.string());
-        task.work = [tidy_bin, compdb_str, apply_fix, quiet, deny_warnings, extra_args, file_path,
-                     runner_ptr, slot]() -> std::expected<void, std::string> {
+        task.work = [tidy_bin, compdb_str, apply_fix, quiet, deny_warnings, checks_override,
+                     extra_args, file_path, runner_ptr,
+                     slot]() -> std::expected<void, std::string> {
             argo::process::CommandSpec spec;
-            spec.args.reserve(7 + extra_args.size());
+            spec.args.reserve(8 + extra_args.size());
             spec.args.push_back(tidy_bin);
             spec.args.emplace_back("-p");
             spec.args.push_back(compdb_str);
             if (quiet) {
                 spec.args.emplace_back("--quiet");
+            }
+            if (!checks_override.empty()) {
+                spec.args.push_back("--checks=" + checks_override);
             }
             if (deny_warnings) {
                 spec.args.emplace_back("--warnings-as-errors=*");

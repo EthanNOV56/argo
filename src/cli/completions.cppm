@@ -5,7 +5,7 @@ import std;
 // ---------------------------------------------------------------------------
 // Public API (exported from `argo.cli.completions`)
 // Self-contained shell completion generators for Bash, Zsh, and Fish covering
-// all 33 Argo subcommands, global & subcommand flags, enum options, and
+// all 34 Argo subcommands, global & subcommand flags, enum options, and
 // dynamic workspace package / binary / example target discovery helpers.
 // ---------------------------------------------------------------------------
 
@@ -20,7 +20,7 @@ enum class ShellKind {
 // Parses `"bash"`, `"zsh"`, or `"fish"` (case-insensitive).
 [[nodiscard]] std::expected<ShellKind, std::string> parse_shell_kind(std::string_view raw);
 
-// Returns the canonical list of all 33 Argo subcommands.
+// Returns the canonical list of all 34 Argo subcommands.
 [[nodiscard]] std::span<const std::string_view> all_subcommands() noexcept;
 
 // Generates a complete, self-contained shell completion script for `shell`.
@@ -43,12 +43,12 @@ struct SubcommandMeta {
     std::string_view positional_choices;
 };
 
-constexpr std::array<std::string_view, 33> kAllSubcommands = {
+constexpr std::array<std::string_view, 34> kAllSubcommands = {
     "new",     "init",        "build",   "run",      "check",   "clean", "test",      "bench",
-    "fuzz",    "compdb",      "install", "uninstall", "fmt",    "clippy", "tree",     "add",
-    "remove",  "update",      "fetch",   "metadata", "publish", "search", "yank",     "deny",
-    "irim",    "doctor",      "ide",     "fix",      "watch",   "completions", "doc", "version",
-    "help",
+    "bloat",   "fuzz",        "compdb",  "install",  "uninstall", "fmt", "clippy",    "tree",
+    "add",     "remove",      "update",  "fetch",    "metadata", "publish", "search", "yank",
+    "deny",    "irim",        "doctor",  "ide",      "fix",     "watch", "completions", "doc",
+    "version", "help",
 };
 
 constexpr std::string_view kGlobalFlags =
@@ -56,7 +56,7 @@ constexpr std::string_view kGlobalFlags =
     "--toolchain --target --wrapper -p --package --workspace --cas --no-cas "
     "-V --version -h --help";
 
-constexpr std::array<SubcommandMeta, 33> kSubcommandSpecs = {{
+constexpr std::array<SubcommandMeta, 34> kSubcommandSpecs = {{
     {"new", "Create a new C++23 project directory", "--bin --lib --vcs --ide --no-compdb", ""},
     {"init", "Initialize a C++23 project in an existing directory",
      "--bin --lib --vcs --ide --no-compdb", ""},
@@ -74,8 +74,12 @@ constexpr std::array<SubcommandMeta, 33> kSubcommandSpecs = {{
     {"test", "Compile and run tests under tests/",
      "--release -j --jobs -F --features --all-features --no-default-features", ""},
     {"bench", "Compile (Release) and run benchmarks sequentially",
-     "-j --jobs --pin --repeat -F --features --all-features --no-default-features "
-     "--pgo-generate --pgo-use",
+     "-j --jobs --pin --repeat --save-baseline --baseline --fail-on-regression --format "
+     "-F --features --all-features --no-default-features --pgo-generate --pgo-use",
+     ""},
+    {"bloat", "Analyze binary size and symbol bloat",
+     "--release -j --jobs --top --group-by --warn-symbol-size --max-symbol-size --format --bin "
+     "-F --features --all-features --no-default-features",
      ""},
     {"fuzz", "Build and run libFuzzer targets under fuzz/",
      "--list --build-only --max-time --runs --corpus -j --jobs -F --features --all-features "
@@ -128,10 +132,13 @@ constexpr std::array<SubcommandMeta, 33> kSubcommandSpecs = {{
      ""},
     {"version", "Print version information", "", ""},
     {"help", "Show help message", "",
-     "new init build run check clean test bench fuzz compdb install uninstall fmt clippy tree "
-     "add remove update fetch metadata publish search yank deny irim doctor ide fix watch "
+     "new init build run check clean test bench bloat fuzz compdb install uninstall fmt clippy "
+     "tree add remove update fetch metadata publish search yank deny irim doctor ide fix watch "
      "completions doc version help"},
 }};
+
+static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
+              "kAllSubcommands and kSubcommandSpecs must stay in sync");
 
 [[nodiscard]] std::string to_lower_ascii(std::string_view sv) {
     std::string out;
@@ -222,6 +229,12 @@ constexpr std::array<SubcommandMeta, 33> kSubcommandSpecs = {{
            "            return 0 ;;\n"
            "        --timings)\n"
            "            COMPREPLY=( $(compgen -W \"html json html,json\" -- \"$cur\") )\n"
+           "            return 0 ;;\n"
+           "        --format)\n"
+           "            COMPREPLY=( $(compgen -W \"text json\" -- \"$cur\") )\n"
+           "            return 0 ;;\n"
+           "        --group-by)\n"
+           "            COMPREPLY=( $(compgen -W \"symbol namespace\" -- \"$cur\") )\n"
            "            return 0 ;;\n"
            "        -p|--package)\n"
            "            COMPREPLY=( $(compgen -W \"$(_argo_workspace_packages)\" -- \"$cur\") )\n"
@@ -361,6 +374,23 @@ constexpr std::array<SubcommandMeta, 33> kSubcommandSpecs = {{
                 out += " '--pin[Pin benchmark CPU affinity]:cpu-list:'";
             } else if (flag == "--repeat") {
                 out += " '--repeat[Repeat benchmark runs]:count:'";
+            } else if (flag == "--save-baseline") {
+                out += " '--save-baseline[Save benchmark results as named baseline]:name:'";
+            } else if (flag == "--baseline") {
+                out += " '--baseline[Compare benchmark results against saved baseline]:name:'";
+            } else if (flag == "--fail-on-regression") {
+                out +=
+                    " '--fail-on-regression[Fail if regression exceeds threshold]:percent:'";
+            } else if (flag == "--format") {
+                out += " '--format[Output format]:format:(text json)'";
+            } else if (flag == "--top") {
+                out += " '--top[Number of largest entries to show]:count:'";
+            } else if (flag == "--group-by") {
+                out += " '--group-by[Grouping mode]:mode:(symbol namespace)'";
+            } else if (flag == "--warn-symbol-size") {
+                out += " '--warn-symbol-size[Warn on symbols exceeding size]:size:'";
+            } else if (flag == "--max-symbol-size") {
+                out += " '--max-symbol-size[Fail on symbols exceeding size]:size:'";
             } else if (flag == "--path" || flag == "--root" || flag == "--output" || flag == "-w" ||
                        flag == "--watch" || flag == "--pgo-generate" || flag == "--pgo-use") {
                 out += std::format(" '{}[Path]:dir:_directories'", flag);
@@ -468,6 +498,38 @@ constexpr std::array<SubcommandMeta, 33> kSubcommandSpecs = {{
                 } else if (flag == "--repeat") {
                     out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
                                        "-r -d 'Repeat benchmark runs'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--save-baseline") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-r -d 'Save benchmark results as named baseline'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--baseline") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-r -d 'Compare against saved benchmark baseline'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--fail-on-regression") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-r -d 'Fail if regression exceeds threshold'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--format") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-xa 'text json' -d 'Output format'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--top") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-r -d 'Number of largest entries to show'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--group-by") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-xa 'symbol namespace' -d 'Grouping mode'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--warn-symbol-size") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-r -d 'Warn on symbols exceeding size'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--max-symbol-size") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-r -d 'Fail on symbols exceeding size'\n",
                                        spec.name, long_opt);
                 } else {
                     out +=

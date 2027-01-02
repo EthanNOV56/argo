@@ -799,5 +799,262 @@ int main() {
         }
     }
 
+    // 11. Issue #10: Declarative [lints], [lints.cxx], [lints.clippy], [workspace.lints.*],
+    //     lints_to_cxx_flags, clippy_preset_checks, and strict validation
+    {
+        constexpr std::string_view kLintsManifest =
+            "[package]\n"
+            "name = \"linted-app\"\n"
+            "version = \"0.1.0\"\n"
+            "\n"
+            "[lints.cxx]\n"
+            "all = \"warn\"\n"
+            "extra = \"warn\"\n"
+            "pedantic = \"warn\"\n"
+            "shadow = \"deny\"\n"
+            "conversion = \"deny\"\n"
+            "sign-conversion = \"deny\"\n"
+            "dangling = \"deny\"\n"
+            "unused-parameter = \"allow\"\n"
+            "\n"
+            "[lints.clippy]\n"
+            "preset = \"recommended\"\n"
+            "checks = [\"modernize-use-nullptr\", \"-misc-const-correctness\"]\n";
+
+        const auto res = argo::manifest::parse_manifest(kLintsManifest);
+        ctx.expect(res.has_value(), "[lints.cxx] and [lints.clippy] manifest parses cleanly");
+        if (res) {
+            ctx.expect(res->warnings.empty(),
+                       "valid [lints.cxx] and [lints.clippy] emit zero unknown-key warnings");
+            ctx.expect(!res->lints.workspace, "lints.workspace defaults to false");
+            ctx.expect_eq(res->lints.cxx.size(), std::size_t{8}, "8 cxx lint rules parsed");
+            ctx.expect_eq(res->lints.cxx.at("all"), std::string("warn"), "cxx.all == warn");
+            ctx.expect_eq(res->lints.cxx.at("conversion"), std::string("deny"),
+                          "cxx.conversion == deny");
+            ctx.expect_eq(res->lints.cxx.at("unused-parameter"), std::string("allow"),
+                          "cxx.unused-parameter == allow");
+            ctx.expect_eq(res->lints.clippy_preset, std::string("recommended"),
+                          "clippy.preset == recommended");
+            ctx.expect(res->lints.clippy_checks ==
+                           std::vector<std::string>{"modernize-use-nullptr",
+                                                    "-misc-const-correctness"},
+                       "clippy.checks parsed");
+
+            const auto flags = argo::manifest::lints_to_cxx_flags(res->lints);
+            const auto has_flag = [&flags](std::string_view f) {
+                return std::ranges::find(flags, f) != flags.end();
+            };
+            ctx.expect(has_flag("-Wall"), "lints_to_cxx_flags emits -Wall");
+            ctx.expect(has_flag("-Wextra"), "lints_to_cxx_flags emits -Wextra");
+            ctx.expect(has_flag("-Wpedantic"), "lints_to_cxx_flags emits -Wpedantic");
+            ctx.expect(!has_flag("-Werror"),
+                       "warn-only groups do not emit global -Werror");
+            ctx.expect(has_flag("-Werror=shadow"), "lints_to_cxx_flags emits -Werror=shadow");
+            ctx.expect(has_flag("-Werror=conversion"),
+                       "lints_to_cxx_flags emits -Werror=conversion");
+            ctx.expect(has_flag("-Werror=sign-conversion"),
+                       "lints_to_cxx_flags emits -Werror=sign-conversion");
+            ctx.expect(has_flag("-Werror=dangling"), "lints_to_cxx_flags emits -Werror=dangling");
+            ctx.expect(has_flag("-Wno-unused-parameter"),
+                       "lints_to_cxx_flags emits -Wno-unused-parameter");
+        }
+
+        // Warning-group deny (`all`, `extra`, `pedantic`) emits `-W<group>` + single `-Werror`,
+        // and specific `-Wno-<name>` comes after `-Wall` so overrides work.
+        {
+            argo::manifest::LintsConfig lc;
+            lc.cxx = {
+                {"all", "deny"},
+                {"extra", "deny"},
+                {"address", "allow"},
+                {"return-type", "deny"},
+            };
+            const auto flags = argo::manifest::lints_to_cxx_flags(lc);
+            ctx.expect(flags == std::vector<std::string>{"-Wall", "-Wextra", "-Werror",
+                                                         "-Werror=return-type", "-Wno-address"},
+                       "group deny emits -Wall -Wextra -Werror before specific flags & -Wno-*");
+        }
+
+        // clippy_preset_checks
+        {
+            const auto rec = argo::manifest::clippy_preset_checks("recommended");
+            const auto strict = argo::manifest::clippy_preset_checks("strict");
+            ctx.expect(rec.starts_with("-*,"), "recommended preset starts with -*,");
+            ctx.expect(rec.contains("bugprone-use-after-move") &&
+                           rec.contains("bugprone-dangling-handle") &&
+                           rec.contains("bugprone-unchecked-optional-access") &&
+                           rec.contains("bugprone-infinite-loop") &&
+                           rec.contains("bugprone-suspicious-stringview-data-usage") &&
+                           rec.contains("performance-unnecessary-copy-initialization") &&
+                           rec.contains("performance-unnecessary-value-param") &&
+                           rec.contains("performance-move-const-arg") &&
+                           rec.contains("performance-no-automatic-move") &&
+                           rec.contains("performance-trivially-destructible") &&
+                           rec.contains("concurrency-mt-unsafe") &&
+                           rec.contains("modernize-use-nodiscard") &&
+                           rec.contains("modernize-use-override") &&
+                           rec.contains("misc-const-correctness"),
+                       "recommended preset contains all curated C++23 checks");
+            ctx.expect(strict.starts_with("-*,") && strict.size() > rec.size(),
+                       "strict preset is strictly larger than recommended");
+            ctx.expect(strict.contains("bugprone-use-after-move") &&
+                           strict.contains("cppcoreguidelines-narrowing-conversions"),
+                       "strict preset includes recommended and extra strict checks");
+            ctx.expect(argo::manifest::clippy_preset_checks("").empty(),
+                       "empty preset returns empty string");
+            ctx.expect(argo::manifest::clippy_preset_checks("unknown").empty(),
+                       "unknown preset returns empty string");
+        }
+
+        // [workspace.lints.*] + [lints] workspace = true inheritance (pure & with overrides)
+        {
+            constexpr std::string_view kWsLints =
+                "[workspace]\n"
+                "members = [\"crates/*\"]\n"
+                "\n"
+                "[workspace.lints.cxx]\n"
+                "all = \"warn\"\n"
+                "shadow = \"deny\"\n"
+                "conversion = \"deny\"\n"
+                "\n"
+                "[workspace.lints.clippy]\n"
+                "preset = \"strict\"\n"
+                "checks = [\"modernize-use-nullptr\"]\n";
+
+            const auto ws_res = argo::manifest::parse_manifest(kWsLints);
+            ctx.expect(ws_res.has_value(), "[workspace.lints.*] parses cleanly");
+            if (ws_res && ws_res->workspace) {
+                ctx.expect(ws_res->warnings.empty(),
+                           "[workspace.lints.*] emits zero unknown-key warnings");
+                ctx.expect(ws_res->workspace->lints.has_value(), "workspace.lints populated");
+                if (ws_res->workspace->lints) {
+                    ctx.expect_eq(ws_res->workspace->lints->clippy_preset, std::string("strict"),
+                                  "workspace clippy preset == strict");
+                    ctx.expect_eq(ws_res->workspace->lints->cxx.size(), std::size_t{3},
+                                  "workspace has 3 cxx lints");
+                }
+
+                auto mem = argo::manifest::parse_manifest(
+                    "[package]\n"
+                    "name = \"child\"\n"
+                    "version = \"0.1.0\"\n"
+                    "\n"
+                    "[lints]\n"
+                    "workspace = true\n"
+                    "\n"
+                    "[lints.cxx]\n"
+                    "shadow = \"allow\"\n"
+                    "dangling = \"deny\"\n"
+                    "\n"
+                    "[lints.clippy]\n"
+                    "checks = [\"readability-braces-around-statements\"]\n");
+                ctx.expect(mem.has_value(), "[lints] workspace = true with overrides parses");
+                if (mem) {
+                    ctx.expect(mem->warnings.empty(),
+                               "[lints] workspace = true emits zero warnings");
+                    ctx.expect(mem->lints.workspace, "member lints.workspace == true before resolve");
+                    const auto inh = argo::manifest::resolve_workspace_inheritance(
+                        *mem, *ws_res->workspace, "/ws");
+                    ctx.expect(inh.has_value(), "resolve_workspace_inheritance resolves lints");
+                    ctx.expect(!mem->lints.workspace,
+                               "member lints.workspace cleared after resolution");
+                    ctx.expect_eq(mem->lints.cxx.at("all"), std::string("warn"),
+                                  "inherited cxx.all");
+                    ctx.expect_eq(mem->lints.cxx.at("conversion"), std::string("deny"),
+                                  "inherited cxx.conversion");
+                    ctx.expect_eq(mem->lints.cxx.at("shadow"), std::string("allow"),
+                                  "member override cxx.shadow == allow wins");
+                    ctx.expect_eq(mem->lints.cxx.at("dangling"), std::string("deny"),
+                                  "member addition cxx.dangling == deny preserved");
+                    ctx.expect_eq(mem->lints.clippy_preset, std::string("strict"),
+                                  "inherited clippy preset");
+                    ctx.expect(mem->lints.clippy_checks ==
+                                   std::vector<std::string>{"modernize-use-nullptr",
+                                                            "readability-braces-around-statements"},
+                               "merged clippy checks");
+                }
+
+                // Workspace without [workspace.lints] fails inheritance
+                argo::manifest::WorkspaceConfig empty_ws;
+                auto no_ws_lints = argo::manifest::parse_manifest(
+                    "[package]\nname = \"x\"\nversion = \"0.1.0\"\n[lints]\nworkspace = true\n");
+                ctx.expect(no_ws_lints.has_value(), "member with lints.workspace = true parses");
+                if (no_ws_lints) {
+                    const auto err = argo::manifest::resolve_workspace_inheritance(
+                        *no_ws_lints, empty_ws, "/ws");
+                    ctx.expect(!err.has_value(),
+                               "missing [workspace.lints] fails resolve_workspace_inheritance");
+                }
+            }
+        }
+
+        // Strict validation errors on [lints*] / [workspace.lints*]
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[lints.cxx]\nshadow = \"forbid\"\n")
+                        .has_value(),
+                   "unknown lint level 'forbid' rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[lints.cxx]\nshadow = 1\n")
+                        .has_value(),
+                   "non-string lint level rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[lints.cxx]\n\"-Wall\" = \"warn\"\n")
+                        .has_value(),
+                   "lint key starting with '-' rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[lints.cxx]\n\"bad key\" = \"warn\"\n")
+                        .has_value(),
+                   "lint key with space rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[lints.cxx]\n\"foo=bar\" = \"deny\"\n")
+                        .has_value(),
+                   "lint key with '=' rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[lints.clippy]\npreset = \"ultra\"\n")
+                        .has_value(),
+                   "unknown clippy preset rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[lints.clippy]\npreset = \"\"\n")
+                        .has_value(),
+                   "empty clippy preset string rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[lints.clippy]\nchecks = \"modernize-*\"\n")
+                        .has_value(),
+                   "non-array clippy checks rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[lints.clippy]\nchecks = [\"\"]\n")
+                        .has_value(),
+                   "empty check entry in clippy checks rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                        "[lints]\nworkspace = \"yes\"\n")
+                        .has_value(),
+                   "non-bool lints.workspace rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[workspace]\nmembers = []\n"
+                        "[workspace.lints]\nworkspace = true\n")
+                        .has_value(),
+                   "[workspace.lints] cannot specify workspace = true");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "[workspace]\nmembers = []\n"
+                        "[workspace.lints.cxx]\nconversion = \"error\"\n")
+                        .has_value(),
+                   "invalid level in [workspace.lints.cxx] rejected");
+        ctx.expect(!argo::manifest::parse_manifest(
+                        "lints = \"bad\"\n"
+                        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n")
+                        .has_value(),
+                   "non-table top-level lints rejected");
+    }
+
     return ctx.summary();
 }

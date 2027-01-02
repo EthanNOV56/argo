@@ -379,6 +379,11 @@ std::expected<LoadedWorkspace, std::string> load_workspace(const std::filesystem
 
     // Standalone package (no `[workspace]` section).
     if (!root_manifest->workspace.has_value()) {
+        if (root_manifest->lints.workspace) {
+            return std::unexpected(
+                "package specifies [lints] workspace = true, but no enclosing [workspace] was "
+                "found");
+        }
         LoadedWorkspace out;
         out.root_dir = *ws_root;
         out.is_workspace = false;

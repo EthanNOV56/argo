@@ -293,6 +293,25 @@ int main() {
             ctx.expect(std::ranges::find(dev_opts.defines, "NDEBUG") == dev_opts.defines.end(),
                        "resolve_compile_options(Debug) does not define NDEBUG");
 
+            // [lints.cxx] flags apply across Debug & Release and are deduplicated
+            argo::manifest::Manifest lm = m;
+            lm.build.flags = {"-Wall"};
+            lm.lints.cxx = {{"all", "warn"}, {"conversion", "deny"}, {"unused-parameter", "allow"}};
+            const auto ldev =
+                argo::build::resolve_compile_options(lm, BuildProfile::Debug, proj_dir);
+            const auto lrel =
+                argo::build::resolve_compile_options(lm, BuildProfile::Release, proj_dir);
+            ctx.expect_eq(std::ranges::count(ldev.flags, "-Wall"), std::ptrdiff_t{1},
+                          "lints.cxx -Wall deduplicated against [build].flags in Debug");
+            ctx.expect(std::ranges::find(ldev.flags, "-Werror=conversion") != ldev.flags.end() &&
+                           std::ranges::find(ldev.flags, "-Wno-unused-parameter") !=
+                               ldev.flags.end(),
+                       "lints.cxx flags applied in Debug");
+            ctx.expect(std::ranges::find(lrel.flags, "-Werror=conversion") != lrel.flags.end() &&
+                           std::ranges::find(lrel.flags, "-Wno-unused-parameter") !=
+                               lrel.flags.end(),
+                       "lints.cxx flags applied in Release");
+
             // Issue #7.1: `-UNDEBUG` in [profile.release].flags or [build].flags opts out of NDEBUG
             argo::manifest::Manifest undef_prof = m;
             undef_prof.release_profile.flags.push_back("-UNDEBUG");
@@ -1558,6 +1577,362 @@ int main() {
                 ctx.expect_eq(run2_compile_or_ar_cmds, std::size_t{0},
                               "repeat irim run executes ZERO compiler/linker/ar commands across "
                               "workspace members");
+            }
+
+            // 12. Issue #10: Declarative `[lints.cxx]` (`conversion = "deny"`) + third-party
+            //     `-isystem` header isolation (real Clang E2E):
+            //     - External bare-path dep header with `int x = 3.14;` compiles cleanly via
+            //       `-isystem`, while user code with narrowing conversion fails `-Werror=conversion`.
+            //     - Intra-workspace sibling header stays on `-I` so workspace headers are linted!
+            {
+                argo::process::PosixProcessRunner lint_runner;
+                const auto lint_root = tmp->path() / "lints_isystem_e2e";
+                const auto ext_dep_dir = lint_root / "ext_noisy";
+                const auto app_dir = lint_root / "lint_app";
+
+                ctx.expect(argo::fs::create_directories(ext_dep_dir / "include").has_value(),
+                           "mkdir ext_noisy/include");
+                ctx.expect(argo::fs::create_directories(app_dir / "src").has_value(),
+                           "mkdir lint_app/src");
+
+                ctx.expect(argo::fs::write_text_file(
+                               ext_dep_dir / "include" / "noisy.hpp",
+                               "#pragma once\n"
+                               "inline int noisy_value() {\n"
+                               "    int x = 3.14;\n"
+                               "    return x;\n"
+                               "}\n")
+                               .has_value(),
+                           "write ext_noisy/include/noisy.hpp with implicit narrowing conversion");
+
+                ctx.expect(argo::fs::write_text_file(
+                               app_dir / "Argo.toml",
+                               "[package]\n"
+                               "name = \"lint_app\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[lints.cxx]\n"
+                               "conversion = \"deny\"\n\n"
+                               "[dependencies]\n"
+                               "ext_noisy = { path = \"../ext_noisy\", "
+                               "include_dirs = [\"include\"] }\n")
+                               .has_value(),
+                           "write lint_app Argo.toml");
+
+                ctx.expect(argo::fs::write_text_file(
+                               app_dir / "src" / "main.cpp",
+                               "#include \"noisy.hpp\"\n"
+                               "int main() { return noisy_value() == 3 ? 0 : 1; }\n")
+                               .has_value(),
+                           "write clean lint_app src/main.cpp");
+
+                argo::build::BuildExecOptions lint_exec;
+                lint_exec.lockfile_dir = app_dir;
+                lint_exec.write_lockfile = false;
+
+                const auto ok_build = argo::build::build_project(
+                    app_dir, BuildProfile::Debug, real_tc, lint_runner, 2, lint_exec);
+                ctx.expect(ok_build.has_value(),
+                           ok_build ? "build with [lints.cxx] conversion=deny succeeds when "
+                                      "narrowing conversion is in external -isystem header"
+                                    : ("lints -isystem build failed: " + ok_build.error()));
+                if (ok_build) {
+                    std::error_code canon_ec;
+                    const std::string ext_inc =
+                        std::filesystem::weakly_canonical(ext_dep_dir / "include", canon_ec)
+                            .string();
+                    const auto has_in = [](const std::vector<std::string>& dirs,
+                                           std::string_view needle) {
+                        return std::ranges::any_of(dirs, [needle](const std::string& d) {
+                            std::error_code item_ec;
+                            return std::filesystem::weakly_canonical(d, item_ec).string() == needle;
+                        });
+                    };
+                    ctx.expect(has_in(ok_build->effective_opts.system_include_dirs, ext_inc),
+                               "external dep include dir placed in system_include_dirs (-isystem)");
+                    ctx.expect(!has_in(ok_build->effective_opts.include_dirs, ext_inc),
+                               "external dep include dir excluded from user include_dirs (-I)");
+                }
+
+                // Now introduce an implicit narrowing conversion in user code -> MUST FAIL!
+                ctx.expect(argo::fs::write_text_file(
+                               app_dir / "src" / "main.cpp",
+                               "#include \"noisy.hpp\"\n"
+                               "int main() {\n"
+                               "    int bad = 2.71;\n"
+                               "    return noisy_value() + bad;\n"
+                               "}\n")
+                               .has_value(),
+                           "write lint_app src/main.cpp with user narrowing conversion");
+
+                const auto bad_build = argo::build::build_project(
+                    app_dir, BuildProfile::Debug, real_tc, lint_runner, 2, lint_exec);
+                ctx.expect(!bad_build.has_value(),
+                           "build with [lints.cxx] conversion=deny FAILS on user narrowing "
+                           "conversion");
+
+                // Intra-workspace sibling header stays on `-I` and IS linted via
+                // `[workspace.lints.cxx]` + `[lints] workspace = true`!
+                const auto ws_lint_root = lint_root / "lint_ws";
+                const auto ws_lib = ws_lint_root / "crates" / "ws_lib";
+                const auto ws_app = ws_lint_root / "crates" / "ws_app";
+                ctx.expect(argo::fs::create_directories(ws_lib / "include").has_value(),
+                           "mkdir ws_lib/include");
+                ctx.expect(argo::fs::create_directories(ws_lib / "src").has_value(),
+                           "mkdir ws_lib/src");
+                ctx.expect(argo::fs::create_directories(ws_app / "src").has_value(),
+                           "mkdir ws_app/src");
+
+                ctx.expect(argo::fs::write_text_file(
+                               ws_lint_root / "Argo.toml",
+                               "[workspace]\n"
+                               "members = [\"crates/ws_lib\", \"crates/ws_app\"]\n\n"
+                               "[workspace.lints.cxx]\n"
+                               "conversion = \"deny\"\n")
+                               .has_value(),
+                           "write lint_ws Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               ws_lib / "Argo.toml",
+                               "[package]\n"
+                               "name = \"ws_lib\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n")
+                               .has_value(),
+                           "write ws_lib Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               ws_lib / "include" / "ws_hdr.hpp",
+                               "#pragma once\n"
+                               "inline int ws_narrow() {\n"
+                               "    int y = 3.14;\n"
+                               "    return y;\n"
+                               "}\n")
+                               .has_value(),
+                           "write ws_lib/include/ws_hdr.hpp with narrowing conversion");
+                ctx.expect(argo::fs::write_text_file(
+                               ws_lib / "src" / "lib.cppm",
+                               "export module ws_lib;\nexport int ws_ok() { return 1; }\n")
+                               .has_value(),
+                           "write ws_lib/src/lib.cppm");
+                ctx.expect(argo::fs::write_text_file(
+                               ws_app / "Argo.toml",
+                               "[package]\n"
+                               "name = \"ws_app\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[lints]\n"
+                               "workspace = true\n\n"
+                               "[dependencies]\n"
+                               "ws_lib = { path = \"../ws_lib\" }\n")
+                               .has_value(),
+                           "write ws_app Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               ws_app / "src" / "main.cpp",
+                               "#include \"ws_hdr.hpp\"\n"
+                               "int main() { return ws_narrow(); }\n")
+                               .has_value(),
+                           "write ws_app/src/main.cpp");
+
+                argo::build::BuildExecOptions ws_lint_exec;
+                ws_lint_exec.target_root_override = ws_lint_root / "target";
+                ws_lint_exec.lockfile_dir = ws_lint_root;
+                ws_lint_exec.write_lockfile = false;
+
+                const auto ws_bad = argo::build::build_project(
+                    ws_app, BuildProfile::Debug, real_tc, lint_runner, 2, ws_lint_exec);
+                ctx.expect(!ws_bad.has_value(),
+                           "intra-workspace sibling header stays on -I and fails "
+                           "[workspace.lints.cxx] conversion=deny");
+            }
+
+            // 13. Feature Macro Cross-Package Isolation (real Clang E2E):
+            //     `dep_feat = { path = "../dep_feat", features = ["simd"] }` defines
+            //     `ARGO_FEATURE_SIMD` inside `dep_feat` ONLY, leaving it UNDEFINED in the
+            //     downstream consumer!
+            {
+                argo::process::PosixProcessRunner feat_runner;
+                const auto feat_root = tmp->path() / "feature_isolation_e2e";
+                const auto dep_dir = feat_root / "dep_feat";
+                const auto cons_dir = feat_root / "feat_consumer";
+
+                ctx.expect(argo::fs::create_directories(dep_dir / "src").has_value(),
+                           "mkdir dep_feat/src");
+                ctx.expect(argo::fs::create_directories(cons_dir / "src").has_value(),
+                           "mkdir feat_consumer/src");
+
+                ctx.expect(argo::fs::write_text_file(
+                               dep_dir / "Argo.toml",
+                               "[package]\n"
+                               "name = \"dep_feat\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[features]\n"
+                               "simd = []\n")
+                               .has_value(),
+                           "write dep_feat Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               dep_dir / "src" / "lib.cppm",
+                               "export module dep_feat;\n\n"
+                               "export int dep_has_simd() {\n"
+                               "#ifdef ARGO_FEATURE_SIMD\n"
+                               "    return 1;\n"
+                               "#else\n"
+                               "    return 0;\n"
+                               "#endif\n"
+                               "}\n")
+                               .has_value(),
+                           "write dep_feat src/lib.cppm");
+
+                ctx.expect(argo::fs::write_text_file(
+                               cons_dir / "Argo.toml",
+                               "[package]\n"
+                               "name = \"feat_consumer\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[dependencies]\n"
+                               "dep_feat = { path = \"../dep_feat\", features = [\"simd\"] }\n")
+                               .has_value(),
+                           "write feat_consumer Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               cons_dir / "src" / "main.cpp",
+                               "import dep_feat;\n\n"
+                               "int main() {\n"
+                               "#ifdef ARGO_FEATURE_SIMD\n"
+                               "    return 99;\n"
+                               "#else\n"
+                               "    return dep_has_simd() == 1 ? 0 : 2;\n"
+                               "#endif\n"
+                               "}\n")
+                               .has_value(),
+                           "write feat_consumer src/main.cpp");
+
+                argo::build::BuildExecOptions feat_exec;
+                feat_exec.lockfile_dir = cons_dir;
+                feat_exec.write_lockfile = false;
+
+                const auto feat_built = argo::build::build_project(
+                    cons_dir, BuildProfile::Debug, real_tc, feat_runner, 2, feat_exec);
+                ctx.expect(feat_built.has_value(),
+                           feat_built ? "feature-isolated build succeeded"
+                                      : ("feature-isolated build failed: " + feat_built.error()));
+                if (feat_built) {
+                    const bool leaked =
+                        std::ranges::any_of(feat_built->effective_opts.defines,
+                                            [](const std::string& d) {
+                                                return d.starts_with("ARGO_FEATURE_SIMD");
+                                            });
+                    ctx.expect(!leaked,
+                               "ARGO_FEATURE_SIMD does not leak into consumer effective_opts");
+                }
+
+                const std::vector<std::string> no_args;
+                const auto feat_rc = argo::build::run_project(
+                    cons_dir, BuildProfile::Debug, no_args, real_tc, feat_runner, 2, "",
+                    feat_exec);
+                ctx.expect(feat_rc.has_value() && *feat_rc == 0,
+                           "dep sees ARGO_FEATURE_SIMD while consumer leaves it undefined");
+            }
+
+            // 14. BMI-Only `check_project` (real Clang E2E):
+            //     `check_project` on a package with a library dependency compiles ONLY the
+            //     dependency's `.pcm` BMI, emitting ZERO dependency `.o` and `.a` files,
+            //     while a subsequent `build_project` still succeeds cleanly!
+            {
+                argo::process::PosixProcessRunner chk_runner;
+                const auto chk_root = tmp->path() / "bmi_only_check_e2e";
+                const auto dep_dir = chk_root / "chk_dep";
+                const auto app_dir = chk_root / "chk_app";
+
+                ctx.expect(argo::fs::create_directories(dep_dir / "src").has_value(),
+                           "mkdir chk_dep/src");
+                ctx.expect(argo::fs::create_directories(app_dir / "src").has_value(),
+                           "mkdir chk_app/src");
+
+                ctx.expect(argo::fs::write_text_file(
+                               dep_dir / "Argo.toml",
+                               "[package]\n"
+                               "name = \"chk_dep\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n")
+                               .has_value(),
+                           "write chk_dep Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               dep_dir / "src" / "lib.cppm",
+                               "export module chk_dep;\n"
+                               "export int dep_val() { return 42; }\n")
+                               .has_value(),
+                           "write chk_dep src/lib.cppm");
+                ctx.expect(argo::fs::write_text_file(
+                               dep_dir / "src" / "extra.cpp",
+                               "int dep_extra_helper() { return 7; }\n")
+                               .has_value(),
+                           "write chk_dep src/extra.cpp");
+                ctx.expect(argo::fs::write_text_file(
+                               dep_dir / "src" / "c_helper.c",
+                               "int dep_c_helper(void) { return 3; }\n")
+                               .has_value(),
+                           "write chk_dep src/c_helper.c");
+
+                ctx.expect(argo::fs::write_text_file(
+                               app_dir / "Argo.toml",
+                               "[package]\n"
+                               "name = \"chk_app\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[dependencies]\n"
+                               "chk_dep = { path = \"../chk_dep\" }\n")
+                               .has_value(),
+                           "write chk_app Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               app_dir / "src" / "main.cpp",
+                               "import chk_dep;\n"
+                               "int main() { return dep_val() == 42 ? 0 : 1; }\n")
+                               .has_value(),
+                           "write chk_app src/main.cpp");
+
+                const auto chk_res = argo::build::check_project(
+                    app_dir, BuildProfile::Debug, real_tc, chk_runner, 2);
+                ctx.expect(chk_res.has_value(),
+                           chk_res ? "BMI-only check_project succeeded"
+                                   : ("BMI-only check_project failed: " + chk_res.error()));
+
+                const auto deps_dir = app_dir / "target" / "debug" / "deps";
+                const auto dep_out_dir = deps_dir / "chk_dep";
+                const auto dep_pcm = dep_out_dir / "pcm" / "chk_dep.pcm";
+                ctx.expect(argo::fs::exists(dep_pcm).value_or(false),
+                           "check_project produced dependency BMI chk_dep.pcm");
+
+                std::size_t dep_obj_count = 0;
+                std::size_t dep_archive_count = 0;
+                std::error_code walk_ec;
+                if (std::filesystem::is_directory(deps_dir, walk_ec) && !walk_ec) {
+                    for (std::filesystem::recursive_directory_iterator it(deps_dir, walk_ec), end;
+                         it != end && !walk_ec; it.increment(walk_ec)) {
+                        std::error_code item_ec;
+                        if (!it->is_regular_file(item_ec) || item_ec) {
+                            continue;
+                        }
+                        const auto ext = it->path().extension();
+                        if (ext == ".o") {
+                            ++dep_obj_count;
+                        } else if (ext == ".a") {
+                            ++dep_archive_count;
+                        }
+                    }
+                }
+                ctx.expect_eq(dep_obj_count, std::size_t{0},
+                              "BMI-only check_project emitted ZERO dependency .o files");
+                ctx.expect_eq(dep_archive_count, std::size_t{0},
+                              "BMI-only check_project emitted ZERO dependency .a archives");
+
+                // Subsequent full build_project must still compile dep .o + .a and link cleanly!
+                const auto full_built = argo::build::build_project(
+                    app_dir, BuildProfile::Debug, real_tc, chk_runner, 2);
+                ctx.expect(full_built.has_value() && full_built->executable.has_value(),
+                           full_built ? "build_project succeeds after BMI-only check_project"
+                                      : ("build_project after check failed: " +
+                                         full_built.error()));
+                ctx.expect(argo::fs::exists(deps_dir / "libchk_dep.a").value_or(false),
+                           "subsequent build_project creates libchk_dep.a");
             }
         }
     }

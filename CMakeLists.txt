@@ -41,7 +41,7 @@ endif()
 # Shared compiler & linker flags (INTERFACE library = no compiled code of its own)
 add_library(argo_options INTERFACE)
 target_compile_options(argo_options INTERFACE
-    -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror=return-type
+    -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror=return-type -Wdeprecated-copy-dtor
     $<$<AND:$<CONFIG:Debug>,$<BOOL:${_argo_default_asan}>>:-fsanitize=address,undefined -fno-omit-frame-pointer>
     $<$<BOOL:${ARGO_BUILD_FUZZERS}>:-fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer>
 )
@@ -103,6 +103,8 @@ target_sources(argo_core
         src/build/test_runner.cppm
         src/build/fuzz.cppm
         src/build/metadata.cppm
+        src/build/bench_baseline.cppm
+        src/build/bloat.cppm
         src/build/build.cppm
         src/cli/scaffold.cppm
         src/cli/completions.cppm
@@ -194,6 +196,8 @@ set(ARGO_CORE_TESTS
     sparse_registry_test
     fuzz_cmd_test
     metadata_test
+    bench_baseline_test
+    bloat_test
     e2e_v05_test
 )
 

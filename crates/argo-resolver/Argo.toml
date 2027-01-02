@@ -6,7 +6,7 @@ license = { workspace = true }
 description = "PubGrub CDCL dependency solver, Git source cache, and sharded Git Index Registry client for Argo"
 
 [build]
-flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type"]
+flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type", "-Wdeprecated-copy-dtor"]
 
 [dependencies]
 argo-core = { workspace = true }

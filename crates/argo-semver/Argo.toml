@@ -6,4 +6,4 @@ license = { workspace = true }
 description = "SemVer 2.0 parser, canonical disjoint-interval VersionSet algebra, and Cargo VersionReq matcher"
 
 [build]
-flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type"]
+flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type", "-Wdeprecated-copy-dtor"]

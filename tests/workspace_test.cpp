@@ -472,5 +472,120 @@ int main() {
         }
     }
 
+    // 9. Issue #10: `[lints] workspace = true` inheritance from `[workspace.lints]`
+    {
+        auto tmp = argo::test::TempDir::create("workspace_lints_inherit");
+        ctx.expect(tmp.has_value(), "TempDir created for workspace lints inheritance test");
+        if (tmp) {
+            const auto ws_root = tmp->path();
+            write_file_checked(ctx, ws_root / "Argo.toml",
+                               "[workspace]\n"
+                               "members = [\"crates/*\"]\n\n"
+                               "[workspace.lints.cxx]\n"
+                               "all = \"warn\"\n"
+                               "conversion = \"deny\"\n"
+                               "shadow = \"deny\"\n\n"
+                               "[workspace.lints.clippy]\n"
+                               "preset = \"recommended\"\n"
+                               "checks = [\"modernize-use-nullptr\"]\n");
+            write_file_checked(ctx, ws_root / "crates/inherited/Argo.toml",
+                               "[package]\n"
+                               "name = \"inherited\"\n"
+                               "version = \"0.1.0\"\n\n"
+                               "[lints]\n"
+                               "workspace = true\n");
+            write_file_checked(ctx, ws_root / "crates/overridden/Argo.toml",
+                               "[package]\n"
+                               "name = \"overridden\"\n"
+                               "version = \"0.1.0\"\n\n"
+                               "[lints]\n"
+                               "workspace = true\n\n"
+                               "[lints.cxx]\n"
+                               "shadow = \"allow\"\n"
+                               "dangling = \"deny\"\n\n"
+                               "[lints.clippy]\n"
+                               "preset = \"strict\"\n"
+                               "checks = [\"readability-braces-around-statements\"]\n");
+            write_file_checked(ctx, ws_root / "crates/plain/Argo.toml",
+                               "[package]\n"
+                               "name = \"plain\"\n"
+                               "version = \"0.1.0\"\n");
+
+            const auto loaded = argo::build::load_workspace(ws_root);
+            ctx.expect(loaded.has_value(), "workspace with [workspace.lints] loads cleanly");
+            if (loaded) {
+                ctx.expect_eq(loaded->members.size(), std::size_t{3}, "3 lint workspace members");
+                for (const auto& m : loaded->members) {
+                    if (m.name == "inherited") {
+                        ctx.expect(!m.manifest.lints.workspace,
+                                   "inherited member workspace flag cleared");
+                        ctx.expect_eq(m.manifest.lints.cxx.size(), std::size_t{3},
+                                      "inherited member got all 3 cxx lints");
+                        ctx.expect_eq(m.manifest.lints.cxx.at("conversion"), std::string("deny"),
+                                      "inherited conversion = deny");
+                        ctx.expect_eq(m.manifest.lints.cxx.at("shadow"), std::string("deny"),
+                                      "inherited shadow = deny");
+                        ctx.expect_eq(m.manifest.lints.clippy_preset, std::string("recommended"),
+                                      "inherited clippy preset");
+                        ctx.expect(m.manifest.lints.clippy_checks ==
+                                       std::vector<std::string>{"modernize-use-nullptr"},
+                                   "inherited clippy checks");
+                    } else if (m.name == "overridden") {
+                        ctx.expect(!m.manifest.lints.workspace,
+                                   "overridden member workspace flag cleared");
+                        ctx.expect_eq(m.manifest.lints.cxx.at("all"), std::string("warn"),
+                                      "overridden member kept ws all = warn");
+                        ctx.expect_eq(m.manifest.lints.cxx.at("shadow"), std::string("allow"),
+                                      "overridden member changed shadow -> allow");
+                        ctx.expect_eq(m.manifest.lints.cxx.at("dangling"), std::string("deny"),
+                                      "overridden member added dangling = deny");
+                        ctx.expect_eq(m.manifest.lints.clippy_preset, std::string("strict"),
+                                      "overridden member clippy preset -> strict");
+                        ctx.expect(
+                            m.manifest.lints.clippy_checks ==
+                                std::vector<std::string>{"modernize-use-nullptr",
+                                                         "readability-braces-around-statements"},
+                            "overridden member merged clippy checks");
+                    } else if (m.name == "plain") {
+                        ctx.expect(m.manifest.lints.cxx.empty() &&
+                                       m.manifest.lints.clippy_preset.empty(),
+                                   "member without [lints] does not inherit workspace lints");
+                    }
+                }
+            }
+        }
+
+        // Error when member uses `[lints] workspace = true` without `[workspace.lints]`
+        auto missing_tmp = argo::test::TempDir::create("workspace_lints_missing");
+        ctx.expect(missing_tmp.has_value(), "TempDir created for missing workspace.lints test");
+        if (missing_tmp) {
+            const auto ws_root = missing_tmp->path();
+            write_file_checked(ctx, ws_root / "Argo.toml",
+                               "[workspace]\nmembers = [\"crates/a\"]\n");
+            write_file_checked(ctx, ws_root / "crates/a/Argo.toml",
+                               "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                               "[lints]\nworkspace = true\n");
+            const auto loaded = argo::build::load_workspace(ws_root);
+            ctx.expect(!loaded.has_value(),
+                       "load_workspace errors when [workspace.lints] is missing");
+            if (!loaded) {
+                ctx.expect(loaded.error().contains("[workspace.lints]"),
+                           "error mentions missing [workspace.lints]");
+            }
+        }
+
+        // Error when standalone package uses `[lints] workspace = true`
+        auto solo_tmp = argo::test::TempDir::create("workspace_lints_solo");
+        ctx.expect(solo_tmp.has_value(), "TempDir created for standalone lints.workspace test");
+        if (solo_tmp) {
+            write_file_checked(ctx, solo_tmp->path() / "Argo.toml",
+                               "[package]\nname = \"solo\"\nversion = \"0.1.0\"\n"
+                               "[lints]\nworkspace = true\n");
+            const auto loaded = argo::build::load_workspace(solo_tmp->path());
+            ctx.expect(!loaded.has_value(),
+                       "standalone package with [lints] workspace = true fails load_workspace");
+        }
+    }
+
     return ctx.summary();
 }

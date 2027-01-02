@@ -6,4 +6,4 @@ license = { workspace = true }
 description = "Core filesystem, DAG, thread pool, process, SHA-256, JSON, TTY UI, and test primitives for Argo"
 
 [build]
-flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type"]
+flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type", "-Wdeprecated-copy-dtor"]

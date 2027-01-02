@@ -11,6 +11,7 @@ int main() {
     argo::test::Context ctx;
     using argo::cli::AddCommand;
     using argo::cli::BenchCommand;
+    using argo::cli::BloatCommand;
     using argo::cli::BuildCommand;
     using argo::cli::CheckCommand;
     using argo::cli::CleanCommand;
@@ -893,20 +894,21 @@ int main() {
                        help.find("fix") != std::string_view::npos &&
                        help.find("watch") != std::string_view::npos &&
                        help.find("completions") != std::string_view::npos &&
-                       help.find("doc") != std::string_view::npos,
+                       help.find("doc") != std::string_view::npos &&
+                       help.find("bloat") != std::string_view::npos,
                    "usage_text documents all new flags and subcommands");
     }
 
     // 13. Issue #1: Subcommand -h/--help, `argo help <subcommand>`, and `usage_text_for`
     {
-        constexpr std::array<std::string_view, 33> kAll33 = {
+        constexpr std::array<std::string_view, 34> kAll34 = {
             "new",     "init",   "build",   "run",      "check",  "clean",   "test",
-            "bench",   "fuzz",   "compdb",  "install",  "uninstall", "fmt",  "clippy",
-            "tree",    "add",    "remove",  "update",   "fetch",  "metadata", "publish",
-            "search",  "yank",   "deny",    "irim",     "doctor", "ide",     "fix",
-            "watch",   "completions", "doc", "version", "help",
+            "bench",   "bloat",  "fuzz",    "compdb",   "install", "uninstall", "fmt",
+            "clippy",  "tree",   "add",     "remove",   "update", "fetch",   "metadata",
+            "publish", "search", "yank",    "deny",     "irim",   "doctor",  "ide",
+            "fix",     "watch",  "completions", "doc",  "version", "help",
         };
-        for (const std::string_view sub : kAll33) {
+        for (const std::string_view sub : kAll34) {
             for (const std::string_view hf : {"--help", "-h"}) {
                 const std::array<std::string_view, 2> args{sub, hf};
                 const auto res = parse_args(args);
@@ -1019,8 +1021,25 @@ int main() {
             ctx.expect(bench_help.has_value() &&
                            bench_help->find("--pin") != std::string_view::npos &&
                            bench_help->find("--repeat") != std::string_view::npos &&
+                           bench_help->find("--save-baseline") != std::string_view::npos &&
+                           bench_help->find("--baseline") != std::string_view::npos &&
+                           bench_help->find("--fail-on-regression") != std::string_view::npos &&
+                           bench_help->find("--format") != std::string_view::npos &&
                            bench_help->find("-- <args...>") != std::string_view::npos,
-                       "usage_text_for(\"bench\") documents --pin, --repeat, -- <args...>");
+                       "usage_text_for(\"bench\") documents pin, repeat, baselines, format, args");
+        }
+        {
+            const auto bloat_help = usage_text_for("bloat");
+            ctx.expect(bloat_help.has_value() &&
+                           bloat_help->find("--release") != std::string_view::npos &&
+                           bloat_help->find("--top") != std::string_view::npos &&
+                           bloat_help->find("--group-by") != std::string_view::npos &&
+                           bloat_help->find("--warn-symbol-size") != std::string_view::npos &&
+                           bloat_help->find("--max-symbol-size") != std::string_view::npos &&
+                           bloat_help->find("--format") != std::string_view::npos &&
+                           bloat_help->find("--bin") != std::string_view::npos &&
+                           bloat_help->find("-j") != std::string_view::npos,
+                       "usage_text_for(\"bloat\") documents all bloat flags");
         }
         {
             const auto clippy_help = usage_text_for("clippy");
@@ -1150,6 +1169,239 @@ int main() {
         const std::array<std::string_view, 3> args{"bench", "--repeat", bad_rep};
         ctx.expect(!parse_args(args).has_value(),
                    std::format("bench rejects invalid --repeat '{}'", bad_rep));
+    }
+
+    // 16. Issue #11: `argo bench` baseline/regression/format flags & `argo bloat` subcommand
+    {
+        const std::array<std::string_view, 1> args{"bench"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "bench defaults succeed");
+        if (res) {
+            const auto* cmd = std::get_if<BenchCommand>(&*res);
+            ctx.expect(cmd != nullptr && !cmd->save_baseline.has_value() &&
+                           !cmd->baseline.has_value() &&
+                           !cmd->fail_on_regression_pct.has_value() && cmd->format == "text",
+                       "bench baseline/format defaults match");
+        }
+    }
+    {
+        const std::array<std::string_view, 5> args{"bench", "--save-baseline", "main", "--format",
+                                                   "json"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "bench --save-baseline main --format json succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<BenchCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->save_baseline == std::optional<std::string>{"main"} &&
+                           !cmd->baseline.has_value() && !cmd->fail_on_regression_pct.has_value() &&
+                           cmd->format == "json",
+                       "bench parses --save-baseline and --format json");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"bench", "--save-baseline=v1.2.0",
+                                                   "--format=text"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() &&
+                       std::get<BenchCommand>(*res).save_baseline ==
+                           std::optional<std::string>{"v1.2.0"} &&
+                       std::get<BenchCommand>(*res).format == "text",
+                   "bench parses equals-form --save-baseline and --format");
+    }
+    {
+        const std::array<std::string_view, 7> args{"bench",
+                                                   "--baseline",
+                                                   "main",
+                                                   "--fail-on-regression",
+                                                   "5%",
+                                                   "--format",
+                                                   "json"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "bench --baseline --fail-on-regression 5% --format json ok");
+        if (res) {
+            const auto* cmd = std::get_if<BenchCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->baseline == std::optional<std::string>{"main"} &&
+                           cmd->fail_on_regression_pct.has_value() &&
+                           std::abs(*cmd->fail_on_regression_pct - 5.0) < 1e-9 &&
+                           cmd->format == "json",
+                       "bench parses --baseline, --fail-on-regression 5%, and --format");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"bench", "--baseline=main",
+                                                   "--fail-on-regression=2.5%"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() &&
+                       std::get<BenchCommand>(*res).fail_on_regression_pct.has_value() &&
+                       std::abs(*std::get<BenchCommand>(*res).fail_on_regression_pct - 2.5) < 1e-9,
+                   "bench parses --fail-on-regression=2.5%");
+    }
+    {
+        const std::array<std::string_view, 5> args{"bench", "--baseline", "main",
+                                                   "--fail-on-regression", "5"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() &&
+                       std::get<BenchCommand>(*res).fail_on_regression_pct.has_value() &&
+                       std::abs(*std::get<BenchCommand>(*res).fail_on_regression_pct - 5.0) < 1e-9,
+                   "bench parses bare numeric --fail-on-regression 5");
+    }
+    {
+        const std::array<std::string_view, 5> args{"bench", "--baseline", "main",
+                                                   "--fail-on-regression", "0%"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() &&
+                       std::get<BenchCommand>(*res).fail_on_regression_pct.has_value() &&
+                       std::abs(*std::get<BenchCommand>(*res).fail_on_regression_pct) < 1e-9,
+                   "bench accepts non-negative zero --fail-on-regression 0%");
+    }
+    {
+        const std::array<std::string_view, 5> args{"bench", "--save-baseline", "a", "--baseline",
+                                                   "b"};
+        ctx.expect(!parse_args(args).has_value(),
+                   "bench rejects --save-baseline combined with --baseline");
+    }
+    {
+        const std::array<std::string_view, 3> args{"bench", "--fail-on-regression", "5%"};
+        ctx.expect(!parse_args(args).has_value(),
+                   "bench rejects --fail-on-regression without --baseline");
+    }
+    for (const std::string_view bad_name : {"", ".", "..", "a/b", "a\\b", "foo..bar", "../evil"}) {
+        const std::array<std::string_view, 3> save_args{"bench", "--save-baseline", bad_name};
+        ctx.expect(!parse_args(save_args).has_value(),
+                   std::format("bench rejects invalid --save-baseline '{}'", bad_name));
+        const std::array<std::string_view, 3> base_args{"bench", "--baseline", bad_name};
+        ctx.expect(!parse_args(base_args).has_value(),
+                   std::format("bench rejects invalid --baseline '{}'", bad_name));
+    }
+    {
+        const std::array<std::string_view, 2> args{"bench", "--save-baseline="};
+        ctx.expect(!parse_args(args).has_value(), "bench rejects empty --save-baseline=");
+    }
+    for (const std::string_view bad_pct :
+         {"-1", "-5%", "-0.5%", "nan", "NaN", "inf", "-inf", "%", ".", ".%", "5%%", "1.2.3",
+          "abc", ""}) {
+        const std::array<std::string_view, 5> args{"bench", "--baseline", "main",
+                                                   "--fail-on-regression", bad_pct};
+        ctx.expect(!parse_args(args).has_value(),
+                   std::format("bench rejects invalid --fail-on-regression '{}'", bad_pct));
+    }
+    for (const std::string_view bad_fmt : {"xml", "yaml", ""}) {
+        const std::array<std::string_view, 3> args{"bench", "--format", bad_fmt};
+        ctx.expect(!parse_args(args).has_value(),
+                   std::format("bench rejects invalid --format '{}'", bad_fmt));
+    }
+
+    // `bloat` subcommand parsing & validation
+    {
+        const std::array<std::string_view, 1> args{"bloat"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "bloat defaults succeed");
+        if (res) {
+            const auto* cmd = std::get_if<BloatCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->profile == BuildProfile::Debug &&
+                           !cmd->jobs.has_value() && cmd->top_n == std::size_t{20} &&
+                           cmd->group_by == "symbol" && !cmd->warn_symbol_size.has_value() &&
+                           !cmd->max_symbol_size.has_value() && cmd->format == "text" &&
+                           !cmd->bin.has_value(),
+                       "bloat default fields match");
+        }
+    }
+    {
+        const std::array<std::string_view, 16> args{"bloat",
+                                                    "--release",
+                                                    "--top",
+                                                    "10",
+                                                    "--group-by",
+                                                    "namespace",
+                                                    "--warn-symbol-size",
+                                                    "16K",
+                                                    "--max-symbol-size",
+                                                    "32K",
+                                                    "--format",
+                                                    "json",
+                                                    "--bin",
+                                                    "my-app",
+                                                    "-j",
+                                                    "4"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "bloat with all options succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<BloatCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->profile == BuildProfile::Release &&
+                           cmd->jobs == std::size_t{4} && cmd->top_n == std::size_t{10} &&
+                           cmd->group_by == "namespace" &&
+                           cmd->warn_symbol_size == std::optional<std::string>{"16K"} &&
+                           cmd->max_symbol_size == std::optional<std::string>{"32K"} &&
+                           cmd->format == "json" &&
+                           cmd->bin == std::optional<std::string>{"my-app"},
+                       "bloat parses all flags accurately");
+        }
+    }
+    {
+        const std::array<std::string_view, 8> args{"bloat",
+                                                   "--top=5",
+                                                   "--group-by=symbol",
+                                                   "--warn-symbol-size=8K",
+                                                   "--max-symbol-size=64K",
+                                                   "--format=text",
+                                                   "--bin=cli",
+                                                   "--jobs=2"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "bloat equals-form options succeed");
+        if (res) {
+            const auto* cmd = std::get_if<BloatCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->top_n == std::size_t{5} &&
+                           cmd->group_by == "symbol" &&
+                           cmd->warn_symbol_size == std::optional<std::string>{"8K"} &&
+                           cmd->max_symbol_size == std::optional<std::string>{"64K"} &&
+                           cmd->format == "text" && cmd->bin == std::optional<std::string>{"cli"} &&
+                           cmd->jobs == std::size_t{2},
+                       "bloat parses equals-form options accurately");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"bloat", "--help"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res) &&
+                       std::get<HelpCommand>(*res).subcommand ==
+                           std::optional<std::string>{"bloat"},
+                   "bloat --help -> HelpCommand{\"bloat\"}");
+    }
+    {
+        const std::array<std::string_view, 2> args{"help", "bloat"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() && std::holds_alternative<HelpCommand>(*res) &&
+                       std::get<HelpCommand>(*res).subcommand ==
+                           std::optional<std::string>{"bloat"},
+                   "help bloat -> HelpCommand{\"bloat\"}");
+    }
+    for (const std::string_view bad_top : {"0", "-1", "abc", ""}) {
+        const std::array<std::string_view, 3> args{"bloat", "--top", bad_top};
+        ctx.expect(!parse_args(args).has_value(),
+                   std::format("bloat rejects invalid --top '{}'", bad_top));
+    }
+    {
+        const std::array<std::string_view, 3> args{"bloat", "--group-by", "file"};
+        ctx.expect(!parse_args(args).has_value(), "bloat rejects invalid --group-by");
+    }
+    {
+        const std::array<std::string_view, 3> args{"bloat", "--format", "yaml"};
+        ctx.expect(!parse_args(args).has_value(), "bloat rejects invalid --format");
+    }
+    {
+        const std::array<std::string_view, 2> args{"bloat", "--warn-symbol-size="};
+        ctx.expect(!parse_args(args).has_value(), "bloat rejects empty --warn-symbol-size=");
+    }
+    {
+        const std::array<std::string_view, 2> args{"bloat", "--max-symbol-size"};
+        ctx.expect(!parse_args(args).has_value(), "bloat rejects missing --max-symbol-size value");
+    }
+    {
+        const std::array<std::string_view, 2> args{"bloat", "--bogus"};
+        ctx.expect(!parse_args(args).has_value(), "bloat rejects unknown flag");
+    }
+    {
+        const std::array<std::string_view, 2> args{"bloat", "extra"};
+        ctx.expect(!parse_args(args).has_value(), "bloat rejects unexpected positional argument");
     }
 
     return ctx.summary();

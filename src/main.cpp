@@ -10,6 +10,7 @@ import argo.features;
 import argo.fs;
 import argo.git_source;
 import argo.global_config;
+import argo.json;
 import argo.manifest;
 import argo.pool;
 import argo.process;
@@ -772,9 +773,15 @@ struct Dispatcher {
             .repeat = cmd.repeat,
         };
 
+        const bool json_mode = (cmd.format == "json");
         int total_passed = 0;
         int total_failed = 0;
+        std::vector<argo::build::BenchBaselineEntry> baseline_entries;
+        std::string effective_lto;
         for (const auto* member : *members) {
+            if (effective_lto.empty() && !member->manifest.release_profile.lto.empty()) {
+                effective_lto = member->manifest.release_profile.lto;
+            }
             reporter.status("Benchmarking", member->name);
             const auto summary = argo::build::bench_project(
                 member->root_dir, cmd.filter, cmd.bench_args, **tc, runner, jobs, exec, bopts);
@@ -782,24 +789,117 @@ struct Dispatcher {
                 return std::unexpected(summary.error());
             }
             for (const auto& br : summary->results) {
-                if (cmd.repeat > 1 && br.run_seconds.size() > 1) {
-                    std::println(
-                        "     Bench `{}` ... {} (median {:.3f}s; min {:.3f}s, max {:.3f}s, N={})",
-                        br.name, br.passed ? "ok" : "FAILED", br.median_seconds, br.min_seconds,
-                        br.max_seconds, br.run_seconds.size());
-                } else {
-                    std::println("     Bench `{}` ... {} ({:.3f}s)", br.name,
-                                 br.passed ? "ok" : "FAILED", br.elapsed_seconds);
+                if (!json_mode) {
+                    if (cmd.repeat > 1 && br.run_seconds.size() > 1) {
+                        std::println(
+                            "     Bench `{}` ... {} (median {:.3f}s; min {:.3f}s, max {:.3f}s, "
+                            "N={})",
+                            br.name, br.passed ? "ok" : "FAILED", br.median_seconds, br.min_seconds,
+                            br.max_seconds, br.run_seconds.size());
+                    } else {
+                        std::println("     Bench `{}` ... {} ({:.3f}s)", br.name,
+                                     br.passed ? "ok" : "FAILED", br.elapsed_seconds);
+                    }
                 }
+                baseline_entries.push_back(argo::build::BenchBaselineEntry{
+                    .package = member->name,
+                    .name = br.name,
+                    .median_seconds = br.median_seconds,
+                    .min_seconds = br.min_seconds,
+                    .max_seconds = br.max_seconds,
+                    .repeat = br.run_seconds.empty() ? cmd.repeat : br.run_seconds.size(),
+                });
             }
             total_passed += summary->passed;
             total_failed += summary->failed;
         }
         sync_workspace_compdb_if_present(*ws, *cfg, **tc, tc_name,
                                          argo::toolchain::BuildProfile::Release, jobs);
-        std::println("bench result: {}. {} passed; {} failed", total_failed == 0 ? "ok" : "FAILED",
-                     total_passed, total_failed);
-        return total_failed == 0 ? 0 : 1;
+        if (!json_mode) {
+            std::println("bench result: {}. {} passed; {} failed",
+                         total_failed == 0 ? "ok" : "FAILED", total_passed, total_failed);
+        }
+
+        if (effective_lto.empty()) {
+            effective_lto = "off";
+        }
+        std::string pgo_mode = "none";
+        if (global.pgo_generate) {
+            pgo_mode = "generate";
+        } else if (global.pgo_use) {
+            pgo_mode = "use:" + global.pgo_use->string();
+        }
+        const auto provenance = argo::build::collect_bench_provenance(
+            cmd.pin_cpus.value_or(""), tc_name, effective_lto, pgo_mode, "release");
+        const auto baseline_dir = ws->root_dir / "target" / "argo-bench";
+
+        bool regression_failed = false;
+        if (cmd.save_baseline && total_failed == 0) {
+            const argo::build::BenchBaseline current{
+                .name = *cmd.save_baseline,
+                .provenance = provenance,
+                .entries = baseline_entries,
+            };
+            const auto saved_path = argo::build::save_bench_baseline(baseline_dir, current);
+            if (!saved_path) {
+                return std::unexpected(saved_path.error());
+            }
+            reporter.status("Saved", std::format("baseline {} -> {}", *cmd.save_baseline,
+                                                 saved_path->string()));
+        }
+
+        if (cmd.baseline) {
+            const auto saved = argo::build::load_bench_baseline(baseline_dir, *cmd.baseline);
+            if (!saved) {
+                return std::unexpected(saved.error());
+            }
+            const argo::build::BenchBaseline current{
+                .name = "current",
+                .provenance = provenance,
+                .entries = baseline_entries,
+            };
+            const double threshold = cmd.fail_on_regression_pct.value_or(5.0);
+            const auto report = argo::build::compare_bench_baseline(*saved, current, threshold);
+            if (json_mode) {
+                std::print("{}", argo::build::format_bench_comparison_json(report));
+            } else {
+                std::print("{}", argo::build::format_bench_comparison_text(report));
+            }
+            if (cmd.fail_on_regression_pct.has_value() && report.regressions > 0) {
+                regression_failed = true;
+            }
+        } else if (json_mode) {
+            argo::json::JsonValue::Object root;
+            root.emplace("schema_version", argo::json::JsonValue{1});
+            root.emplace("passed", argo::json::JsonValue{static_cast<std::int64_t>(total_passed)});
+            root.emplace("failed", argo::json::JsonValue{static_cast<std::int64_t>(total_failed)});
+            argo::json::JsonValue::Object prov;
+            prov.emplace("cpu_model", argo::json::JsonValue{provenance.cpu_model});
+            prov.emplace("pin_cpus", argo::json::JsonValue{provenance.pin_cpus});
+            prov.emplace("compiler", argo::json::JsonValue{provenance.compiler});
+            prov.emplace("lto", argo::json::JsonValue{provenance.lto});
+            prov.emplace("pgo", argo::json::JsonValue{provenance.pgo});
+            prov.emplace("profile", argo::json::JsonValue{provenance.profile});
+            prov.emplace("timestamp", argo::json::JsonValue{provenance.timestamp});
+            root.emplace("provenance", argo::json::JsonValue{std::move(prov)});
+            argo::json::JsonValue::Array arr;
+            arr.reserve(baseline_entries.size());
+            for (const auto& e : baseline_entries) {
+                argo::json::JsonValue::Object item;
+                item.emplace("package", argo::json::JsonValue{e.package});
+                item.emplace("name", argo::json::JsonValue{e.name});
+                item.emplace("median_seconds", argo::json::JsonValue{e.median_seconds});
+                item.emplace("min_seconds", argo::json::JsonValue{e.min_seconds});
+                item.emplace("max_seconds", argo::json::JsonValue{e.max_seconds});
+                item.emplace("repeat", argo::json::JsonValue{static_cast<std::int64_t>(e.repeat)});
+                arr.emplace_back(std::move(item));
+            }
+            root.emplace("entries", argo::json::JsonValue{std::move(arr)});
+            std::println("{}", argo::json::serialize_json(argo::json::JsonValue{std::move(root)},
+                                                          /*pretty=*/true));
+        }
+
+        return (total_failed == 0 && !regression_failed) ? 0 : 1;
     }
 
     [[nodiscard]] Result<int> operator()(const argo::cli::CompdbCommand& cmd) const {
@@ -956,11 +1056,23 @@ struct Dispatcher {
             }
             reporter.status("Checking", std::format("{} ({} unit(s) via clang-tidy)", member->name,
                                                     files->size()));
+            std::string checks_override =
+                argo::manifest::clippy_preset_checks(member->manifest.lints.clippy_preset);
+            for (const auto& chk : member->manifest.lints.clippy_checks) {
+                if (chk.empty()) {
+                    continue;
+                }
+                if (!checks_override.empty()) {
+                    checks_override += ",";
+                }
+                checks_override += chk;
+            }
             argo::build::ClippyOptions copts{
                 .fix = cmd.fix,
                 .quiet = true,
                 .deny_warnings = cmd.deny_warnings,
                 .tidy_override = {},
+                .checks_override = std::move(checks_override),
                 .extra_args = cmd.extra_args,
                 .jobs = jobs,
             };
@@ -2417,6 +2529,151 @@ struct Dispatcher {
         }
         std::println("{}", *json);
         return 0;
+    }
+
+    [[nodiscard]] Result<int> operator()(const argo::cli::BloatCommand& cmd) const {
+        argo::build::BloatOptions bloat_opts;
+        bloat_opts.top_n = cmd.top_n;
+        bloat_opts.group_by = cmd.group_by;
+        bloat_opts.format = cmd.format;
+        if (cmd.warn_symbol_size) {
+            const auto sz = argo::build::parse_byte_size(*cmd.warn_symbol_size);
+            if (!sz) {
+                return std::unexpected(std::format("invalid --warn-symbol-size: {}", sz.error()));
+            }
+            bloat_opts.warn_symbol_size = *sz;
+        }
+        if (cmd.max_symbol_size) {
+            const auto sz = argo::build::parse_byte_size(*cmd.max_symbol_size);
+            if (!sz) {
+                return std::unexpected(std::format("invalid --max-symbol-size: {}", sz.error()));
+            }
+            bloat_opts.max_symbol_size = *sz;
+        }
+
+        const auto ws = load_ws(cwd);
+        if (!ws) {
+            return std::unexpected(ws.error());
+        }
+        const auto members =
+            argo::build::select_workspace_members(*ws, cwd, global.packages, global.workspace);
+        if (!members) {
+            return std::unexpected(members.error());
+        }
+        const auto cfg = load_config(ws->root_dir);
+        if (!cfg) {
+            return std::unexpected(cfg.error());
+        }
+        const std::string tc_name = effective_toolchain_name(*cfg);
+        const auto tc = make_toolchain(tc_name);
+        if (!tc) {
+            return std::unexpected(tc.error());
+        }
+        const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
+        if (auto lk = sync_workspace_lockfile(*ws, *cfg); !lk) {
+            return std::unexpected(lk.error());
+        }
+
+        const std::string profile_str(argo::build::profile_dir_name(cmd.profile));
+        const bool multi_member = members->size() > 1;
+        std::vector<argo::build::BloatReport> reports;
+        bool any_max_exceeded = false;
+
+        for (const auto* member : *members) {
+            auto exec = make_exec_options(*ws, *cfg, tc_name);
+            exec.include_binaries = true;
+            exec.sync_compdb = !ws->is_workspace;
+
+            reporter.status("Building", std::format("{} v{} ({})", member->name,
+                                                    member->manifest.package.version,
+                                                    member->root_dir.string()));
+            const auto built =
+                argo::build::build_project(member->root_dir, cmd.profile, **tc, runner, jobs, exec);
+            if (!built) {
+                return std::unexpected(built.error());
+            }
+
+            std::string bin_name;
+            std::filesystem::path bin_path;
+            if (cmd.bin) {
+                const auto it = built->binaries.find(*cmd.bin);
+                if (it == built->binaries.end()) {
+                    if (multi_member) {
+                        continue;
+                    }
+                    return std::unexpected(std::format("no binary target named '{}'", *cmd.bin));
+                }
+                bin_name = it->first;
+                bin_path = it->second;
+            } else if (built->executable) {
+                bin_path = *built->executable;
+                bin_name = bin_path.filename().string();
+                for (const auto& [name, path] : built->binaries) {
+                    if (path == bin_path) {
+                        bin_name = name;
+                        break;
+                    }
+                }
+            } else if (built->binaries.empty()) {
+                if (multi_member) {
+                    continue;
+                }
+                return std::unexpected(
+                    std::format("package '{}' has no binary target to analyze", member->name));
+            } else {
+                if (multi_member) {
+                    continue;
+                }
+                return std::unexpected(
+                    "multiple binary targets found; specify one with '--bin <name>'");
+            }
+
+            const auto snapshot_path =
+                ws->root_dir / "target" / "argo-bloat" /
+                std::format("{}-{}-{}.json", member->name, bin_name, profile_str);
+            reporter.status("Analyzing", bin_path.string());
+            auto report = argo::build::analyze_binary_bloat(bin_path, bloat_opts, runner,
+                                                            snapshot_path);
+            if (!report) {
+                return std::unexpected(report.error());
+            }
+            if (report->max_exceeded_count > 0) {
+                any_max_exceeded = true;
+            }
+            reports.push_back(std::move(*report));
+        }
+
+        if (reports.empty()) {
+            if (cmd.bin) {
+                return std::unexpected(std::format(
+                    "no binary target named '{}' found in selected workspace members", *cmd.bin));
+            }
+            return std::unexpected("no binary targets found in selected workspace members");
+        }
+
+        if (cmd.format == "json") {
+            if (reports.size() == 1) {
+                std::print("{}", argo::build::format_bloat_json(reports.front(), bloat_opts));
+            } else {
+                std::println("[");
+                for (std::size_t i = 0; i < reports.size(); ++i) {
+                    std::string item = argo::build::format_bloat_json(reports[i], bloat_opts);
+                    while (!item.empty() && (item.back() == '\n' || item.back() == '\r')) {
+                        item.pop_back();
+                    }
+                    std::println("{}{}", item, (i + 1 < reports.size()) ? "," : "");
+                }
+                std::println("]");
+            }
+        } else {
+            for (std::size_t i = 0; i < reports.size(); ++i) {
+                if (i > 0) {
+                    std::println("");
+                }
+                std::print("{}", argo::build::format_bloat_text(reports[i], bloat_opts));
+            }
+        }
+        return any_max_exceeded ? 1 : 0;
     }
 };
 

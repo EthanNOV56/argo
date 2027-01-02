@@ -196,14 +196,33 @@ struct UpdateCommand {
     bool dry_run = false;
 };
 
-// Parsed representation of `argo bench [-j <N>] [--pin <cpu-list>] [--repeat <N>] [filter] [--
-// <args...>]`.
+// Parsed representation of `argo bench [-j <N>] [--pin <cpu-list>] [--repeat <N>]
+// [--save-baseline <name> | --baseline <name> [--fail-on-regression <pct>]]
+// [--format <text|json>] [filter] [-- <args...>]`.
 struct BenchCommand {
     std::optional<std::size_t> jobs = std::nullopt;
     std::string filter = {};
     std::vector<std::string> bench_args = {};
     std::optional<std::string> pin_cpus = std::nullopt;
     std::size_t repeat = 1;
+    std::optional<std::string> save_baseline = std::nullopt;
+    std::optional<std::string> baseline = std::nullopt;
+    std::optional<double> fail_on_regression_pct = std::nullopt;
+    std::string format = "text";
+};
+
+// Parsed representation of `argo bloat [--release] [-j <N>] [--top <N>]
+// [--group-by <symbol|namespace>] [--warn-symbol-size <size>] [--max-symbol-size <size>]
+// [--format <text|json>] [--bin <name>]`.
+struct BloatCommand {
+    argo::toolchain::BuildProfile profile = argo::toolchain::BuildProfile::Debug;
+    std::optional<std::size_t> jobs = std::nullopt;
+    std::size_t top_n = 20;
+    std::string group_by = "symbol";
+    std::optional<std::string> warn_symbol_size = std::nullopt;
+    std::optional<std::string> max_symbol_size = std::nullopt;
+    std::string format = "text";
+    std::optional<std::string> bin = std::nullopt;
 };
 
 // Parsed representation of `argo publish [--registry <name>] [--dry-run] [--allow-dirty]
@@ -321,7 +340,7 @@ using Command =
     std::variant<NewCommand, InitCommand, BuildCommand, RunCommand, CheckCommand, CleanCommand,
                  TestCommand, CompdbCommand, InstallCommand, UninstallCommand, FmtCommand,
                  ClippyCommand, TreeCommand, AddCommand, RemoveCommand, UpdateCommand, BenchCommand,
-                 PublishCommand, SearchCommand, YankCommand, DenyCommand, IrimCommand,
+                 BloatCommand, PublishCommand, SearchCommand, YankCommand, DenyCommand, IrimCommand,
                  DoctorCommand, FixCommand, WatchCommand, CompletionsCommand, DocCommand,
                  IdeCommand, FuzzCommand, FetchCommand, MetadataCommand, VersionCommand,
                  HelpCommand>;
@@ -1397,6 +1416,71 @@ parse_update_args(std::span<const std::string_view> rest, GlobalParseState& gsta
     return {};
 }
 
+[[nodiscard]] std::expected<void, std::string>
+validate_baseline_name(std::string_view raw, std::string_view flag_name) {
+    if (raw.empty() || raw == "." || raw.find('/') != std::string_view::npos ||
+        raw.find('\\') != std::string_view::npos || raw.find("..") != std::string_view::npos) {
+        return std::unexpected(std::format(
+            "invalid {} value '{}': baseline name must be non-empty and must not contain '/', "
+            "'\\', or '..'",
+            flag_name, raw));
+    }
+    return {};
+}
+
+[[nodiscard]] std::expected<double, std::string>
+parse_non_negative_percentage(std::string_view raw) {
+    std::string_view num = raw;
+    if (!num.empty() && num.back() == '%') {
+        num.remove_suffix(1);
+    }
+    if (num.empty()) {
+        return std::unexpected(std::format(
+            "invalid --fail-on-regression value '{}': expected a non-negative percentage "
+            "(e.g. '5%', '5', '2.5%')",
+            raw));
+    }
+    bool seen_dot = false;
+    bool seen_digit = false;
+    double value = 0.0;
+    double frac_scale = 0.1;
+    for (const char c : num) {
+        if (c >= '0' && c <= '9') {
+            seen_digit = true;
+            const double digit = static_cast<double>(c - '0');
+            if (!seen_dot) {
+                value = value * 10.0 + digit;
+            } else {
+                value += digit * frac_scale;
+                frac_scale *= 0.1;
+            }
+        } else if (c == '.' && !seen_dot) {
+            seen_dot = true;
+        } else {
+            return std::unexpected(std::format(
+                "invalid --fail-on-regression value '{}': expected a non-negative percentage "
+                "(e.g. '5%', '5', '2.5%')",
+                raw));
+        }
+    }
+    if (!seen_digit || !std::isfinite(value) || value < 0.0) {
+        return std::unexpected(std::format(
+            "invalid --fail-on-regression value '{}': expected a non-negative percentage "
+            "(e.g. '5%', '5', '2.5%')",
+            raw));
+    }
+    return value;
+}
+
+[[nodiscard]] std::expected<void, std::string>
+validate_output_format(std::string_view raw, std::string_view cmd_name) {
+    if (raw != "text" && raw != "json") {
+        return std::unexpected(std::format(
+            "invalid --format value '{}' for '{}' (expected 'text' or 'json')", raw, cmd_name));
+    }
+    return {};
+}
+
 [[nodiscard]] std::expected<Command, std::string>
 parse_bench_args(std::span<const std::string_view> rest, GlobalParseState& gstate) {
     BenchCommand cmd;
@@ -1438,6 +1522,47 @@ parse_bench_args(std::span<const std::string_view> rest, GlobalParseState& gstat
             cmd.repeat = *n;
             continue;
         }
+        if (auto save_val = try_parse_value_flag(rest, i, "--save-baseline")) {
+            if (!*save_val) {
+                return std::unexpected(save_val->error());
+            }
+            if (auto ok = validate_baseline_name(**save_val, "--save-baseline"); !ok) {
+                return std::unexpected(ok.error());
+            }
+            cmd.save_baseline = std::string(**save_val);
+            continue;
+        }
+        if (auto base_val = try_parse_value_flag(rest, i, "--baseline")) {
+            if (!*base_val) {
+                return std::unexpected(base_val->error());
+            }
+            if (auto ok = validate_baseline_name(**base_val, "--baseline"); !ok) {
+                return std::unexpected(ok.error());
+            }
+            cmd.baseline = std::string(**base_val);
+            continue;
+        }
+        if (auto reg_val = try_parse_value_flag(rest, i, "--fail-on-regression")) {
+            if (!*reg_val) {
+                return std::unexpected(reg_val->error());
+            }
+            const auto pct = parse_non_negative_percentage(**reg_val);
+            if (!pct) {
+                return std::unexpected(pct.error());
+            }
+            cmd.fail_on_regression_pct = *pct;
+            continue;
+        }
+        if (auto fmt_val = try_parse_value_flag(rest, i, "--format")) {
+            if (!*fmt_val) {
+                return std::unexpected(fmt_val->error());
+            }
+            if (auto ok = validate_output_format(**fmt_val, "bench"); !ok) {
+                return std::unexpected(ok.error());
+            }
+            cmd.format = std::string(**fmt_val);
+            continue;
+        }
         if (auto j = try_parse_jobs_flag(rest, i)) {
             if (!*j) {
                 return std::unexpected(j->error());
@@ -1449,6 +1574,97 @@ parse_bench_args(std::span<const std::string_view> rest, GlobalParseState& gstat
             cmd.filter = std::string(arg);
         } else {
             return std::unexpected(std::format("unexpected argument '{}' for 'bench'", arg));
+        }
+    }
+    if (cmd.save_baseline.has_value() && cmd.baseline.has_value()) {
+        return std::unexpected(
+            "cannot specify both '--save-baseline' and '--baseline' for 'bench'");
+    }
+    if (cmd.fail_on_regression_pct.has_value() && !cmd.baseline.has_value()) {
+        return std::unexpected(
+            "'--fail-on-regression' requires '--baseline <name>' for 'bench'");
+    }
+    return cmd;
+}
+
+[[nodiscard]] std::expected<Command, std::string>
+parse_bloat_args(std::span<const std::string_view> rest, GlobalParseState& gstate) {
+    BloatCommand cmd;
+    for (std::size_t i = 0; i < rest.size(); ++i) {
+        if (auto g = try_parse_global_flag(rest, i, gstate)) {
+            if (!*g) {
+                return std::unexpected(g->error());
+            }
+            continue;
+        }
+        if (auto j = try_parse_jobs_flag(rest, i)) {
+            if (!*j) {
+                return std::unexpected(j->error());
+            }
+            cmd.jobs = **j;
+            continue;
+        }
+        if (auto top_val = try_parse_value_flag(rest, i, "--top")) {
+            if (!*top_val) {
+                return std::unexpected(top_val->error());
+            }
+            const auto n = parse_positive_usize(**top_val, "top count");
+            if (!n) {
+                return std::unexpected(n.error());
+            }
+            cmd.top_n = *n;
+            continue;
+        }
+        if (auto grp_val = try_parse_value_flag(rest, i, "--group-by")) {
+            if (!*grp_val) {
+                return std::unexpected(grp_val->error());
+            }
+            if (**grp_val != "symbol" && **grp_val != "namespace") {
+                return std::unexpected(std::format(
+                    "invalid --group-by value '{}' for 'bloat' (expected 'symbol' or 'namespace')",
+                    **grp_val));
+            }
+            cmd.group_by = std::string(**grp_val);
+            continue;
+        }
+        if (auto warn_val = try_parse_value_flag(rest, i, "--warn-symbol-size")) {
+            if (!*warn_val) {
+                return std::unexpected(warn_val->error());
+            }
+            cmd.warn_symbol_size = std::string(**warn_val);
+            continue;
+        }
+        if (auto max_val = try_parse_value_flag(rest, i, "--max-symbol-size")) {
+            if (!*max_val) {
+                return std::unexpected(max_val->error());
+            }
+            cmd.max_symbol_size = std::string(**max_val);
+            continue;
+        }
+        if (auto fmt_val = try_parse_value_flag(rest, i, "--format")) {
+            if (!*fmt_val) {
+                return std::unexpected(fmt_val->error());
+            }
+            if (auto ok = validate_output_format(**fmt_val, "bloat"); !ok) {
+                return std::unexpected(ok.error());
+            }
+            cmd.format = std::string(**fmt_val);
+            continue;
+        }
+        if (auto bin_val = try_parse_value_flag(rest, i, "--bin")) {
+            if (!*bin_val) {
+                return std::unexpected(bin_val->error());
+            }
+            cmd.bin = std::string(**bin_val);
+            continue;
+        }
+        const std::string_view arg = rest[i];
+        if (arg == "--release") {
+            cmd.profile = argo::toolchain::BuildProfile::Release;
+        } else if (arg.starts_with('-')) {
+            return std::unexpected(std::format("unknown option '{}' for 'bloat'", arg));
+        } else {
+            return std::unexpected(std::format("unexpected argument '{}' for 'bloat'", arg));
         }
     }
     return cmd;
@@ -1968,7 +2184,7 @@ struct SubcommandHelpEntry {
     std::string_view text;
 };
 
-constexpr std::array<SubcommandHelpEntry, 33> kSubcommandHelp = {{
+constexpr std::array<SubcommandHelpEntry, 34> kSubcommandHelp = {{
     {"new",
      "Create a new C++23 Argo project directory\n\n"
      "Usage:\n"
@@ -2110,17 +2326,45 @@ constexpr std::array<SubcommandHelpEntry, 33> kSubcommandHelp = {{
      "  argo bench [options] [filter] [-- <args...>]\n\n"
      "Description:\n"
      "  Builds benchmark targets under benches/ in Release mode and runs them\n"
-     "  sequentially with optional CPU affinity pinning and multi-run repetition.\n\n"
+     "  sequentially with optional CPU affinity pinning, multi-run repetition,\n"
+     "  baseline saving/comparison, and CI regression gating.\n\n"
      "Options:\n"
      "  -j, --jobs <N>                  Maximum parallel compilation jobs\n"
      "  --pin <cpu-list>                Pin benchmark execution to CPUs (e.g. 0, 0-3, 0,2-5)\n"
      "  --repeat <N>                    Repeat each benchmark target N times (>= 1, default: 1)\n"
+     "  --save-baseline <name>          Save benchmark timings under target/bench-baselines/<name>\n"
+     "  --baseline <name>               Compare benchmark timings against a saved baseline\n"
+     "  --fail-on-regression <pct>      Exit non-zero if regression exceeds <pct> (requires --baseline)\n"
+     "  --format <text|json>            Output format (default: text)\n"
      "  [filter]                        Substring filter for benchmark target names\n"
      "  -- <args...>                    Arguments forwarded verbatim to benchmark binaries\n"
      "  -h, --help                      Show help for 'bench'\n\n"
      "Examples:\n"
      "  argo bench\n"
+     "  argo bench --save-baseline main\n"
+     "  argo bench --baseline main --fail-on-regression 5% --format json\n"
      "  argo bench --pin 0-3 --repeat 5 parse -- --benchmark_min_time=1s\n"},
+    {"bloat",
+     "Analyze binary size and symbol bloat\n\n"
+     "Usage:\n"
+     "  argo bloat [options]\n\n"
+     "Description:\n"
+     "  Builds the target binary and inspects its ELF/Mach-O symbol table to report\n"
+     "  the largest symbols or namespaces, with optional size warning/failure gates.\n\n"
+     "Options:\n"
+     "  --release                       Build and analyze the Release binary\n"
+     "  -j, --jobs <N>                  Maximum parallel compilation jobs\n"
+     "  --top <N>                       Show the top N largest entries (default: 20)\n"
+     "  --group-by <symbol|namespace>   Group size breakdown by symbol or namespace (default: symbol)\n"
+     "  --warn-symbol-size <size>       Warn on symbols exceeding <size> (e.g. 16K, 32K)\n"
+     "  --max-symbol-size <size>        Fail if any symbol exceeds <size> (e.g. 32K, 1M)\n"
+     "  --format <text|json>            Output format (default: text)\n"
+     "  --bin <name>                    Analyze the named binary target\n"
+     "  -h, --help                      Show help for 'bloat'\n\n"
+     "Examples:\n"
+     "  argo bloat --release\n"
+     "  argo bloat --release --top 10 --group-by namespace\n"
+     "  argo bloat --release --warn-symbol-size 16K --max-symbol-size 32K --format json\n"},
     {"fuzz",
      "Build and run libFuzzer targets under fuzz/\n\n"
      "Usage:\n"
@@ -2539,7 +2783,7 @@ constexpr std::array<SubcommandHelpEntry, 33> kSubcommandHelp = {{
      "  argo build --help\n"},
 }};
 
-static_assert(kSubcommandHelp.size() == 33, "kSubcommandHelp must cover all 33 subcommands");
+static_assert(kSubcommandHelp.size() == 34, "kSubcommandHelp must cover all 34 subcommands");
 
 [[nodiscard]] const SubcommandHelpEntry* find_subcommand_help(std::string_view name) noexcept {
     for (const auto& entry : kSubcommandHelp) {
@@ -2718,8 +2962,10 @@ std::string_view usage_text() noexcept {
            "  check [--release] [-j <N>]      Check compilation without linking\n"
            "  test [--release] [filter] [-- <args...>]\n"
            "                                  Compile and run tests under tests/\n"
-           "  bench [-j <N>] [--pin <cpus>] [--repeat <N>] [filter] [-- <args...>]\n"
+           "  bench [-j <N>] [--pin <cpus>] [--repeat <N>] [--baseline <name>] [filter]\n"
            "                                  Compile (Release) and run benchmarks sequentially\n"
+           "  bloat [--release] [--top <N>] [--group-by <symbol|namespace>]\n"
+           "                                  Analyze binary size and symbol bloat\n"
            "  fuzz [list|<target>] [--max-time N] [-- <args...>]\n"
            "                                  Build and run libFuzzer targets under fuzz/\n"
            "  fmt [--check] [-- <args...>]    Format C++ sources with clang-format\n"
@@ -2867,6 +3113,8 @@ std::expected<CliInvocation, std::string> parse_invocation(std::span<const std::
         cmd = parse_update_args(rest, gstate);
     } else if (subcmd == "bench") {
         cmd = parse_bench_args(rest, gstate);
+    } else if (subcmd == "bloat") {
+        cmd = parse_bloat_args(rest, gstate);
     } else if (subcmd == "publish") {
         cmd = parse_publish_args(rest, gstate);
     } else if (subcmd == "search") {

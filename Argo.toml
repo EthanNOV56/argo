@@ -21,7 +21,7 @@ license = { workspace = true }
 description = { workspace = true }
 
 [build]
-flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type"]
+flags = ["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Wshadow", "-Werror=return-type", "-Wdeprecated-copy-dtor"]
 
 [profile.dev]
 opt_level = 0

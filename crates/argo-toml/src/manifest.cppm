@@ -98,6 +98,13 @@ struct Dependency {
     bool has_bare_config = false;
 };
 
+struct LintsConfig {
+    bool workspace = false;
+    std::map<std::string, std::string, std::less<>> cxx = {};
+    std::string clippy_preset = {};
+    std::vector<std::string> clippy_checks = {};
+};
+
 struct WorkspacePackageDefaults {
     std::optional<std::string> version = std::nullopt;
     std::optional<std::string> edition = std::nullopt;
@@ -113,6 +120,7 @@ struct WorkspaceConfig {
     std::vector<Dependency> dependencies = {};
     std::optional<ProfileConfig> dev_profile = std::nullopt;
     std::optional<ProfileConfig> release_profile = std::nullopt;
+    std::optional<LintsConfig> lints = std::nullopt;
 };
 
 struct Manifest {
@@ -122,6 +130,7 @@ struct Manifest {
     bool has_dev_profile = false;
     bool has_release_profile = false;
     BuildConfig build = {};
+    LintsConfig lints = {};
     std::vector<Dependency> dependencies = {};
     std::vector<Dependency> dev_dependencies = {};
     std::vector<Dependency> build_dependencies = {};
@@ -167,6 +176,17 @@ resolve_workspace_inheritance(Manifest& member, const WorkspaceConfig& ws,
 // Auto-detects `include/` or `single_include/` when `dep.include_dirs` is empty.
 [[nodiscard]] Manifest synthesize_bare_manifest(const Dependency& dep,
                                                 const std::filesystem::path& dep_dir);
+
+// Translates declarative `[lints.cxx]` entries into compiler warning flags:
+// - `"allow"` -> `"-Wno-<name>"`
+// - `"warn"`  -> `"-W<name>"`
+// - `"deny"`  -> warning groups (`"all"`, `"extra"`, `"pedantic"`) emit
+//   `"-W<name>"` + `"-Werror"`; specific warnings emit `"-Werror=<name>"`.
+[[nodiscard]] std::vector<std::string> lints_to_cxx_flags(const LintsConfig& lints);
+
+// Returns a curated `clang-tidy` `--checks=...` filter string for `"recommended"`
+// or `"strict"`, or an empty string for empty/unknown presets.
+[[nodiscard]] std::string clippy_preset_checks(std::string_view preset);
 
 } // namespace argo::manifest
 
@@ -924,6 +944,104 @@ parse_dependencies_section(const argo::toml::Document& doc, std::string_view sec
     return deps;
 }
 
+[[nodiscard]] bool is_valid_lint_key(std::string_view key) noexcept {
+    if (key.empty()) {
+        return false;
+    }
+    const auto is_alpha = [](char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    };
+    const auto is_digit = [](char c) noexcept { return c >= '0' && c <= '9'; };
+    if (!is_alpha(key.front())) {
+        return false;
+    }
+    for (std::size_t i = 1; i < key.size(); ++i) {
+        const char c = key[i];
+        if (!is_alpha(c) && !is_digit(c) && c != '-' && c != '_' && c != '+') {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::expected<std::optional<LintsConfig>, std::string>
+parse_lints_section(const argo::toml::Document& doc, std::string_view section,
+                    bool allow_workspace) {
+    const auto* tbl = doc.get_table(section);
+    if (tbl == nullptr) {
+        return std::optional<LintsConfig>{std::nullopt};
+    }
+
+    LintsConfig cfg;
+
+    if (const auto ws_it = tbl->find("workspace"); ws_it != tbl->end()) {
+        if (!allow_workspace) {
+            return std::unexpected(std::format("[{}] cannot specify 'workspace'", section));
+        }
+        const auto b = ws_it->second.as_bool();
+        if (!b) {
+            return std::unexpected(
+                std::format("invalid '{}.workspace' (expected boolean)", section));
+        }
+        cfg.workspace = *b;
+    }
+
+    if (const auto cxx_it = tbl->find("cxx"); cxx_it != tbl->end()) {
+        const auto* cxx_tbl = cxx_it->second.as_table();
+        if (cxx_tbl == nullptr) {
+            return std::unexpected(
+                std::format("invalid '{}.cxx' (expected table of lint levels)", section));
+        }
+        for (const auto& [lint_name, val] : *cxx_tbl) {
+            if (!is_valid_lint_key(lint_name)) {
+                return std::unexpected(std::format(
+                    "invalid lint key '{}' in [{}.cxx] (must start with an ASCII letter and "
+                    "contain only letters, digits, '-', '_', or '+')",
+                    lint_name, section));
+            }
+            const auto level = val.as_string();
+            if (!level || (*level != "allow" && *level != "warn" && *level != "deny")) {
+                return std::unexpected(std::format(
+                    "invalid lint level for '{}.cxx.{}' (expected \"allow\", \"warn\", or "
+                    "\"deny\")",
+                    section, lint_name));
+            }
+            cfg.cxx.emplace(lint_name, std::string(*level));
+        }
+    }
+
+    if (const auto clippy_it = tbl->find("clippy"); clippy_it != tbl->end()) {
+        const auto* clippy_tbl = clippy_it->second.as_table();
+        if (clippy_tbl == nullptr) {
+            return std::unexpected(std::format("invalid '{}.clippy' (expected table)", section));
+        }
+        if (const auto preset_it = clippy_tbl->find("preset"); preset_it != clippy_tbl->end()) {
+            const auto preset = preset_it->second.as_string();
+            if (!preset || (*preset != "recommended" && *preset != "strict")) {
+                return std::unexpected(std::format(
+                    "invalid '{}.clippy.preset' (expected \"recommended\" or \"strict\")", section));
+            }
+            cfg.clippy_preset = std::string(*preset);
+        }
+        if (const auto checks_it = clippy_tbl->find("checks"); checks_it != clippy_tbl->end()) {
+            const auto* arr = checks_it->second.as_string_array();
+            if (arr == nullptr) {
+                return std::unexpected(std::format(
+                    "invalid '{}.clippy.checks' (expected array of strings)", section));
+            }
+            for (const auto& item : *arr) {
+                if (item.empty()) {
+                    return std::unexpected(std::format(
+                        "invalid '{}.clippy.checks' (entries cannot be empty)", section));
+                }
+            }
+            cfg.clippy_checks = *arr;
+        }
+    }
+
+    return std::optional<LintsConfig>{std::move(cfg)};
+}
+
 [[nodiscard]] std::expected<std::optional<WorkspaceConfig>, std::string>
 parse_workspace_section(const argo::toml::Document& doc) {
     const auto* ws_tbl = doc.get_table("workspace");
@@ -988,6 +1106,16 @@ parse_workspace_section(const argo::toml::Document& doc) {
         return std::unexpected(ws_deps.error());
     }
     ws.dependencies = std::move(*ws_deps);
+
+    if (const auto ws_lints_it = ws_tbl->find("lints");
+        ws_lints_it != ws_tbl->end() && ws_lints_it->second.as_table() == nullptr) {
+        return std::unexpected("invalid 'workspace.lints' (expected table)");
+    }
+    auto ws_lints = parse_lints_section(doc, "workspace.lints", /*allow_workspace=*/false);
+    if (!ws_lints) {
+        return std::unexpected(ws_lints.error());
+    }
+    ws.lints = std::move(*ws_lints);
 
     return std::optional<WorkspaceConfig>{std::move(ws)};
 }
@@ -1104,11 +1232,10 @@ void warn_unknown_keys(const argo::toml::Table& tbl, std::string_view section,
 collect_unknown_key_warnings(const argo::toml::Document& doc) {
     std::vector<std::string> warnings;
 
-    static constexpr std::array<std::string_view, 13> kTopLevelKeys = {
-        "package",      "workspace",   "profile",          "build",
-        "lib",          "features",    "dependencies",     "dev-dependencies",
-        "build-dependencies", "bin",   "example",          "bench",
-        "registries",
+    static constexpr std::array<std::string_view, 14> kTopLevelKeys = {
+        "package",          "workspace", "profile",          "build",   "lints",
+        "lib",              "features",  "dependencies",     "dev-dependencies",
+        "build-dependencies", "bin",     "example",          "bench",   "registries",
     };
     warn_unknown_keys(doc.root, "", kTopLevelKeys, warnings);
 
@@ -1153,10 +1280,35 @@ collect_unknown_key_warnings(const argo::toml::Document& doc) {
     }
 
     if (const auto* tbl = doc.get_table("workspace")) {
-        static constexpr std::array<std::string_view, 5> kWorkspaceKeys = {
-            "members", "exclude", "default-members", "package", "dependencies",
+        static constexpr std::array<std::string_view, 6> kWorkspaceKeys = {
+            "members", "exclude", "default-members", "package", "dependencies", "lints",
         };
         warn_unknown_keys(*tbl, "workspace", kWorkspaceKeys, warnings);
+    }
+
+    if (const auto* tbl = doc.get_table("lints")) {
+        static constexpr std::array<std::string_view, 3> kLintsKeys = {
+            "workspace", "cxx", "clippy",
+        };
+        warn_unknown_keys(*tbl, "lints", kLintsKeys, warnings);
+    }
+    if (const auto* tbl = doc.get_table("lints.clippy")) {
+        static constexpr std::array<std::string_view, 2> kLintsClippyKeys = {
+            "preset", "checks",
+        };
+        warn_unknown_keys(*tbl, "lints.clippy", kLintsClippyKeys, warnings);
+    }
+    if (const auto* tbl = doc.get_table("workspace.lints")) {
+        static constexpr std::array<std::string_view, 2> kWorkspaceLintsKeys = {
+            "cxx", "clippy",
+        };
+        warn_unknown_keys(*tbl, "workspace.lints", kWorkspaceLintsKeys, warnings);
+    }
+    if (const auto* tbl = doc.get_table("workspace.lints.clippy")) {
+        static constexpr std::array<std::string_view, 2> kWorkspaceLintsClippyKeys = {
+            "preset", "checks",
+        };
+        warn_unknown_keys(*tbl, "workspace.lints.clippy", kWorkspaceLintsClippyKeys, warnings);
     }
 
     if (const auto* tbl = doc.get_table("workspace.package")) {
@@ -1251,6 +1403,14 @@ std::expected<Manifest, std::string> parse_manifest(std::string_view toml_text) 
     if (!build_cfg) {
         return std::unexpected(build_cfg.error());
     }
+    if (const auto lints_it = doc->root.find("lints");
+        lints_it != doc->root.end() && lints_it->second.as_table() == nullptr) {
+        return std::unexpected("invalid 'lints' (expected table)");
+    }
+    auto lints_cfg = parse_lints_section(*doc, "lints", /*allow_workspace=*/true);
+    if (!lints_cfg) {
+        return std::unexpected(lints_cfg.error());
+    }
     auto lib_cfg = parse_lib_config(*doc);
     if (!lib_cfg) {
         return std::unexpected(lib_cfg.error());
@@ -1301,6 +1461,9 @@ std::expected<Manifest, std::string> parse_manifest(std::string_view toml_text) 
         }
     }
     manifest.build = std::move(*build_cfg);
+    if (lints_cfg->has_value()) {
+        manifest.lints = std::move(**lints_cfg);
+    }
     manifest.lib = std::move(*lib_cfg);
     manifest.features = std::move(*features);
     manifest.dependencies = std::move(*deps);
@@ -1367,6 +1530,28 @@ resolve_workspace_inheritance(Manifest& member, const WorkspaceConfig& ws,
     }
     if (auto r = resolve_dep_list(member.build_dependencies, ws, ws_root); !r) {
         return std::unexpected(r.error());
+    }
+
+    if (member.lints.workspace) {
+        if (!ws.lints.has_value()) {
+            return std::unexpected(
+                "lints inherits from workspace (workspace = true), but [workspace.lints] is not "
+                "defined");
+        }
+        LintsConfig merged = *ws.lints;
+        merged.workspace = false;
+        for (const auto& [lint_key, lint_level] : member.lints.cxx) {
+            merged.cxx.insert_or_assign(lint_key, lint_level);
+        }
+        if (!member.lints.clippy_preset.empty()) {
+            merged.clippy_preset = member.lints.clippy_preset;
+        }
+        for (const auto& chk : member.lints.clippy_checks) {
+            if (std::ranges::find(merged.clippy_checks, chk) == merged.clippy_checks.end()) {
+                merged.clippy_checks.push_back(chk);
+            }
+        }
+        member.lints = std::move(merged);
     }
 
     // Per Cargo semantics, workspace root `[profile.dev]` / `[profile.release]` govern all
@@ -1462,6 +1647,116 @@ Manifest synthesize_bare_manifest(const Dependency& dep, const std::filesystem::
     m.build.link_flags = dep.link_flags;
     m.build.rpath = dep.rpath;
     return m;
+}
+
+std::vector<std::string> lints_to_cxx_flags(const LintsConfig& lints) {
+    std::vector<std::string> flags;
+    if (lints.cxx.empty()) {
+        return flags;
+    }
+
+    auto push_unique = [&flags](std::string flag) {
+        if (std::ranges::find(flags, flag) == flags.end()) {
+            flags.push_back(std::move(flag));
+        }
+    };
+
+    constexpr std::array<std::string_view, 3> kWarningGroups = {"all", "extra", "pedantic"};
+    auto is_warning_group = [](std::string_view name) noexcept {
+        return name == "all" || name == "extra" || name == "pedantic";
+    };
+
+    // 1. Emit warning-group flags first (`-Wall`, `-Wextra`, `-Wpedantic`, plus `-Werror` if
+    //    any group is `"deny"`) so specific `-Wno-<name>` overrides emitted later take precedence.
+    bool emit_werror = false;
+    for (const std::string_view group : kWarningGroups) {
+        const auto it = lints.cxx.find(group);
+        if (it == lints.cxx.end()) {
+            continue;
+        }
+        const std::string_view level = it->second;
+        if (level == "allow") {
+            push_unique("-Wno-" + std::string(group));
+        } else if (level == "warn") {
+            push_unique("-W" + std::string(group));
+        } else if (level == "deny") {
+            push_unique("-W" + std::string(group));
+            emit_werror = true;
+        }
+    }
+    if (emit_werror) {
+        push_unique("-Werror");
+    }
+
+    // 2. Emit specific `"warn"` and `"deny"` flags.
+    for (const auto& [name, level] : lints.cxx) {
+        if (is_warning_group(name)) {
+            continue;
+        }
+        if (level == "warn") {
+            push_unique("-W" + name);
+        } else if (level == "deny") {
+            push_unique("-Werror=" + name);
+        }
+    }
+
+    // 3. Emit specific `"allow"` (`-Wno-<name>`) flags last so they override group enables.
+    for (const auto& [name, level] : lints.cxx) {
+        if (is_warning_group(name)) {
+            continue;
+        }
+        if (level == "allow") {
+            push_unique("-Wno-" + name);
+        }
+    }
+
+    return flags;
+}
+
+std::string clippy_preset_checks(std::string_view preset) {
+    constexpr std::string_view kRecommended =
+        "-*,"
+        "bugprone-use-after-move,"
+        "bugprone-dangling-handle,"
+        "bugprone-unchecked-optional-access,"
+        "bugprone-infinite-loop,"
+        "bugprone-suspicious-stringview-data-usage,"
+        "performance-unnecessary-copy-initialization,"
+        "performance-unnecessary-value-param,"
+        "performance-move-const-arg,"
+        "performance-no-automatic-move,"
+        "performance-trivially-destructible,"
+        "concurrency-mt-unsafe,"
+        "google-explicit-constructor,"
+        "modernize-use-nodiscard,"
+        "modernize-use-override,"
+        "misc-const-correctness";
+
+    if (preset == "recommended") {
+        return std::string(kRecommended);
+    }
+    if (preset == "strict") {
+        constexpr std::string_view kStrictExtra =
+            ",bugprone-narrowing-conversions,"
+            "bugprone-signed-char-misuse,"
+            "bugprone-integer-division,"
+            "modernize-use-nullptr,"
+            "modernize-use-equals-default,"
+            "modernize-use-emplace,"
+            "readability-const-return-type,"
+            "readability-redundant-control-flow,"
+            "readability-simplify-boolean-expr,"
+            "misc-unused-parameters,"
+            "cppcoreguidelines-init-variables,"
+            "cppcoreguidelines-slicing,"
+            "cppcoreguidelines-narrowing-conversions";
+        std::string out;
+        out.reserve(kRecommended.size() + kStrictExtra.size());
+        out.append(kRecommended);
+        out.append(kStrictExtra);
+        return out;
+    }
+    return {};
 }
 
 } // namespace argo::manifest
