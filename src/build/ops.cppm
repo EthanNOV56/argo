@@ -1068,6 +1068,17 @@ prepare_build_context(const std::filesystem::path& project_dir,
         }
     }
 
+    // Canonicalize host-dependent native architecture flags (`-march=native`,
+    // `-mcpu=native`, `-mtune=native`) once up front so `build.cpp`, `std.pcm`,
+    // every package TU, tests, and `compile_commands.json` share deterministic,
+    // hybrid-CPU-safe target flags.
+    if (auto canon_base =
+            argo::toolchain::canonicalize_native_arch_options(base_opts, toolchain, runner)) {
+        base_opts = std::move(*canon_base);
+    } else {
+        return std::unexpected(canon_base.error());
+    }
+
     // Step 1: Collect each package's own `[build]`, `[lints.cxx]`, auto `include/` convention,
     // `pkg_config`, `xrepo`, `build.cpp`, feature defines, and `rpath`.
     const std::size_t pkg_count = pkg_graph.size();
@@ -1245,6 +1256,12 @@ prepare_build_context(const std::filesystem::path& project_dir,
 
         if (own.rpath) {
             append_rpath_flags_for_link_dirs(opts);
+        }
+        if (auto canon_pkg =
+                argo::toolchain::canonicalize_native_arch_options(opts, toolchain, runner)) {
+            opts = std::move(*canon_pkg);
+        } else {
+            return std::unexpected(canon_pkg.error());
         }
         pkg_opts[p] = std::move(opts);
     }

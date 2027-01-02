@@ -527,7 +527,15 @@ struct Dispatcher {
             return std::unexpected(tc.error());
         }
         const std::size_t jobs = effective_jobs(cmd.jobs, *cfg);
-        if (auto lk = sync_workspace_lockfile(*ws, *cfg); !lk) {
+        const bool want_examples =
+            cmd.build_examples || cmd.example_filter.has_value() || cmd.all_targets;
+        const bool want_tests = cmd.build_tests || cmd.test_filter.has_value() || cmd.all_targets;
+        const bool want_benches =
+            cmd.build_benches || cmd.bench_filter.has_value() || cmd.all_targets;
+        const bool want_primary = cmd.all_targets || cmd.bins || cmd.bin.has_value() ||
+                                  (!want_examples && !want_tests && !want_benches);
+        const bool include_dev = want_tests || want_benches;
+        if (auto lk = sync_workspace_lockfile(*ws, *cfg, include_dev); !lk) {
             return std::unexpected(lk.error());
         }
 
@@ -537,12 +545,11 @@ struct Dispatcher {
         }
         std::size_t total_cas_hits = 0;
         std::size_t total_cas_misses = 0;
+        std::size_t total_tests_built = 0;
+        std::size_t total_benches_built = 0;
 
         for (const auto* member : *members) {
             auto exec = make_exec_options(*ws, *cfg, tc_name);
-            exec.include_binaries = true;
-            exec.build_examples = cmd.examples || cmd.all_targets || cmd.example.has_value();
-            exec.example_filter = cmd.example.value_or("");
             exec.emit_timings = cmd.timings;
             if (shared_timings) {
                 exec.external_timings_sink = &*shared_timings;
@@ -550,32 +557,91 @@ struct Dispatcher {
             }
             exec.sync_compdb = !ws->is_workspace;
 
-            reporter.status("Compiling", std::format("{} v{} ({})", member->name,
-                                                     member->manifest.package.version,
-                                                     member->root_dir.string()));
-            const auto built =
-                argo::build::build_project(member->root_dir, cmd.profile, **tc, runner, jobs, exec);
-            if (!built) {
-                return std::unexpected(built.error());
+            bool announced_member = false;
+            auto announce_member = [&]() {
+                if (!announced_member) {
+                    reporter.status("Compiling", std::format("{} v{} ({})", member->name,
+                                                             member->manifest.package.version,
+                                                             member->root_dir.string()));
+                    announced_member = true;
+                }
+            };
+
+            if (want_primary || want_examples) {
+                auto primary_exec = exec;
+                primary_exec.include_binaries = want_primary;
+                primary_exec.build_examples = want_examples;
+                primary_exec.example_filter = cmd.example_filter.value_or("");
+
+                announce_member();
+                const auto built = argo::build::build_project(member->root_dir, cmd.profile, **tc,
+                                                              runner, jobs, primary_exec);
+                if (!built) {
+                    return std::unexpected(built.error());
+                }
+                if (cmd.bin && !built->binaries.contains(*cmd.bin)) {
+                    return std::unexpected(std::format("no binary target named '{}'", *cmd.bin));
+                }
+                if (built->staticlib_path) {
+                    reporter.status("Archiving", built->staticlib_path->string());
+                }
+                if (built->cdylib_path) {
+                    reporter.status("Linking", built->cdylib_path->string());
+                }
+                total_cas_hits += built->cas_hits;
+                total_cas_misses += built->cas_misses;
+                if (built->cas_hits > 0 || built->cas_misses > 0) {
+                    reporter.status("CAS", std::format("{} hit(s), {} miss(es)", built->cas_hits,
+                                                       built->cas_misses));
+                }
             }
-            if (cmd.bin && !built->binaries.contains(*cmd.bin)) {
-                return std::unexpected(std::format("no binary target named '{}'", *cmd.bin));
+
+            if (want_tests) {
+                announce_member();
+                auto test_exec = exec;
+                test_exec.include_dev = true;
+                if (shared_timings) {
+                    test_exec.timing_id_prefix = member->name + ":tests:";
+                }
+                const auto test_exes = argo::build::build_test_targets(
+                    member->root_dir, cmd.profile, cmd.test_filter.value_or(""), **tc, runner, jobs,
+                    test_exec);
+                if (!test_exes) {
+                    return std::unexpected(test_exes.error());
+                }
+                total_tests_built += test_exes->size();
+                if (!test_exes->empty()) {
+                    reporter.detail(std::format("built {} test target(s) for {}", test_exes->size(),
+                                                member->name));
+                }
             }
-            if (built->staticlib_path) {
-                reporter.status("Archiving", built->staticlib_path->string());
+
+            if (want_benches) {
+                announce_member();
+                auto bench_exec = exec;
+                bench_exec.include_dev = true;
+                if (shared_timings) {
+                    bench_exec.timing_id_prefix = member->name + ":benches:";
+                }
+                const auto bench_exes = argo::build::build_bench_targets(
+                    member->root_dir, cmd.profile, cmd.bench_filter.value_or(""), **tc, runner,
+                    jobs, bench_exec);
+                if (!bench_exes) {
+                    return std::unexpected(bench_exes.error());
+                }
+                total_benches_built += bench_exes->size();
+                if (!bench_exes->empty()) {
+                    reporter.detail(std::format("built {} bench target(s) for {}",
+                                                bench_exes->size(), member->name));
+                }
             }
-            if (built->cdylib_path) {
-                reporter.status("Linking", built->cdylib_path->string());
-            }
-            total_cas_hits += built->cas_hits;
-            total_cas_misses += built->cas_misses;
-            if (built->cas_hits > 0 || built->cas_misses > 0) {
-                reporter.status("CAS", std::format("{} hit(s), {} miss(es)", built->cas_hits,
-                                                   built->cas_misses));
-            }
-            if (cmd.tests || cmd.all_targets) {
-                reporter.detail("test targets checked via build");
-            }
+        }
+        if (cmd.test_filter && total_tests_built == 0) {
+            return std::unexpected(std::format("no test target matching '{}'", *cmd.test_filter));
+        }
+        if (cmd.bench_filter && total_benches_built == 0) {
+            return std::unexpected(
+                std::format("no bench target matching '{}'", *cmd.bench_filter));
         }
         if (shared_timings) {
             const argo::build::TimingMetadata meta{

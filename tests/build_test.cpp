@@ -1934,6 +1934,218 @@ int main() {
                 ctx.expect(argo::fs::exists(deps_dir / "libchk_dep.a").value_or(false),
                            "subsequent build_project creates libchk_dep.a");
             }
+
+            // 15. Issue #12: Hybrid CPU `-march=native` + `import std;` E2E (real Clang 21):
+            //     Canonicalizes `-march=native` so builds across distinct CPU clusters
+            //     (simulating `taskset -c <cluster0>` -> `taskset -c <cluster1>` AND
+            //     unpinned parallel `-j 4`) produce ZERO `-Wmodule-file-config-mismatch`
+            //     errors and ZERO compiler warnings!
+            if (auto native_cfg = argo::toolchain::discover_clang_config()) {
+                native_cfg->use_global_std_cache = false;
+                const ClangToolchain native_tc(std::move(*native_cfg));
+
+                class StrictPinnedPosixRunner final : public argo::process::ProcessRunner {
+                  public:
+                    argo::process::PosixProcessRunner inner;
+                    std::optional<int> strict_pinned_cpu;
+                    std::mutex mtx;
+                    std::vector<std::string> compile_outputs;
+
+                    [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
+                    run(const argo::process::CommandSpec& spec) override {
+                        auto eff = spec;
+                        if (strict_pinned_cpu.has_value()) {
+                            const std::string allowed = std::to_string(*strict_pinned_cpu);
+                            if (eff.cpu_affinity.has_value() && *eff.cpu_affinity != allowed) {
+                                return std::unexpected(
+                                    std::format("sched_setaffinity('{}') failed: Invalid argument",
+                                                *eff.cpu_affinity));
+                            }
+                            eff.cpu_affinity = allowed;
+                        }
+                        auto res = inner.run(eff);
+                        const bool is_probe =
+                            std::ranges::find(eff.args, "-###") != eff.args.end();
+                        if (res && !is_probe && !eff.args.empty() &&
+                            eff.args[0].contains("clang")) {
+                            std::scoped_lock lock(mtx);
+                            compile_outputs.push_back(res->output);
+                        }
+                        return res;
+                    }
+                };
+
+                const auto native_app = tmp->path() / "native_std_e2e";
+                ctx.expect(argo::fs::create_directories(native_app / "src").has_value(),
+                           "mkdir native_std_e2e/src");
+                ctx.expect(argo::fs::write_text_file(
+                               native_app / "Argo.toml",
+                               "[package]\n"
+                               "name = \"native_std_e2e\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[profile.release]\n"
+                               "flags = [\"-march=native\", \"-fno-math-errno\"]\n")
+                               .has_value(),
+                           "write native_std_e2e Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               native_app / "src" / "main.cpp",
+                               "import std;\n"
+                               "int main() {\n"
+                               "    return std::sqrt(16.0) == 4.0 ? 0 : 1;\n"
+                               "}\n")
+                               .has_value(),
+                           "write native_std_e2e src/main.cpp");
+
+                std::vector<int> host_clusters;
+#ifdef __linux__
+                if (const auto cpuinfo = argo::fs::read_text_file("/proc/cpuinfo")) {
+                    host_clusters =
+                        argo::toolchain::select_representative_cpus_from_cpuinfo(*cpuinfo);
+                }
+#endif
+
+                auto has_flag = [](const std::vector<std::string>& flags, std::string_view needle) {
+                    return std::ranges::find(flags, needle) != flags.end();
+                };
+                auto has_march_explicit = [](const std::vector<std::string>& flags) {
+                    return std::ranges::any_of(flags, [](const std::string& f) {
+                        return f.starts_with("-march=") && f != "-march=native";
+                    });
+                };
+
+                if (host_clusters.size() >= 2) {
+                    // Build 1: pinned to cluster 0 (e.g. P/E core CPU 0) builds std.pcm + main.o
+                    argo::toolchain::detail::clear_native_arch_cache();
+                    StrictPinnedPosixRunner runner_c0;
+                    runner_c0.strict_pinned_cpu = host_clusters[0];
+
+                    const auto b1 = argo::build::build_project(
+                        native_app, BuildProfile::Release, native_tc, runner_c0, 2);
+                    ctx.expect(b1.has_value(),
+                               b1 ? "hybrid build 1 (cluster 0) with -march=native succeeds"
+                                  : ("hybrid build 1 failed: " + b1.error()));
+                    if (b1) {
+                        ctx.expect(!has_flag(b1->effective_opts.flags, "-march=native"),
+                                   "build 1 replaces raw -march=native");
+                        ctx.expect(has_march_explicit(b1->effective_opts.flags),
+                                   "build 1 emits explicit -march=<cpu>");
+                        ctx.expect(has_flag(b1->effective_opts.flags, "-fno-math-errno"),
+                                   "build 1 preserves -fno-math-errno");
+                        bool any_warn_1 = false;
+                        for (const auto& out : runner_c0.compile_outputs) {
+                            if (!out.empty()) {
+                                any_warn_1 = true;
+                            }
+                        }
+                        ctx.expect(!any_warn_1, "hybrid build 1 produces ZERO compiler warnings");
+                    }
+
+                    // Touch src/main.cpp so Build 2 MUST recompile main.cpp against Build 1's
+                    // std.pcm while pinned to cluster 1 (e.g. LP-E core CPU 14)!
+                    ctx.expect(argo::fs::write_text_file(
+                                   native_app / "src" / "main.cpp",
+                                   "import std;\n"
+                                   "int main() {\n"
+                                   "    return std::sqrt(25.0) == 5.0 ? 0 : 1;\n"
+                                   "}\n")
+                                   .has_value(),
+                               "update native_std_e2e src/main.cpp for cluster 1 build");
+                    {
+                        using namespace std::chrono_literals;
+                        const auto main_obj =
+                            native_app / "target" / "release" / "deps" / "native_std_e2e" / "obj" /
+                            argo::build::make_obj_filename(native_app / "src",
+                                                           native_app / "src" / "main.cpp");
+                        std::error_code tec;
+                        const auto now_ft = std::filesystem::file_time_type::clock::now();
+                        std::filesystem::last_write_time(main_obj, now_ft - 5s, tec);
+                        std::filesystem::last_write_time(native_app / "src" / "main.cpp", now_ft,
+                                                         tec);
+                    }
+
+                    // Simulate a brand-new separate argo invocation on cluster 1!
+                    argo::toolchain::detail::clear_native_arch_cache();
+                    StrictPinnedPosixRunner runner_c1;
+                    runner_c1.strict_pinned_cpu = host_clusters[1];
+
+                    const auto b2 = argo::build::build_project(
+                        native_app, BuildProfile::Release, native_tc, runner_c1, 2);
+                    ctx.expect(
+                        b2.has_value(),
+                        b2 ? "hybrid build 2 (cluster 1) reuses cluster 0 std.pcm with ZERO "
+                             "-Wmodule-file-config-mismatch"
+                           : ("hybrid build 2 failed: " + b2.error()));
+                    if (b1 && b2) {
+                        ctx.expect(b1->effective_opts.flags == b2->effective_opts.flags,
+                                   "cluster 0 and cluster 1 resolve identical canonical flags");
+                        bool any_warn_2 = false;
+                        for (const auto& out : runner_c1.compile_outputs) {
+                            if (!out.empty()) {
+                                any_warn_2 = true;
+                            }
+                        }
+                        ctx.expect(!any_warn_2, "hybrid build 2 produces ZERO compiler warnings");
+                        if (b2->executable) {
+                            argo::process::CommandSpec run_spec;
+                            run_spec.args = {b2->executable->string()};
+                            run_spec.capture_output = true;
+                            run_spec.cpu_affinity = std::to_string(host_clusters[1]);
+                            const auto rr = runner_c1.inner.run(run_spec);
+                            ctx.expect(rr.has_value() && rr->exit_code == 0,
+                                       "hybrid-compiled binary runs cleanly on cluster 1 and exits 0");
+                        }
+                    }
+                }
+
+                // Unpinned parallel build (probes all representative clusters directly)
+                const auto unpinned_app = tmp->path() / "native_std_unpinned_e2e";
+                ctx.expect(argo::fs::create_directories(unpinned_app / "src").has_value(),
+                           "mkdir native_std_unpinned_e2e/src");
+                ctx.expect(argo::fs::write_text_file(
+                               unpinned_app / "Argo.toml",
+                               "[package]\n"
+                               "name = \"native_std_unpinned_e2e\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n\n"
+                               "[profile.release]\n"
+                               "flags = [\"-march=native\", \"-fno-math-errno\"]\n")
+                               .has_value(),
+                           "write native_std_unpinned_e2e Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               unpinned_app / "src" / "main.cpp",
+                               "import std;\n"
+                               "int main() { return std::sqrt(36.0) == 6.0 ? 0 : 1; }\n")
+                               .has_value(),
+                           "write native_std_unpinned_e2e src/main.cpp");
+
+                argo::toolchain::detail::clear_native_arch_cache();
+                StrictPinnedPosixRunner unpinned_runner;
+                const auto bu = argo::build::build_project(
+                    unpinned_app, BuildProfile::Release, native_tc, unpinned_runner, 4);
+                ctx.expect(bu.has_value(),
+                           bu ? "unpinned -march=native import std build succeeds"
+                              : ("unpinned -march=native build failed: " + bu.error()));
+                if (bu) {
+                    ctx.expect(!has_flag(bu->effective_opts.flags, "-march=native"),
+                               "unpinned build replaces raw -march=native");
+                    ctx.expect(has_march_explicit(bu->effective_opts.flags),
+                               "unpinned build emits explicit -march=<cpu>");
+                    bool any_warn_u = false;
+                    for (const auto& out : unpinned_runner.compile_outputs) {
+                        if (!out.empty()) {
+                            any_warn_u = true;
+                        }
+                    }
+                    ctx.expect(!any_warn_u, "unpinned -march=native build produces ZERO warnings");
+                    if (bu->executable) {
+                        const auto rr = unpinned_runner.inner.run(argo::process::CommandSpec{
+                            {bu->executable->string()}, std::nullopt, /*capture_output=*/true});
+                        ctx.expect(rr.has_value() && rr->exit_code == 0,
+                                   "unpinned -march=native binary runs and exits 0");
+                    }
+                }
+            }
         }
     }
 

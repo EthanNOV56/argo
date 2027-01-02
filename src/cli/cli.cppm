@@ -59,16 +59,20 @@ struct InitCommand {
     bool no_compdb = false;
 };
 
-// Parsed representation of `argo build [--release] [-j <N>] [--bin <name> | --bins] ...`.
+// Parsed representation of `argo build [--release] [-j <N>] [--bin <name> | --bins]
+// [--example <name> | --examples] [--test <name> | --tests] [--bench <name> | --benches]
+// [--all-targets] [--timings]`.
 struct BuildCommand {
     argo::toolchain::BuildProfile profile = argo::toolchain::BuildProfile::Debug;
     std::optional<std::size_t> jobs = std::nullopt;
     std::optional<std::string> bin = std::nullopt;
     bool bins = false;
-    std::optional<std::string> example = std::nullopt;
-    bool examples = false;
-    bool tests = false;
-    bool benches = false;
+    bool build_examples = false;
+    std::optional<std::string> example_filter = std::nullopt;
+    bool build_tests = false;
+    std::optional<std::string> test_filter = std::nullopt;
+    bool build_benches = false;
+    std::optional<std::string> bench_filter = std::nullopt;
     bool all_targets = false;
     bool timings = false;
 };
@@ -752,7 +756,21 @@ parse_build_args(std::span<const std::string_view> rest, GlobalParseState& gstat
             if (!*ex_val) {
                 return std::unexpected(ex_val->error());
             }
-            cmd.example = std::string(**ex_val);
+            cmd.example_filter = std::string(**ex_val);
+            continue;
+        }
+        if (auto test_val = try_parse_value_flag(rest, i, "--test")) {
+            if (!*test_val) {
+                return std::unexpected(test_val->error());
+            }
+            cmd.test_filter = std::string(**test_val);
+            continue;
+        }
+        if (auto bench_val = try_parse_value_flag(rest, i, "--bench")) {
+            if (!*bench_val) {
+                return std::unexpected(bench_val->error());
+            }
+            cmd.bench_filter = std::string(**bench_val);
             continue;
         }
         if (rest[i] == "--release") {
@@ -760,11 +778,11 @@ parse_build_args(std::span<const std::string_view> rest, GlobalParseState& gstat
         } else if (rest[i] == "--bins") {
             cmd.bins = true;
         } else if (rest[i] == "--examples") {
-            cmd.examples = true;
+            cmd.build_examples = true;
         } else if (rest[i] == "--tests") {
-            cmd.tests = true;
+            cmd.build_tests = true;
         } else if (rest[i] == "--benches") {
-            cmd.benches = true;
+            cmd.build_benches = true;
         } else if (rest[i] == "--all-targets") {
             cmd.all_targets = true;
         } else if (rest[i] == "--timings") {
@@ -2236,7 +2254,9 @@ constexpr std::array<SubcommandHelpEntry, 34> kSubcommandHelp = {{
      "  --bins                          Build all binary targets\n"
      "  --example <name>                Build only the named example target\n"
      "  --examples                      Build all example targets\n"
+     "  --test <name>                   Build only the named test target under tests/\n"
      "  --tests                         Build all test targets under tests/\n"
+     "  --bench <name>                  Build only the named benchmark target under benches/\n"
      "  --benches                       Build all benchmark targets under benches/\n"
      "  --all-targets                   Build lib, bins, examples, tests, and benches\n"
      "  --timings                       Emit build timing report under target/\n"
@@ -2253,6 +2273,7 @@ constexpr std::array<SubcommandHelpEntry, 34> kSubcommandHelp = {{
      "  -h, --help                      Show help for 'build'\n\n"
      "Examples:\n"
      "  argo build --release --timings\n"
+     "  argo build --release --benches\n"
      "  argo build --all-targets --cas\n"
      "  argo build --release --pgo-generate\n"
      "  argo build --release --pgo-use target/pgo.profdata\n"},
@@ -2332,7 +2353,7 @@ constexpr std::array<SubcommandHelpEntry, 34> kSubcommandHelp = {{
      "  -j, --jobs <N>                  Maximum parallel compilation jobs\n"
      "  --pin <cpu-list>                Pin benchmark execution to CPUs (e.g. 0, 0-3, 0,2-5)\n"
      "  --repeat <N>                    Repeat each benchmark target N times (>= 1, default: 1)\n"
-     "  --save-baseline <name>          Save benchmark timings under target/bench-baselines/<name>\n"
+     "  --save-baseline <name>          Save benchmark timings under target/argo-bench/<name>.json\n"
      "  --baseline <name>               Compare benchmark timings against a saved baseline\n"
      "  --fail-on-regression <pct>      Exit non-zero if regression exceeds <pct> (requires --baseline)\n"
      "  --format <text|json>            Output format (default: text)\n"

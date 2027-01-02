@@ -49,6 +49,10 @@ class GccToolchain final : public Toolchain {
         return "libstdc++";
     }
 
+    [[nodiscard]] std::expected<CompileOptions, std::string>
+    canonicalize_compile_options(const CompileOptions& opts,
+                                 argo::process::ProcessRunner& runner) const override;
+
     [[nodiscard]] std::string fingerprint(const CompileOptions& opts) const override;
 
     [[nodiscard]] std::string std_fingerprint(const CompileOptions& opts) const override;
@@ -566,6 +570,13 @@ std::expected<GccConfig, std::string> discover_gcc_config() {
 }
 
 GccToolchain::GccToolchain(GccConfig config) : config_(std::move(config)) {}
+
+std::expected<CompileOptions, std::string>
+GccToolchain::canonicalize_compile_options(const CompileOptions& opts,
+                                           argo::process::ProcessRunner& runner) const {
+    return detail::canonicalize_native_arch_options_impl(opts, effective_compiler(opts),
+                                                         /*is_gcc=*/true, runner);
+}
 
 std::string GccToolchain::effective_compiler(const CompileOptions& opts) const {
     if (opts.target_triple.empty()) {

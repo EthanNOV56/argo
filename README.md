@@ -147,6 +147,9 @@ flowchart TD
 
 Argo's subsystems follow a structured Architecture → Specification → Algorithm design workflow:
 
+- **Roadmap**:
+  - [Toolchain & Platform Roadmap](ROADMAP.md) (Linux/macOS focus, GCC 15+, Windows portability, and native MSVC)
+
 - **Architecture**:
   - [Cargo-Parity Architecture (Core & Tiers 1–3)](docs/architecture/cargo-parity-architecture.md)
   - [Diagnostics, Features, C/C++ Interop, CAS, LTO/PGO & Sparse Registry Architecture](docs/architecture/v0.3-to-v0.5-architecture.md)

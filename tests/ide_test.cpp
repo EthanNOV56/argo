@@ -363,6 +363,14 @@ int main() {
                         ctx.expect(fmt != nullptr && fmt->as_string() != nullptr &&
                                        *fmt->as_string() == "language_server",
                                    "Zed C++ formatter is language_server");
+
+                        const auto* file_types = parsed->find("file_types");
+                        const auto* toml_types = file_types ? file_types->find("TOML") : nullptr;
+                        ctx.expect(toml_types != nullptr && toml_types->is_array() &&
+                                       toml_types->as_array()->size() == 1 &&
+                                       toml_types->as_array()->at(0).as_string() != nullptr &&
+                                       *toml_types->as_array()->at(0).as_string() == "Argo.lock",
+                                   "Zed file_types.TOML maps Argo.lock");
                     }
                 }
             }
@@ -450,6 +458,12 @@ int main() {
                         ctx.expect(cpptools != nullptr && cpptools->as_string() != nullptr &&
                                        *cpptools->as_string() == "disabled",
                                    "C_Cpp.intelliSenseEngine disabled");
+
+                        const auto* assocs = parsed->find("files.associations");
+                        const auto* argo_lock = assocs ? assocs->find("Argo.lock") : nullptr;
+                        ctx.expect(argo_lock != nullptr && argo_lock->as_string() != nullptr &&
+                                       *argo_lock->as_string() == "toml",
+                                   "VS Code files.associations maps Argo.lock to toml");
                     }
                 }
 

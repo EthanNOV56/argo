@@ -23,6 +23,24 @@ class FakeProcessRunner final : public argo::process::ProcessRunner {
     }
 };
 
+class RecordingPosixRunner final : public argo::process::ProcessRunner {
+  public:
+    std::mutex mtx;
+    std::vector<argo::process::CommandSpec> recorded;
+
+    [[nodiscard]] std::expected<argo::process::ProcessResult, std::string>
+    run(const argo::process::CommandSpec& spec) override {
+        {
+            std::scoped_lock lock(mtx);
+            recorded.push_back(spec);
+        }
+        return inner_.run(spec);
+    }
+
+  private:
+    argo::process::PosixProcessRunner inner_{};
+};
+
 } // namespace
 
 int main() {
@@ -371,6 +389,126 @@ int main() {
                 ctx.expect(b_run3.has_value() && b_run3->passed == 1 && b_run3->failed == 0,
                            "bench_project recompiles harness on flag switch even when library "
                            ".fingerprint was already updated (20 + 7 == 27)");
+            }
+
+            // Issue #13: compile-only `build_bench_targets` (Release) and `build_test_targets`
+            // (Debug) produce executables on disk WITHOUT executing them, and they run cleanly
+            // afterward.
+            {
+                RecordingPosixRunner rec_runner;
+                const auto bproj = tmp->path() / "build_targets_pkg";
+                ctx.expect(argo::fs::create_directories(bproj / "src").has_value(),
+                           "mkdir build_targets_pkg/src");
+                ctx.expect(argo::fs::create_directories(bproj / "tests").has_value(),
+                           "mkdir build_targets_pkg/tests");
+                ctx.expect(argo::fs::create_directories(bproj / "benches").has_value(),
+                           "mkdir build_targets_pkg/benches");
+
+                ctx.expect(argo::fs::write_text_file(
+                               bproj / "Argo.toml",
+                               "[package]\n"
+                               "name = \"build_targets_pkg\"\n"
+                               "version = \"0.1.0\"\n"
+                               "edition = \"23\"\n")
+                               .has_value(),
+                           "write build_targets_pkg/Argo.toml");
+                ctx.expect(argo::fs::write_text_file(
+                               bproj / "src" / "lib.cppm",
+                               "export module build_targets_pkg;\n"
+                               "export namespace bt { int mul(int a, int b) { return a * b; } }\n")
+                               .has_value(),
+                           "write build_targets_pkg/src/lib.cppm");
+                ctx.expect(argo::fs::write_text_file(
+                               bproj / "benches" / "bench_math.cpp",
+                               "import std;\n"
+                               "import build_targets_pkg;\n"
+                               "int main() {\n"
+                               "    std::println(\"bench_ok={}\", bt::mul(6, 7));\n"
+                               "    return bt::mul(6, 7) == 42 ? 0 : 1;\n"
+                               "}\n")
+                               .has_value(),
+                           "write benches/bench_math.cpp");
+                ctx.expect(argo::fs::write_text_file(
+                               bproj / "tests" / "test_math.cpp",
+                               "import std;\n"
+                               "import build_targets_pkg;\n"
+                               "int main() {\n"
+                               "    std::println(\"test_ok={}\", bt::mul(3, 14));\n"
+                               "    return bt::mul(3, 14) == 42 ? 0 : 1;\n"
+                               "}\n")
+                               .has_value(),
+                           "write tests/test_math.cpp");
+
+                const auto built_benches = argo::build::build_bench_targets(
+                    bproj, BuildProfile::Release, "", real_tc, rec_runner, 2);
+                ctx.expect(built_benches.has_value(), "build_bench_targets (Release) succeeds");
+                const auto expected_bench =
+                    bproj / "target" / "release" / "benches" / "build_targets_pkg" / "bench_math";
+                if (built_benches) {
+                    ctx.expect_eq(built_benches->size(), std::size_t{1},
+                                  "build_bench_targets returned 1 executable");
+                    if (built_benches->size() == 1) {
+                        ctx.expect_eq((*built_benches)[0].string(), expected_bench.string(),
+                                      "built bench path is target/release/benches/<pkg>/bench_math");
+                    }
+                }
+                ctx.expect(argo::fs::exists(expected_bench).value_or(false),
+                           "bench_math executable exists on disk under target/release/benches/");
+
+                const auto built_tests = argo::build::build_test_targets(
+                    bproj, BuildProfile::Debug, "", real_tc, rec_runner, 2);
+                ctx.expect(built_tests.has_value(), "build_test_targets (Debug) succeeds");
+                const auto expected_test =
+                    bproj / "target" / "debug" / "tests" / "build_targets_pkg" / "test_math";
+                if (built_tests) {
+                    ctx.expect_eq(built_tests->size(), std::size_t{1},
+                                  "build_test_targets returned 1 executable");
+                    if (built_tests->size() == 1) {
+                        ctx.expect_eq((*built_tests)[0].string(), expected_test.string(),
+                                      "built test path is target/debug/tests/<pkg>/test_math");
+                    }
+                }
+                ctx.expect(argo::fs::exists(expected_test).value_or(false),
+                           "test_math executable exists on disk under target/debug/tests/");
+
+                // Verify neither target binary was executed during the build calls!
+                bool ran_target_during_build = false;
+                for (const auto& cmd : rec_runner.recorded) {
+                    if (!cmd.args.empty() &&
+                        (cmd.args[0] == expected_bench.string() ||
+                         cmd.args[0] == expected_test.string())) {
+                        ran_target_during_build = true;
+                    }
+                }
+                ctx.expect(!ran_target_during_build,
+                           "build_bench_targets & build_test_targets do NOT execute built binaries");
+
+                // Execute both built executables afterward and verify exit 0 + output
+                argo::process::PosixProcessRunner exec_runner;
+                {
+                    argo::process::CommandSpec spec;
+                    spec.args = {expected_bench.string()};
+                    spec.capture_output = true;
+                    const auto run_res = exec_runner.run(spec);
+                    ctx.expect(run_res.has_value() && run_res->exit_code == 0 &&
+                                   run_res->output.contains("bench_ok=42"),
+                               "built bench_math executes cleanly afterward");
+                }
+                {
+                    argo::process::CommandSpec spec;
+                    spec.args = {expected_test.string()};
+                    spec.capture_output = true;
+                    const auto run_res = exec_runner.run(spec);
+                    ctx.expect(run_res.has_value() && run_res->exit_code == 0 &&
+                                   run_res->output.contains("test_ok=42"),
+                               "built test_math executes cleanly afterward");
+                }
+
+                // Non-matching filter returns empty vector without error
+                const auto no_match = argo::build::build_bench_targets(
+                    bproj, BuildProfile::Release, "does_not_exist", real_tc, rec_runner, 2);
+                ctx.expect(no_match.has_value() && no_match->empty(),
+                           "build_bench_targets with unmatched filter returns empty vector");
             }
         }
     }

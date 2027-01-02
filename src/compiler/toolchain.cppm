@@ -50,6 +50,64 @@ struct ModuleMapping {
     std::filesystem::path pcm;
 };
 
+// Parsed target CPU and feature overrides from a compiler `-###` probe
+// (`clang++ -###` or `g++ -###` with `-march=native` / `-mcpu=native` / `-mtune=native`).
+struct NativeProbeResult {
+    std::string target_cpu;
+    std::string tune_cpu;
+    // Ordered list of (feature_name, enabled) pairs reported by the compiler.
+    std::vector<std::pair<std::string, bool>> features;
+};
+
+// Parses Linux `/proc/cpuinfo` text and returns one representative logical CPU
+// index per distinct CPU feature/part cluster (e.g. P/E vs LP-E cores on hybrid
+// x86 CPUs). Returns an empty vector on empty or unparseable input.
+[[nodiscard]] std::vector<int>
+select_representative_cpus_from_cpuinfo(std::string_view cpuinfo_text);
+
+// Parses Linux `/proc/cpuinfo` text and returns the sorted list of CPU `flags` /
+// `Features` tokens that are present on at least one logical CPU and absent from
+// at least one other logical CPU (empty on homogeneous hosts).
+[[nodiscard]] std::vector<std::string>
+extract_divergent_cpuinfo_flags(std::string_view cpuinfo_text);
+
+// Parses `clang++ -### -x c++ -c /dev/null -march=native` (or `-mcpu=native` /
+// `-mtune=native`) output, extracting `-target-cpu`, `-tune-cpu`, and ordered
+// `-target-feature +/-<feat>` entries from the `-cc1` invocation line.
+[[nodiscard]] std::optional<NativeProbeResult>
+parse_clang_native_probe(std::string_view stderr_text);
+
+// Parses `g++ -### -x c++ -c /dev/null -march=native` (or `-mcpu=native` /
+// `-mtune=native`) output, extracting `-march=`/`-mcpu=`, `-mtune=`, and
+// `-m<feat>`/`-mno-<feat>` flags from the `cc1plus`/`cc1` invocation line.
+[[nodiscard]] std::optional<NativeProbeResult>
+parse_gcc_native_probe(std::string_view stderr_text);
+
+// Computes deterministic, cross-cluster-safe canonical Clang flags replacing
+// `raw_flag` (`-march=native`, `-mcpu=native`, or `-mtune=native`) across one or
+// more probed CPU clusters. Any feature enabled on one cluster and disabled on
+// another (or listed in `extra_divergent_cpuinfo_flags`) is explicitly disabled.
+[[nodiscard]] std::vector<std::string> compute_canonical_clang_native_flags(
+    std::span<const NativeProbeResult> probes, std::string_view raw_flag = "-march=native",
+    std::span<const std::string> extra_divergent_cpuinfo_flags = {});
+
+// Computes deterministic, cross-cluster-safe canonical GCC flags replacing
+// `raw_flag` (`-march=native`, `-mcpu=native`, or `-mtune=native`) across one or
+// more probed CPU clusters.
+[[nodiscard]] std::vector<std::string> compute_canonical_gcc_native_flags(
+    std::span<const NativeProbeResult> probes, std::string_view raw_flag = "-march=native",
+    std::span<const std::string> extra_divergent_cpuinfo_flags = {});
+
+class Toolchain;
+
+// Resolves host-dependent `-march=native`, `-mcpu=native`, and `-mtune=native`
+// flags in `opts.flags` into deterministic canonical flags via `toolchain` and
+// `runner`. Zero-overhead fast path (0 subprocesses) when no native arch flag is
+// present; resolved flags are cached in-process per `(compiler, target, flag)`.
+[[nodiscard]] std::expected<CompileOptions, std::string>
+canonicalize_native_arch_options(const CompileOptions& opts, const Toolchain& toolchain,
+                                 argo::process::ProcessRunner& runner);
+
 struct ClangConfig {
     std::string compiler = "clang++-21";
     std::filesystem::path std_cppm;
@@ -135,6 +193,19 @@ void append_link_dirs_and_libs(std::vector<std::string>& args, const CompileOpti
 // Appends `-MMD -MF <depfile>` when `depfile` is non-empty.
 void append_depfile_flags(std::vector<std::string>& args, const std::filesystem::path& depfile);
 
+// Returns true if `flag` is a host-dependent native architecture/tuning flag
+// (`-march=native`, `-mcpu=native`, or `-mtune=native`).
+[[nodiscard]] bool is_native_arch_flag(std::string_view flag) noexcept;
+
+// Clears the in-process native-arch probe cache (primarily for unit/E2E tests).
+void clear_native_arch_cache();
+
+// Shared implementation used by `ClangToolchain` and `GccToolchain` to resolve
+// `-march=native` / `-mcpu=native` / `-mtune=native` via cached `-###` probes.
+[[nodiscard]] std::expected<CompileOptions, std::string>
+canonicalize_native_arch_options_impl(const CompileOptions& opts, std::string_view compiler,
+                                      bool is_gcc, argo::process::ProcessRunner& runner);
+
 // Returns a deterministic metadata + content digest token for `pgo_path`
 // (regular `.profdata` file or GCC profile directory) so overwriting a profile
 // in place automatically invalidates build/harness fingerprints.
@@ -166,6 +237,13 @@ class Toolchain {
     [[nodiscard]] virtual std::string_view stdlib_name() const noexcept {
         return "libc++";
     }
+
+    // Resolves host-dependent `-march=native`, `-mcpu=native`, and `-mtune=native`
+    // flags in `opts.flags` into deterministic canonical flags safe across hybrid
+    // CPU clusters.
+    [[nodiscard]] virtual std::expected<CompileOptions, std::string>
+    canonicalize_compile_options(const CompileOptions& opts,
+                                 argo::process::ProcessRunner& runner) const;
 
     // Returns a deterministic 16-char hex fingerprint capturing the compiler,
     // linker, target triple, and compile/link flags (`opt_level`, `debug`,
@@ -293,6 +371,10 @@ class ClangToolchain final : public Toolchain {
     [[nodiscard]] std::string_view stdlib_name() const noexcept override {
         return "libc++";
     }
+
+    [[nodiscard]] std::expected<CompileOptions, std::string>
+    canonicalize_compile_options(const CompileOptions& opts,
+                                 argo::process::ProcessRunner& runner) const override;
 
     [[nodiscard]] std::string fingerprint(const CompileOptions& opts) const override;
 
@@ -448,19 +530,47 @@ bool is_pcm_compat_flag(std::string_view flag) noexcept {
         "-fsized-deallocation",
         // Target ISA single-token flags
         "-mfma",
-        "-mno-fma",
         "-mpopcnt",
-        "-mno-popcnt",
         "-msha",
-        "-mno-sha",
         "-maes",
-        "-mno-aes",
         "-mpclmul",
-        "-mno-pclmul",
         "-mf16c",
-        "-mno-f16c",
         "-mssse3",
-        "-mno-ssse3",
+        "-mwbnoinvd",
+        "-madx",
+        "-mclflushopt",
+        "-mclwb",
+        "-mgfni",
+        "-mlzcnt",
+        "-mmovbe",
+        "-mprfchw",
+        "-mrdpid",
+        "-mrdrnd",
+        "-mrdseed",
+        "-mserialize",
+        "-mshstk",
+        "-mvaes",
+        "-mvpclmulqdq",
+        "-mwaitpkg",
+        "-mxsave",
+        "-mxsavec",
+        "-mxsaveopt",
+        "-mxsaves",
+        "-muintr",
+        "-mhreset",
+        "-mcmpccxadd",
+        "-mpku",
+        "-mptwrite",
+        "-mfsgsbase",
+        "-mfxsr",
+        "-msahf",
+        "-mcx16",
+        "-mmmx",
+        "-mpconfig",
+        "-mmovdiri",
+        "-mmovdir64b",
+        "-m32",
+        "-m64",
         // Frame pointer & stdlib hardening exact flags
         "-fno-omit-frame-pointer",
         "-D_GLIBCXX_DEBUG",
@@ -484,12 +594,11 @@ bool is_pcm_compat_flag(std::string_view flag) noexcept {
         "-mtune=",
         "-mfpu=",
         "-mabi=",
+        "-mno-",
         "-mavx",
-        "-mno-avx",
         "-msse",
-        "-mno-sse",
         "-mbmi",
-        "-mno-bmi",
+        "-mamx-",
         // Sanitizer & stdlib hardening flags
         "-fsanitize=",
         "-D_LIBCPP_HARDENING_MODE",
@@ -735,7 +844,664 @@ std::string pgo_profile_fingerprint_token(const std::filesystem::path& pgo_path)
     return "missing";
 }
 
+namespace {
+
+[[nodiscard]] std::string_view trim_ascii(std::string_view sv) noexcept {
+    while (!sv.empty() &&
+           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() &&
+           (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+[[nodiscard]] std::string normalize_whitespace(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    bool in_space = true;
+    for (const char c : sv) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!in_space) {
+                out.push_back(' ');
+                in_space = true;
+            }
+        } else {
+            out.push_back(c);
+            in_space = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
+[[nodiscard]] std::string normalize_feature_key(std::string_view feat) {
+    std::string out;
+    out.reserve(feat.size());
+    for (const char c : feat) {
+        if (c == '_' || c == '-' || c == '.') {
+            continue;
+        }
+        if (c >= 'A' && c <= 'Z') {
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+struct CpuInfoBlock {
+    int cpu_id = -1;
+    std::string flags;
+    std::string signature;
+};
+
+[[nodiscard]] std::vector<CpuInfoBlock> parse_cpuinfo_blocks(std::string_view cpuinfo_text) {
+    std::vector<CpuInfoBlock> blocks;
+    std::optional<int> cur_cpu;
+    std::string cur_flags;
+    std::string cur_part;
+
+    auto flush = [&]() {
+        if (cur_cpu.has_value()) {
+            std::string norm_flags = normalize_whitespace(cur_flags);
+            std::string sig = norm_flags;
+            sig.push_back('\x1f');
+            sig += cur_part;
+            blocks.push_back(CpuInfoBlock{*cur_cpu, std::move(norm_flags), std::move(sig)});
+        }
+        cur_cpu = std::nullopt;
+        cur_flags.clear();
+        cur_part.clear();
+    };
+
+    std::size_t pos = 0;
+    while (pos <= cpuinfo_text.size()) {
+        const std::size_t nl = cpuinfo_text.find('\n', pos);
+        const std::string_view raw_line =
+            (nl == std::string_view::npos) ? cpuinfo_text.substr(pos)
+                                           : cpuinfo_text.substr(pos, nl - pos);
+        const std::string_view line = trim_ascii(raw_line);
+        if (line.empty()) {
+            flush();
+        } else if (const std::size_t colon = line.find(':'); colon != std::string_view::npos) {
+            const std::string_view key = trim_ascii(line.substr(0, colon));
+            const std::string_view val = trim_ascii(line.substr(colon + 1));
+            if (key == "processor") {
+                if (cur_cpu.has_value()) {
+                    flush();
+                }
+                int parsed_cpu = -1;
+                const char* const begin = val.data();
+                const char* const end = val.data() + val.size();
+                const auto [ptr, ec] = std::from_chars(begin, end, parsed_cpu);
+                if (ec == std::errc{} && ptr == end && parsed_cpu >= 0) {
+                    cur_cpu = parsed_cpu;
+                }
+            } else if (key == "flags" || key == "Features") {
+                cur_flags = std::string(val);
+            } else if (key == "CPU part") {
+                cur_part = std::string(val);
+            }
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    flush();
+    return blocks;
+}
+
+[[nodiscard]] std::vector<std::string> tokenize_probe_line(std::string_view line) {
+    std::vector<std::string> tokens;
+    std::size_t i = 0;
+    const std::size_t n = line.size();
+    while (i < n) {
+        while (i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) {
+            ++i;
+        }
+        if (i >= n) {
+            break;
+        }
+        std::string tok;
+        while (i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\r') {
+            if (line[i] == '"' || line[i] == '\'') {
+                const char q = line[i++];
+                while (i < n && line[i] != q) {
+                    if (q == '"' && line[i] == '\\' && i + 1 < n) {
+                        ++i;
+                    }
+                    tok.push_back(line[i++]);
+                }
+                if (i < n && line[i] == q) {
+                    ++i;
+                }
+            } else if (line[i] == '\\' && i + 1 < n) {
+                ++i;
+                tok.push_back(line[i++]);
+            } else {
+                tok.push_back(line[i++]);
+            }
+        }
+        if (!tok.empty()) {
+            tokens.push_back(std::move(tok));
+        }
+    }
+    return tokens;
+}
+
+[[nodiscard]] bool is_clang_unsupported_mno_feature(std::string_view feat) noexcept {
+    static constexpr auto kUnsupported = std::to_array<std::string_view>({
+        "64bit",
+        "cmov",
+        "cx8",
+        "egpr",
+        "ccmp",
+        "cf",
+        "zu",
+        "ndd",
+        "push2pop2",
+        "nf",
+        "ppx",
+        "avx10.1-256",
+        "avx10.1-512",
+        "avx10.2-256",
+        "avx10.2-512",
+    });
+    for (const auto item : kUnsupported) {
+        if (feat == item) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool is_gcc_non_feature_m_option(std::string_view suffix) noexcept {
+    static constexpr auto kNonFeatures = std::to_array<std::string_view>({
+        "32",
+        "64",
+        "x32",
+        "16",
+        "thumb",
+        "arm",
+        "red-zone",
+        "accumulate-outgoing-args",
+        "align-stringops",
+        "fancy-math-387",
+        "fp-ret-in-387",
+        "hard-float",
+        "soft-float",
+        "ieee-fp",
+        "push-args",
+        "tls-direct-seg-refs",
+        "80387",
+        "128bit-long-double",
+        "96bit-long-double",
+        "glibc",
+        "uClibc",
+        "musl",
+        "bionic",
+    });
+    for (const auto item : kNonFeatures) {
+        if (suffix == item) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::vector<std::string> compute_canonical_native_flags_common(
+    std::span<const NativeProbeResult> probes, std::string_view raw_flag,
+    std::span<const std::string> extra_divergent_cpuinfo_flags, bool is_clang) {
+    if (probes.empty()) {
+        return {};
+    }
+
+    // Fold each probe's feature list so repeated toggles follow last-wins semantics.
+    std::vector<std::map<std::string, bool, std::less<>>> folded(probes.size());
+    std::vector<std::size_t> enabled_counts(probes.size(), 0);
+    for (std::size_t p = 0; p < probes.size(); ++p) {
+        auto& fmap = folded[p];
+        for (const auto& [feat, enabled] : probes[p].features) {
+            if (!feat.empty()) {
+                fmap.insert_or_assign(feat, enabled);
+            }
+        }
+        std::size_t cnt = 0;
+        for (const auto& entry : fmap) {
+            if (entry.second) {
+                ++cnt;
+            }
+        }
+        enabled_counts[p] = cnt;
+    }
+
+    auto pick_cpu = [&](bool prefer_tune) -> std::string {
+        std::string best_cpu;
+        std::size_t best_count = std::numeric_limits<std::size_t>::max();
+        for (std::size_t p = 0; p < probes.size(); ++p) {
+            const std::string& cand =
+                prefer_tune ? (!probes[p].tune_cpu.empty() ? probes[p].tune_cpu
+                                                           : probes[p].target_cpu)
+                            : probes[p].target_cpu;
+            if (cand.empty()) {
+                continue;
+            }
+            if (best_cpu.empty() || enabled_counts[p] < best_count ||
+                (enabled_counts[p] == best_count && cand < best_cpu)) {
+                best_cpu = cand;
+                best_count = enabled_counts[p];
+            }
+        }
+        return best_cpu;
+    };
+
+    if (raw_flag == "-mtune=native") {
+        const std::string tune_cpu = pick_cpu(/*prefer_tune=*/true);
+        if (tune_cpu.empty()) {
+            return {};
+        }
+        return {"-mtune=" + tune_cpu};
+    }
+
+    const std::string canonical_cpu = pick_cpu(/*prefer_tune=*/false);
+    if (canonical_cpu.empty()) {
+        return {};
+    }
+
+    const std::string prefix = raw_flag.starts_with("-mcpu=") ? "-mcpu=" : "-march=";
+    std::vector<std::string> out;
+    out.push_back(prefix + canonical_cpu);
+
+    struct FeaturePolarity {
+        bool saw_plus = false;
+        bool saw_minus = false;
+    };
+    std::map<std::string, FeaturePolarity, std::less<>> polarity;
+    for (const auto& fmap : folded) {
+        for (const auto& [feat, enabled] : fmap) {
+            auto& pol = polarity[feat];
+            if (enabled) {
+                pol.saw_plus = true;
+            } else {
+                pol.saw_minus = true;
+            }
+        }
+    }
+
+    std::set<std::string, std::less<>> norm_cpuinfo_divergent;
+    for (const auto& df : extra_divergent_cpuinfo_flags) {
+        auto key = normalize_feature_key(df);
+        if (!key.empty()) {
+            norm_cpuinfo_divergent.insert(std::move(key));
+        }
+    }
+
+    // Emit disables in deterministic lexicographical order (std::map iteration order).
+    for (const auto& [feat, pol] : polarity) {
+        const bool diverged_in_probes = pol.saw_plus && pol.saw_minus;
+        const bool diverged_in_cpuinfo =
+            !norm_cpuinfo_divergent.empty() &&
+            norm_cpuinfo_divergent.contains(normalize_feature_key(feat));
+        if (!diverged_in_probes && !diverged_in_cpuinfo) {
+            continue;
+        }
+        if (is_clang && is_clang_unsupported_mno_feature(feat)) {
+            out.emplace_back("-Xclang");
+            out.emplace_back("-target-feature");
+            out.emplace_back("-Xclang");
+            out.push_back("-" + feat);
+        } else {
+            out.push_back("-mno-" + feat);
+        }
+    }
+    return out;
+}
+
+struct NativeArchCacheState {
+    std::mutex mtx;
+    std::map<std::string, std::vector<std::string>, std::less<>> entries;
+};
+
+[[nodiscard]] NativeArchCacheState& native_arch_cache() {
+    static NativeArchCacheState state;
+    return state;
+}
+
+[[nodiscard]] std::optional<NativeProbeResult>
+run_single_native_probe(std::string_view compiler, bool is_gcc, std::string_view target_triple,
+                        std::string_view raw_flag, std::optional<int> cpu_id,
+                        argo::process::ProcessRunner& runner) {
+    argo::process::CommandSpec spec;
+    spec.args.emplace_back(compiler);
+    spec.args.emplace_back("-###");
+    if (!is_gcc && !target_triple.empty()) {
+        spec.args.push_back(std::format("--target={}", target_triple));
+    }
+    spec.args.emplace_back("-x");
+    spec.args.emplace_back("c++");
+    spec.args.emplace_back("-c");
+    spec.args.emplace_back("/dev/null");
+    spec.args.emplace_back(raw_flag);
+    spec.capture_output = true;
+    if (cpu_id.has_value()) {
+        spec.cpu_affinity = std::to_string(*cpu_id);
+    }
+
+    const auto res = runner.run(spec);
+    if (!res || res->exit_code != 0) {
+        return std::nullopt;
+    }
+    const std::string& text = !res->stderr_output.empty() ? res->stderr_output : res->output;
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    return is_gcc ? parse_gcc_native_probe(text) : parse_clang_native_probe(text);
+}
+
+[[nodiscard]] std::vector<std::string>
+resolve_native_flag_cached(std::string_view compiler, bool is_gcc, std::string_view target_triple,
+                           std::string_view raw_flag, argo::process::ProcessRunner& runner,
+                           bool& cpuinfo_loaded, std::vector<int>& rep_cpus,
+                           std::vector<std::string>& divergent_cpuinfo_flags) {
+    const std::string cache_key =
+        std::format("{}|{}|{}|{}", compiler, is_gcc ? "gcc" : "clang", target_triple, raw_flag);
+    {
+        auto& cache = native_arch_cache();
+        std::scoped_lock lock(cache.mtx);
+        if (const auto it = cache.entries.find(cache_key); it != cache.entries.end()) {
+            return it->second;
+        }
+    }
+
+    if (!cpuinfo_loaded) {
+        cpuinfo_loaded = true;
+#ifdef __linux__
+        if (const auto cpuinfo = argo::fs::read_text_file("/proc/cpuinfo")) {
+            rep_cpus = select_representative_cpus_from_cpuinfo(*cpuinfo);
+            divergent_cpuinfo_flags = extract_divergent_cpuinfo_flags(*cpuinfo);
+        }
+#endif
+    }
+
+    std::vector<NativeProbeResult> probes;
+    if (raw_flag == "-mtune=native") {
+        // `-mtune=native` only resolves the tuning CPU name; a single probe suffices.
+        if (!rep_cpus.empty()) {
+            for (const int cpu : rep_cpus) {
+                if (auto p = run_single_native_probe(compiler, is_gcc, target_triple, raw_flag, cpu,
+                                                     runner)) {
+                    probes.push_back(std::move(*p));
+                    break;
+                }
+            }
+        }
+    } else if (!rep_cpus.empty()) {
+        probes.reserve(rep_cpus.size());
+        for (const int cpu : rep_cpus) {
+            if (auto p = run_single_native_probe(compiler, is_gcc, target_triple, raw_flag, cpu,
+                                                 runner)) {
+                probes.push_back(std::move(*p));
+            }
+        }
+    }
+
+    // Fallback to an unpinned probe (non-Linux, missing /proc/cpuinfo, or process
+    // affinity mask restricted to a CPU ID not in `rep_cpus`, e.g. `taskset -c 5`).
+    if (probes.empty()) {
+        if (auto p = run_single_native_probe(compiler, is_gcc, target_triple, raw_flag,
+                                             std::nullopt, runner)) {
+            probes.push_back(std::move(*p));
+        }
+    }
+
+    auto resolved =
+        is_gcc ? compute_canonical_gcc_native_flags(probes, raw_flag, divergent_cpuinfo_flags)
+               : compute_canonical_clang_native_flags(probes, raw_flag, divergent_cpuinfo_flags);
+
+    if (!resolved.empty()) {
+        auto& cache = native_arch_cache();
+        std::scoped_lock lock(cache.mtx);
+        cache.entries.insert_or_assign(cache_key, resolved);
+    }
+    return resolved;
+}
+
+} // namespace
+
+bool is_native_arch_flag(std::string_view flag) noexcept {
+    return flag == "-march=native" || flag == "-mcpu=native" || flag == "-mtune=native";
+}
+
+void clear_native_arch_cache() {
+    auto& cache = native_arch_cache();
+    std::scoped_lock lock(cache.mtx);
+    cache.entries.clear();
+}
+
+std::expected<CompileOptions, std::string>
+canonicalize_native_arch_options_impl(const CompileOptions& opts, std::string_view compiler,
+                                      bool is_gcc, argo::process::ProcessRunner& runner) {
+    // Zero-overhead fast path: skip all probing/locking when no native flag is present.
+    const bool has_native = std::ranges::any_of(
+        opts.flags, [](const std::string& fl) { return is_native_arch_flag(fl); });
+    if (!has_native) {
+        return opts;
+    }
+
+    bool cpuinfo_loaded = false;
+    std::vector<int> rep_cpus;
+    std::vector<std::string> divergent_cpuinfo_flags;
+
+    CompileOptions out = opts;
+    std::vector<std::string> new_flags;
+    new_flags.reserve(opts.flags.size() + 4);
+    for (const auto& flag : opts.flags) {
+        if (!is_native_arch_flag(flag)) {
+            new_flags.push_back(flag);
+            continue;
+        }
+        auto replacement =
+            resolve_native_flag_cached(compiler, is_gcc, opts.target_triple, flag, runner,
+                                       cpuinfo_loaded, rep_cpus, divergent_cpuinfo_flags);
+        if (replacement.empty()) {
+            // Preserve the original flag if probing yielded no parseable output
+            // (e.g. non-capturing or mocked runner).
+            new_flags.push_back(flag);
+        } else {
+            for (auto& rf : replacement) {
+                new_flags.push_back(std::move(rf));
+            }
+        }
+    }
+    out.flags = std::move(new_flags);
+    return out;
+}
+
 } // namespace detail
+
+std::vector<int> select_representative_cpus_from_cpuinfo(std::string_view cpuinfo_text) {
+    const auto blocks = detail::parse_cpuinfo_blocks(cpuinfo_text);
+    std::vector<int> representatives;
+    std::set<std::string, std::less<>> seen_signatures;
+    for (const auto& blk : blocks) {
+        if (seen_signatures.insert(blk.signature).second) {
+            representatives.push_back(blk.cpu_id);
+        }
+    }
+    return representatives;
+}
+
+std::vector<std::string> extract_divergent_cpuinfo_flags(std::string_view cpuinfo_text) {
+    const auto blocks = detail::parse_cpuinfo_blocks(cpuinfo_text);
+    std::vector<std::set<std::string, std::less<>>> flag_sets;
+    for (const auto& blk : blocks) {
+        if (blk.flags.empty()) {
+            continue;
+        }
+        std::set<std::string, std::less<>> cur;
+        std::size_t pos = 0;
+        while (pos < blk.flags.size()) {
+            const std::size_t sp = blk.flags.find(' ', pos);
+            const std::string_view tok = (sp == std::string_view::npos)
+                                             ? std::string_view(blk.flags).substr(pos)
+                                             : std::string_view(blk.flags).substr(pos, sp - pos);
+            if (!tok.empty()) {
+                cur.emplace(tok);
+            }
+            if (sp == std::string_view::npos) {
+                break;
+            }
+            pos = sp + 1;
+        }
+        if (!cur.empty()) {
+            flag_sets.push_back(std::move(cur));
+        }
+    }
+    if (flag_sets.size() < 2) {
+        return {};
+    }
+
+    std::set<std::string, std::less<>> all_union;
+    std::set<std::string, std::less<>> all_inter = flag_sets.front();
+    for (const auto& fs : flag_sets) {
+        for (const auto& f : fs) {
+            all_union.insert(f);
+        }
+        std::set<std::string, std::less<>> next_inter;
+        for (const auto& f : all_inter) {
+            if (fs.contains(f)) {
+                next_inter.insert(f);
+            }
+        }
+        all_inter = std::move(next_inter);
+    }
+
+    std::vector<std::string> divergent;
+    for (const auto& f : all_union) {
+        if (!all_inter.contains(f)) {
+            divergent.push_back(f);
+        }
+    }
+    return divergent;
+}
+
+std::optional<NativeProbeResult> parse_clang_native_probe(std::string_view stderr_text) {
+    std::size_t pos = 0;
+    while (pos <= stderr_text.size()) {
+        const std::size_t nl = stderr_text.find('\n', pos);
+        const std::string_view line =
+            (nl == std::string_view::npos) ? stderr_text.substr(pos)
+                                           : stderr_text.substr(pos, nl - pos);
+        const auto tokens = detail::tokenize_probe_line(line);
+        if (tokens.size() >= 2 && std::ranges::find(tokens, "-cc1") != tokens.end()) {
+            NativeProbeResult res;
+            for (std::size_t i = 0; i < tokens.size(); ++i) {
+                if (tokens[i] == "-target-cpu" && i + 1 < tokens.size()) {
+                    res.target_cpu = tokens[++i];
+                } else if (tokens[i] == "-tune-cpu" && i + 1 < tokens.size()) {
+                    res.tune_cpu = tokens[++i];
+                } else if (tokens[i] == "-target-feature" && i + 1 < tokens.size()) {
+                    const std::string& feat_tok = tokens[++i];
+                    if (feat_tok.size() >= 2 && (feat_tok[0] == '+' || feat_tok[0] == '-')) {
+                        res.features.emplace_back(feat_tok.substr(1), feat_tok[0] == '+');
+                    }
+                }
+            }
+            if (!res.target_cpu.empty() || !res.tune_cpu.empty()) {
+                return res;
+            }
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    return std::nullopt;
+}
+
+std::optional<NativeProbeResult> parse_gcc_native_probe(std::string_view stderr_text) {
+    std::size_t pos = 0;
+    while (pos <= stderr_text.size()) {
+        const std::size_t nl = stderr_text.find('\n', pos);
+        const std::string_view line =
+            (nl == std::string_view::npos) ? stderr_text.substr(pos)
+                                           : stderr_text.substr(pos, nl - pos);
+        const auto tokens = detail::tokenize_probe_line(line);
+        if (!tokens.empty()) {
+            const std::string_view argv0(tokens[0]);
+            const std::size_t slash = argv0.rfind('/');
+            const std::string_view bin =
+                (slash == std::string_view::npos) ? argv0 : argv0.substr(slash + 1);
+            if (bin == "cc1plus" || bin == "cc1") {
+                NativeProbeResult res;
+                for (std::size_t i = 1; i < tokens.size(); ++i) {
+                    const std::string_view tok(tokens[i]);
+                    if (tok.starts_with("-march=")) {
+                        res.target_cpu = std::string(tok.substr(7));
+                    } else if (tok.starts_with("-mcpu=")) {
+                        if (res.target_cpu.empty()) {
+                            res.target_cpu = std::string(tok.substr(6));
+                        }
+                    } else if (tok.starts_with("-mtune=")) {
+                        res.tune_cpu = std::string(tok.substr(7));
+                    } else if (tok.starts_with("-mno-")) {
+                        const std::string_view feat = tok.substr(5);
+                        if (!feat.empty() && feat.find('=') == std::string_view::npos) {
+                            res.features.emplace_back(std::string(feat), false);
+                        }
+                    } else if (tok.starts_with("-m") && tok.size() > 2 &&
+                               tok.find('=') == std::string_view::npos) {
+                        const std::string_view feat = tok.substr(2);
+                        if (!detail::is_gcc_non_feature_m_option(feat)) {
+                            res.features.emplace_back(std::string(feat), true);
+                        }
+                    }
+                }
+                if (!res.target_cpu.empty() || !res.tune_cpu.empty()) {
+                    return res;
+                }
+            }
+        }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1;
+    }
+    return std::nullopt;
+}
+
+std::vector<std::string> compute_canonical_clang_native_flags(
+    std::span<const NativeProbeResult> probes, std::string_view raw_flag,
+    std::span<const std::string> extra_divergent_cpuinfo_flags) {
+    return detail::compute_canonical_native_flags_common(
+        probes, raw_flag, extra_divergent_cpuinfo_flags, /*is_clang=*/true);
+}
+
+std::vector<std::string> compute_canonical_gcc_native_flags(
+    std::span<const NativeProbeResult> probes, std::string_view raw_flag,
+    std::span<const std::string> extra_divergent_cpuinfo_flags) {
+    return detail::compute_canonical_native_flags_common(
+        probes, raw_flag, extra_divergent_cpuinfo_flags, /*is_clang=*/false);
+}
+
+std::expected<CompileOptions, std::string>
+Toolchain::canonicalize_compile_options(const CompileOptions& opts,
+                                        argo::process::ProcessRunner& /*runner*/) const {
+    return opts;
+}
+
+std::expected<CompileOptions, std::string>
+canonicalize_native_arch_options(const CompileOptions& opts, const Toolchain& toolchain,
+                                 argo::process::ProcessRunner& runner) {
+    return toolchain.canonicalize_compile_options(opts, runner);
+}
 
 void append_clang_lto_flag(std::vector<std::string>& args, const CompileOptions& opts) {
     const auto mode = detail::normalize_lto_mode(opts.lto);
@@ -774,7 +1540,17 @@ void append_codegen_flags(std::vector<std::string>& args, const CompileOptions& 
     if (include_pgo) {
         append_clang_pgo_flags(args, opts);
     }
-    for (const auto& flag : opts.flags) {
+    for (std::size_t i = 0; i < opts.flags.size(); ++i) {
+        if (i + 3 < opts.flags.size() && opts.flags[i] == "-Xclang" &&
+            opts.flags[i + 1] == "-target-feature" && opts.flags[i + 2] == "-Xclang") {
+            args.push_back(opts.flags[i]);
+            args.push_back(opts.flags[i + 1]);
+            args.push_back(opts.flags[i + 2]);
+            args.push_back(opts.flags[i + 3]);
+            i += 3;
+            continue;
+        }
+        const auto& flag = opts.flags[i];
         const bool keep = include_preprocessor_defines ? detail::is_pcm_compat_flag(flag)
                                                        : detail::is_pcm_codegen_flag(flag);
         if (keep) {
@@ -1160,6 +1936,13 @@ std::expected<ClangConfig, std::string> discover_clang_config() {
 
 ClangToolchain::ClangToolchain(ClangConfig config) : config_(std::move(config)) {}
 
+std::expected<CompileOptions, std::string>
+ClangToolchain::canonicalize_compile_options(const CompileOptions& opts,
+                                             argo::process::ProcessRunner& runner) const {
+    return detail::canonicalize_native_arch_options_impl(opts, config_.compiler,
+                                                         /*is_gcc=*/false, runner);
+}
+
 std::string ClangToolchain::effective_c_compiler() const {
     const std::filesystem::path p(config_.compiler);
     const std::string fname = p.filename().string();
@@ -1214,7 +1997,15 @@ std::string ClangToolchain::std_fingerprint(const CompileOptions& opts) const {
         payload += "\x1f-flto=";
         payload += lto;
     }
-    for (const auto& flag : opts.flags) {
+    for (std::size_t i = 0; i < opts.flags.size(); ++i) {
+        if (i + 3 < opts.flags.size() && opts.flags[i] == "-Xclang" &&
+            opts.flags[i + 1] == "-target-feature" && opts.flags[i + 2] == "-Xclang") {
+            payload += "\x1f-Xclang\x1f-target-feature\x1f-Xclang\x1f";
+            payload += opts.flags[i + 3];
+            i += 3;
+            continue;
+        }
+        const auto& flag = opts.flags[i];
         if (detail::is_pcm_compat_flag(flag)) {
             payload += '\x1f';
             payload += flag;

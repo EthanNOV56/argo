@@ -246,24 +246,115 @@ int main() {
 
     // 4. `build`, `run`, `check`, `clean`, `test`, `compdb`
     {
-        const std::array<std::string_view, 11> args{"build",      "--release", "-j8",       "--bin",
-                                                    "cli",        "--bins",    "--example", "demo",
-                                                    "--examples", "--tests",   "--benches"};
+        const std::array<std::string_view, 15> args{
+            "build",      "--release", "-j8",     "--bin",     "cli",
+            "--bins",     "--example", "demo",    "--examples", "--test",
+            "bar",        "--tests",   "--bench", "foo",       "--benches"};
         const auto res = parse_args(args);
         ctx.expect(res.has_value(), "build with all target flags succeeds");
         if (res) {
             const auto* cmd = std::get_if<BuildCommand>(&*res);
             ctx.expect(cmd != nullptr && cmd->profile == BuildProfile::Release &&
                            cmd->jobs == std::size_t{8} && cmd->bin == "cli" && cmd->bins &&
-                           cmd->example == "demo" && cmd->examples && cmd->tests && cmd->benches,
+                           cmd->example_filter == "demo" && cmd->build_examples &&
+                           cmd->test_filter == "bar" && cmd->build_tests &&
+                           cmd->bench_filter == "foo" && cmd->build_benches,
                        "build parses all target flags");
         }
+    }
+    {
+        const std::array<std::string_view, 2> args{"build", "--benches"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "build --benches succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<BuildCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->profile == BuildProfile::Debug &&
+                           cmd->build_benches && !cmd->bench_filter.has_value() &&
+                           !cmd->build_tests && !cmd->all_targets,
+                       "build --benches sets build_benches in Debug profile");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"build", "--release", "--benches"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "build --release --benches succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<BuildCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->profile == BuildProfile::Release &&
+                           cmd->build_benches && !cmd->bench_filter.has_value(),
+                       "build --release --benches sets Release + build_benches");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"build", "--bench", "foo"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "build --bench foo succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<BuildCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->bench_filter == std::optional<std::string>{"foo"} &&
+                           !cmd->build_benches,
+                       "build --bench foo sets bench_filter");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"build", "--bench=foo"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() &&
+                       std::get<BuildCommand>(*res).bench_filter ==
+                           std::optional<std::string>{"foo"},
+                   "build --bench=foo sets bench_filter");
+    }
+    {
+        const std::array<std::string_view, 2> args{"build", "--tests"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "build --tests succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<BuildCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->build_tests && !cmd->test_filter.has_value() &&
+                           !cmd->build_benches,
+                       "build --tests sets build_tests");
+        }
+    }
+    {
+        const std::array<std::string_view, 3> args{"build", "--test", "bar"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value(), "build --test bar succeeds");
+        if (res) {
+            const auto* cmd = std::get_if<BuildCommand>(&*res);
+            ctx.expect(cmd != nullptr && cmd->test_filter == std::optional<std::string>{"bar"} &&
+                           !cmd->build_tests,
+                       "build --test bar sets test_filter");
+        }
+    }
+    {
+        const std::array<std::string_view, 2> args{"build", "--test=bar"};
+        const auto res = parse_args(args);
+        ctx.expect(res.has_value() &&
+                       std::get<BuildCommand>(*res).test_filter ==
+                           std::optional<std::string>{"bar"},
+                   "build --test=bar sets test_filter");
     }
     {
         const std::array<std::string_view, 2> args{"build", "--all-targets"};
         const auto res = parse_args(args);
         ctx.expect(res.has_value() && std::get<BuildCommand>(*res).all_targets,
                    "build --all-targets");
+    }
+    {
+        const std::array<std::string_view, 2> args{"build", "--bench"};
+        ctx.expect(!parse_args(args).has_value(), "build --bench without value fails");
+    }
+    {
+        const std::array<std::string_view, 2> args{"build", "--bench="};
+        ctx.expect(!parse_args(args).has_value(), "build --bench= with empty value fails");
+    }
+    {
+        const std::array<std::string_view, 2> args{"build", "--test"};
+        ctx.expect(!parse_args(args).has_value(), "build --test without value fails");
+    }
+    {
+        const std::array<std::string_view, 2> args{"build", "--test="};
+        ctx.expect(!parse_args(args).has_value(), "build --test= with empty value fails");
     }
     {
         const std::array<std::string_view, 6> args{"run", "--example", "demo",
@@ -1025,6 +1116,9 @@ int main() {
                            bench_help->find("--baseline") != std::string_view::npos &&
                            bench_help->find("--fail-on-regression") != std::string_view::npos &&
                            bench_help->find("--format") != std::string_view::npos &&
+                           bench_help->find("target/argo-bench/<name>.json") !=
+                               std::string_view::npos &&
+                           bench_help->find("bench-baselines") == std::string_view::npos &&
                            bench_help->find("-- <args...>") != std::string_view::npos,
                        "usage_text_for(\"bench\") documents pin, repeat, baselines, format, args");
         }
@@ -1054,11 +1148,16 @@ int main() {
         {
             const auto build_help = usage_text_for("build");
             ctx.expect(build_help.has_value() &&
+                           build_help->find("--test <name>") != std::string_view::npos &&
+                           build_help->find("--tests") != std::string_view::npos &&
+                           build_help->find("--bench <name>") != std::string_view::npos &&
+                           build_help->find("--benches") != std::string_view::npos &&
+                           build_help->find("--all-targets") != std::string_view::npos &&
                            build_help->find("--timings") != std::string_view::npos &&
                            build_help->find("--pgo-generate") != std::string_view::npos &&
                            build_help->find("--pgo-use") != std::string_view::npos &&
                            build_help->find("--cas") != std::string_view::npos,
-                       "usage_text_for(\"build\") documents timings, PGO, and CAS");
+                       "usage_text_for(\"build\") documents targets, timings, PGO, and CAS");
         }
 
         // `-h`/`--help` AFTER `--` must be forwarded to child, NOT trigger HelpCommand

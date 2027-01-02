@@ -61,8 +61,9 @@ constexpr std::array<SubcommandMeta, 34> kSubcommandSpecs = {{
     {"init", "Initialize a C++23 project in an existing directory",
      "--bin --lib --vcs --ide --no-compdb", ""},
     {"build", "Compile targets",
-     "--release -j --jobs --bin --bins --example --examples --tests --benches --all-targets "
-     "--timings -F --features --all-features --no-default-features --pgo-generate --pgo-use",
+     "--release -j --jobs --bin --bins --example --examples --test --tests --bench --benches "
+     "--all-targets --timings -F --features --all-features --no-default-features --pgo-generate "
+     "--pgo-use",
      ""},
     {"run", "Build and run a binary or example",
      "--release -j --jobs --bin --example -F --features --all-features --no-default-features "
@@ -206,6 +207,18 @@ static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
            "        [[ -f \"$f\" ]] && basename \"$f\" .cpp\n"
            "    done\n"
            "}\n\n"
+           "_argo_test_targets() {\n"
+           "    local f\n"
+           "    for f in tests/*.cpp; do\n"
+           "        [[ -f \"$f\" ]] && basename \"$f\" .cpp\n"
+           "    done\n"
+           "}\n\n"
+           "_argo_bench_targets() {\n"
+           "    local f\n"
+           "    for f in benches/*.cpp; do\n"
+           "        [[ -f \"$f\" ]] && basename \"$f\" .cpp\n"
+           "    done\n"
+           "}\n\n"
            "_argo_completions() {\n"
            "    local cur prev cmd i\n"
            "    COMPREPLY=()\n"
@@ -244,6 +257,12 @@ static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
            "            return 0 ;;\n"
            "        --example)\n"
            "            COMPREPLY=( $(compgen -W \"$(_argo_example_targets)\" -- \"$cur\") )\n"
+           "            return 0 ;;\n"
+           "        --test)\n"
+           "            COMPREPLY=( $(compgen -W \"$(_argo_test_targets)\" -- \"$cur\") )\n"
+           "            return 0 ;;\n"
+           "        --bench)\n"
+           "            COMPREPLY=( $(compgen -W \"$(_argo_bench_targets)\" -- \"$cur\") )\n"
            "            return 0 ;;\n"
            "        --path|--root|--output|-w|--watch|--pgo-generate|--pgo-use)\n"
            "            COMPREPLY=( $(compgen -d -- \"$cur\") )\n"
@@ -318,6 +337,16 @@ static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
            "    examples=(examples/*.cpp(N:t:r))\n"
            "    compadd -a examples\n"
            "}\n\n"
+           "_argo_test_targets() {\n"
+           "    local -a tests\n"
+           "    tests=(tests/*.cpp(N:t:r))\n"
+           "    compadd -a tests\n"
+           "}\n\n"
+           "_argo_bench_targets() {\n"
+           "    local -a benches\n"
+           "    benches=(benches/*.cpp(N:t:r))\n"
+           "    compadd -a benches\n"
+           "}\n\n"
            "_argo() {\n"
            "    local -a commands\n"
            "    commands=(\n";
@@ -364,6 +393,10 @@ static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
                 out += " '--bin[Binary target]:bin:_argo_bin_targets'";
             } else if (flag == "--example") {
                 out += " '--example[Example target]:example:_argo_example_targets'";
+            } else if (flag == "--test") {
+                out += " '--test[Test target]:test:_argo_test_targets'";
+            } else if (flag == "--bench") {
+                out += " '--bench[Benchmark target]:bench:_argo_bench_targets'";
             } else if (flag == "--timings") {
                 out += " '--timings[Emit timing reports]::format:(html json html,json)'";
             } else if (flag == "--vcs") {
@@ -437,6 +470,20 @@ static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
            "            basename $f .cpp\n"
            "        end\n"
            "    end\n"
+           "end\n\n"
+           "function __argo_test_targets\n"
+           "    for f in tests/*.cpp\n"
+           "        if test -f $f\n"
+           "            basename $f .cpp\n"
+           "        end\n"
+           "    end\n"
+           "end\n\n"
+           "function __argo_bench_targets\n"
+           "    for f in benches/*.cpp\n"
+           "        if test -f $f\n"
+           "            basename $f .cpp\n"
+           "        end\n"
+           "    end\n"
            "end\n\n";
 
     // Global options
@@ -478,6 +525,14 @@ static_assert(kAllSubcommands.size() == kSubcommandSpecs.size(),
                 } else if (flag == "--example") {
                     out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
                                        "-xa '(__argo_example_targets)'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--test") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-xa '(__argo_test_targets)'\n",
+                                       spec.name, long_opt);
+                } else if (flag == "--bench") {
+                    out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "
+                                       "-xa '(__argo_bench_targets)'\n",
                                        spec.name, long_opt);
                 } else if (flag == "--timings") {
                     out += std::format("complete -c argo -n '__fish_seen_subcommand_from {}' -l {} "

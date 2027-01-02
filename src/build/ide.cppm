@@ -736,6 +736,9 @@ setup_ide_lsp(const std::filesystem::path& project_dir, const IdeSetupOptions& o
             "      \"format_on_save\": \"on\",\n"
             "      \"formatter\": \"language_server\"\n"
             "    }}\n"
+            "  }},\n"
+            "  \"file_types\": {{\n"
+            "    \"TOML\": [\"Argo.lock\"]\n"
             "  }}\n"
             "}}\n",
             json_escape_string(clangd_path));
@@ -756,7 +759,10 @@ setup_ide_lsp(const std::filesystem::path& project_dir, const IdeSetupOptions& o
             "    \"--header-insertion=never\",\n"
             "    \"--clang-tidy\"\n"
             "  ],\n"
-            "  \"C_Cpp.intelliSenseEngine\": \"disabled\"\n"
+            "  \"C_Cpp.intelliSenseEngine\": \"disabled\",\n"
+            "  \"files.associations\": {{\n"
+            "    \"Argo.lock\": \"toml\"\n"
+            "  }}\n"
             "}}\n",
             json_escape_string(clangd_path));
 
