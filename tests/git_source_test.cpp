@@ -79,7 +79,31 @@ void test_helpers_and_validation(argo::test::Context& ctx) {
     const auto custom = resolve_cache_root("/tmp/custom-argo-cache");
     ctx.expect_eq(custom.string(), std::string("/tmp/custom-argo-cache"),
                   "override cache root wins");
-    ctx.expect(!resolve_cache_root().empty(), "default cache root is non-empty");
+    const auto default_root = resolve_cache_root();
+    ctx.expect(!default_root.empty(), "default cache root is non-empty");
+#ifdef _WIN32
+    ctx.expect(default_root.generic_string().contains("argo"),
+               "Windows default cache root contains 'argo'");
+#endif
+
+    // Stale temp directory cleanup helper
+    {
+        const auto cleanup_tmp = argo::test::TempDir::create("git-cleanup");
+        ctx.expect(cleanup_tmp.has_value(), "created cleanup temp dir");
+        if (cleanup_tmp) {
+            const auto db_stale = cleanup_tmp->path() / "git" / "db" / "dep.gitdb-tmp-1-abc";
+            const auto db_keep = cleanup_tmp->path() / "git" / "db" / "dep-1234";
+            const auto co_stale =
+                cleanup_tmp->path() / "git" / "checkouts" / "dep.checkout-tmp-2-def";
+            ctx.expect(argo::fs::create_directories(db_stale).has_value(), "mkdir db_stale");
+            ctx.expect(argo::fs::create_directories(db_keep).has_value(), "mkdir db_keep");
+            ctx.expect(argo::fs::create_directories(co_stale).has_value(), "mkdir co_stale");
+            argo::git_source::cleanup_stale_git_temps(cleanup_tmp->path());
+            ctx.expect(!argo::fs::exists(db_stale).value_or(true), "stale .gitdb-tmp removed");
+            ctx.expect(!argo::fs::exists(co_stale).value_or(true), "stale .checkout-tmp removed");
+            ctx.expect(argo::fs::exists(db_keep).value_or(false), "valid db cache preserved");
+        }
+    }
 
     ctx.expect_eq(sanitize_cache_name("my-lib_1.0"), std::string("my-lib_1.0"),
                   "valid cache name preserved");

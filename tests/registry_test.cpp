@@ -12,9 +12,12 @@ namespace {
 
 using argo::process::CommandSpec;
 using argo::process::PosixProcessRunner;
+using argo::process::ProcessResult;
+using argo::process::ProcessRunner;
 using argo::pubgrub::solve_pubgrub;
 using argo::registry::extract_verified_tarball;
 using argo::registry::fetch_registry_package;
+using argo::registry::file_url_to_path;
 using argo::registry::index_relative_path;
 using argo::registry::lookup_registry_package;
 using argo::registry::pack_deterministic_tarball;
@@ -54,6 +57,142 @@ void run_cmd_ok(const std::filesystem::path& dir, std::vector<std::string> args,
                      res ? res->stderr_output : res.error());
         std::abort();
     }
+}
+
+class NoSubprocessRunner final : public ProcessRunner {
+  public:
+    std::size_t calls = 0;
+
+    [[nodiscard]] std::expected<ProcessResult, std::string> run(const CommandSpec&) override {
+        ++calls;
+        return std::unexpected("unexpected external subprocess invocation");
+    }
+};
+
+struct TestTarEntry {
+    std::string path;
+    char typeflag = '0'; // '0' regular file, '2' symlink, '1' hardlink
+    std::string linkname = {};
+    std::string content = {};
+};
+
+// Portable pure-C++23 ustar + RFC 1952 gzip helper for synthesizing adversarial archives
+// (path traversal, drive-letter paths, symlink/hardlink escapes) without GNU tar `-P`.
+[[nodiscard]] std::string build_test_tar_gz(std::span<const TestTarEntry> entries) {
+    auto write_octal = [](char* dst, std::size_t len, std::uint64_t val) {
+        dst[len - 1] = '\0';
+        for (std::size_t i = len - 1; i > 0; --i) {
+            dst[i - 1] = static_cast<char>('0' + (val & 7u));
+            val >>= 3u;
+        }
+    };
+
+    std::string tar;
+    for (const auto& e : entries) {
+        std::array<char, 512> hdr{};
+        const std::size_t nlen = std::min<std::size_t>(e.path.size(), 100u);
+        std::copy_n(e.path.data(), nlen, hdr.data());
+        write_octal(hdr.data() + 100, 8, 0644u);
+        write_octal(hdr.data() + 108, 8, 0u);
+        write_octal(hdr.data() + 116, 8, 0u);
+        write_octal(hdr.data() + 124, 12,
+                    e.typeflag == '0' ? static_cast<std::uint64_t>(e.content.size()) : 0u);
+        write_octal(hdr.data() + 136, 12, 0u);
+        std::fill_n(hdr.data() + 148, 8, ' ');
+        hdr[156] = e.typeflag;
+        if (!e.linkname.empty()) {
+            const std::size_t llen = std::min<std::size_t>(e.linkname.size(), 100u);
+            std::copy_n(e.linkname.data(), llen, hdr.data() + 157);
+        }
+        std::copy_n("ustar", 5, hdr.data() + 257);
+        hdr[262] = '\0';
+        hdr[263] = '0';
+        hdr[264] = '0';
+        write_octal(hdr.data() + 329, 8, 0u);
+        write_octal(hdr.data() + 337, 8, 0u);
+
+        std::uint32_t sum = 0;
+        for (const char ch : hdr) {
+            sum += static_cast<unsigned char>(ch);
+        }
+        for (int i = 5; i >= 0; --i) {
+            hdr[148u + static_cast<std::size_t>(i)] = static_cast<char>('0' + (sum & 7u));
+            sum >>= 3u;
+        }
+        hdr[154] = '\0';
+        hdr[155] = ' ';
+
+        tar.append(hdr.data(), hdr.size());
+        if (e.typeflag == '0' && !e.content.empty()) {
+            tar.append(e.content);
+            const std::size_t rem = e.content.size() % 512u;
+            if (rem != 0u) {
+                tar.append(512u - rem, '\0');
+            }
+        }
+    }
+    tar.append(1024u, '\0');
+
+    // RFC 1952 gzip with DEFLATE stored blocks + IEEE CRC-32.
+    std::string gz;
+    constexpr std::array<unsigned char, 10> kHdr = {
+        0x1fu, 0x8bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xffu,
+    };
+    for (const unsigned char b : kHdr) {
+        gz.push_back(static_cast<char>(b));
+    }
+    std::size_t off = 0;
+    do {
+        const auto chunk =
+            static_cast<std::uint16_t>(std::min<std::size_t>(65535u, tar.size() - off));
+        const bool fin = (off + chunk == tar.size());
+        const auto nlen = static_cast<std::uint16_t>(~chunk);
+        gz.push_back(static_cast<char>(fin ? 0x01u : 0x00u));
+        gz.push_back(static_cast<char>(chunk & 0xffu));
+        gz.push_back(static_cast<char>((chunk >> 8u) & 0xffu));
+        gz.push_back(static_cast<char>(nlen & 0xffu));
+        gz.push_back(static_cast<char>((nlen >> 8u) & 0xffu));
+        gz.append(tar.data() + off, chunk);
+        off += chunk;
+    } while (off < tar.size());
+
+    std::uint32_t crc = 0xFFFFFFFFu;
+    for (const char ch : tar) {
+        crc ^= static_cast<unsigned char>(ch);
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1u) != 0u ? (0xEDB88320u ^ (crc >> 1u)) : (crc >> 1u);
+        }
+    }
+    crc ^= 0xFFFFFFFFu;
+    const auto isize = static_cast<std::uint32_t>(tar.size() & 0xFFFFFFFFu);
+    auto push_u32 = [&gz](std::uint32_t v) {
+        gz.push_back(static_cast<char>(v & 0xffu));
+        gz.push_back(static_cast<char>((v >> 8u) & 0xffu));
+        gz.push_back(static_cast<char>((v >> 16u) & 0xffu));
+        gz.push_back(static_cast<char>((v >> 24u) & 0xffu));
+    };
+    push_u32(crc);
+    push_u32(isize);
+    return gz;
+}
+
+void test_file_url_normalization(argo::test::Context& ctx) {
+    ctx.expect_eq(file_url_to_path("file:///C:/foo/bar.tar.gz").generic_string(),
+                  std::string("C:/foo/bar.tar.gz"), "file:///C:/foo -> C:/foo");
+    ctx.expect_eq(file_url_to_path("file://C:/foo/bar.tar.gz").generic_string(),
+                  std::string("C:/foo/bar.tar.gz"), "file://C:/foo -> C:/foo");
+    ctx.expect_eq(file_url_to_path("file:///c:/lower/pkg").generic_string(),
+                  std::string("c:/lower/pkg"), "file:///c:/lower -> c:/lower");
+    ctx.expect_eq(file_url_to_path("file://localhost/C:/foo/pkg").generic_string(),
+                  std::string("C:/foo/pkg"), "file://localhost/C:/foo -> C:/foo");
+    ctx.expect_eq(file_url_to_path("file:///tmp/foo/bar.tar.gz").generic_string(),
+                  std::string("/tmp/foo/bar.tar.gz"), "Unix file:///tmp/foo preserved");
+    ctx.expect_eq(file_url_to_path("file://localhost/tmp/foo").generic_string(),
+                  std::string("/tmp/foo"), "Unix file://localhost/tmp/foo preserved");
+    ctx.expect_eq(file_url_to_path("/plain/path").generic_string(), std::string("/plain/path"),
+                  "plain Unix path unchanged");
+    ctx.expect_eq(file_url_to_path("C:/plain/win").generic_string(), std::string("C:/plain/win"),
+                  "plain Windows path unchanged");
 }
 
 void test_sharded_paths_and_json_lines(argo::test::Context& ctx) {
@@ -150,11 +289,15 @@ void test_deterministic_tarball_and_adversarial_extraction(argo::test::Context& 
     ctx.expect(argo::fs::write_text_file(pkg_dir / ".DS_Store", "junk").has_value(),
                "write .DS_Store");
 
-    // 1. Byte-identical deterministic tarball across distinct file mtimes
+    // 1. Byte-identical deterministic tarball across distinct file mtimes (pure C++23, zero
+    //    external tar/gzip subprocesses!)
+    NoSubprocessRunner no_subproc;
     const auto tar1 = tmp->path() / "out1" / "demo-1.0.0.tar.gz";
     const auto tar2 = tmp->path() / "out2" / "demo-1.0.0.tar.gz";
-    const auto p1 = pack_deterministic_tarball(pkg_dir, "demo", "1.0.0", tar1, runner);
-    ctx.expect(p1.has_value(), "first deterministic pack succeeds");
+    const auto p1 = pack_deterministic_tarball(pkg_dir, "demo", "1.0.0", tar1, no_subproc);
+    ctx.expect(p1.has_value(), "first pure-C++23 deterministic pack succeeds");
+    ctx.expect_eq(no_subproc.calls, std::size_t{0},
+                  "pack_deterministic_tarball invokes zero external subprocesses");
 
     // Shift file mtime by +3600s and pack again -> bytes and SHA-256 MUST still match!
     std::error_code mtime_ec;
@@ -162,8 +305,8 @@ void test_deterministic_tarball_and_adversarial_extraction(argo::test::Context& 
     std::filesystem::last_write_time(pkg_dir / "Argo.toml", old_t + std::chrono::seconds(3600),
                                      mtime_ec);
 
-    const auto p2 = pack_deterministic_tarball(pkg_dir, "demo", "1.0.0", tar2, runner);
-    ctx.expect(p2.has_value(), "second deterministic pack succeeds");
+    const auto p2 = pack_deterministic_tarball(pkg_dir, "demo", "1.0.0", tar2, no_subproc);
+    ctx.expect(p2.has_value(), "second pure-C++23 deterministic pack succeeds");
     if (p1 && p2) {
         ctx.expect_eq(p1->sha256_hex, p2->sha256_hex,
                       "deterministic tarball SHA-256 identical across mtime changes");
@@ -171,6 +314,59 @@ void test_deterministic_tarball_and_adversarial_extraction(argo::test::Context& 
         const auto b2 = argo::fs::read_text_file(tar2);
         ctx.expect(b1.has_value() && b2.has_value() && *b1 == *b2,
                    "deterministic tarballs are byte-for-byte identical");
+        if (b1 && b1->size() >= 10) {
+            constexpr std::array<unsigned char, 10> kExpectedGzipHdr = {
+                0x1fu, 0x8bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xffu,
+            };
+            bool hdr_ok = true;
+            for (std::size_t i = 0; i < kExpectedGzipHdr.size(); ++i) {
+                if (static_cast<unsigned char>((*b1)[i]) != kExpectedGzipHdr[i]) {
+                    hdr_ok = false;
+                }
+            }
+            ctx.expect(hdr_ok, "RFC 1952 gzip header has deterministic mtime=0 and OS=0xff");
+        }
+    }
+
+    // 1b. Pure C++23 ustar prefix/name split (>100 byte path) + multi-block DEFLATE (>65535 bytes)
+    {
+        const auto big_pkg = tmp->path() / "big_long_pkg";
+        const auto deep_dir = big_pkg / "very_long_directory_segment_alpha" /
+                              "very_long_directory_segment_beta" /
+                              "very_long_directory_segment_gamma";
+        ctx.expect(argo::fs::create_directories(deep_dir).has_value(), "mkdir deep_dir");
+        ctx.expect(argo::fs::write_text_file(deep_dir / "nested_module_file_name.cppm",
+                                             "export module deep;\n")
+                       .has_value(),
+                   "write long-path file");
+        std::string large_payload;
+        large_payload.reserve(140000);
+        for (int i = 0; i < 14000; ++i) {
+            large_payload += "0123456789";
+        }
+        ctx.expect(argo::fs::write_text_file(big_pkg / "large.bin", large_payload).has_value(),
+                   "write >64 KiB file");
+
+        const auto big_tar = tmp->path() / "big_long-1.0.0.tar.gz";
+        const auto bp =
+            pack_deterministic_tarball(big_pkg, "big_long", "1.0.0", big_tar, no_subproc);
+        ctx.expect(bp.has_value(), "pack succeeds for >100-byte ustar path and >64 KiB payload");
+        if (bp) {
+            const auto big_out = tmp->path() / "big_extracted";
+            const auto ex = extract_verified_tarball(big_tar, bp->sha256_hex, big_out, runner);
+            ctx.expect(ex.has_value(), "bsdtar/tar extracts >100-byte ustar path and >64 KiB file");
+            if (ex) {
+                const auto nested = argo::fs::read_text_file(
+                    big_out / "very_long_directory_segment_alpha" /
+                    "very_long_directory_segment_beta" / "very_long_directory_segment_gamma" /
+                    "nested_module_file_name.cppm");
+                ctx.expect(nested.has_value() && *nested == "export module deep;\n",
+                           "long-path ustar entry extracted cleanly");
+                const auto got_big = argo::fs::read_text_file(big_out / "large.bin");
+                ctx.expect(got_big.has_value() && *got_big == large_payload,
+                           "multi-block DEFLATE >64 KiB payload round-trips byte-identically");
+            }
+        }
     }
 
     // 2. Verified extraction succeeds and excluded entries are absent
@@ -199,53 +395,116 @@ void test_deterministic_tarball_and_adversarial_extraction(argo::test::Context& 
                    "destination not created on checksum failure");
     }
 
-    // 4. Adversarial: path-traversal tarball (`../escape.txt`) rejected even with valid SHA-256!
+    // 4. Adversarial: path-traversal & Windows drive-letter tarballs rejected even with valid
+    //    SHA-256 (synthesized directly via portable ustar/gzip helper — no GNU tar `-P`!)
     {
-        const auto evil_stage = tmp->path() / "evil_trav" / "sub";
-        ctx.expect(argo::fs::create_directories(evil_stage).has_value(), "mkdir evil_stage");
-        ctx.expect(argo::fs::write_text_file(tmp->path() / "evil_trav" / "escape.txt", "pwned")
-                       .has_value(),
-                   "write escape.txt");
-        const auto evil_tar = tmp->path() / "evil_traversal.tar.gz";
-        // GNU tar allows storing `../escape.txt` with `-P`
-        run_cmd_ok(evil_stage, {"tar", "-czf", evil_tar.string(), "-P", "../escape.txt"}, runner);
-        const auto evil_sha = argo::sha256::sha256_file(evil_tar);
-        ctx.expect(evil_sha.has_value(), "hashed evil traversal tar");
+        const std::vector<std::pair<std::string, std::string>> unsafe_cases = {
+            {"../escape.txt", "dot-dot traversal"},
+            {"C:/evil.txt", "Windows drive-letter slash path"},
+            {"C:evil.txt", "Windows drive-relative path"},
+            {"a:/bar/baz.txt", "lowercase drive-letter path"},
+            {"pkg\\..\\evil.txt", "backslash path traversal"},
+        };
+        std::size_t case_idx = 0;
+        for (const auto& [bad_path, label] : unsafe_cases) {
+            const auto evil_tar = tmp->path() / std::format("evil_trav_{}.tar.gz", case_idx++);
+            const std::array<TestTarEntry, 1> entries = {
+                TestTarEntry{bad_path, '0', {}, "pwned"},
+            };
+            const std::string bytes = build_test_tar_gz(entries);
+            ctx.expect(argo::fs::write_text_file(evil_tar, bytes).has_value(),
+                       "write synthetic adversarial tarball");
+            const std::string evil_sha = argo::sha256::sha256_hex(bytes);
 
-        const auto trav_dest = tmp->path() / "trav_dest";
-        const auto res = extract_verified_tarball(evil_tar, *evil_sha, trav_dest, runner);
-        ctx.expect(!res.has_value(), "path traversal tarball rejected");
-        if (!res) {
-            ctx.expect(res.error().contains("unsafe archive entry"),
-                       "error reports unsafe archive entry");
+            const auto trav_dest = tmp->path() / std::format("trav_dest_{}", case_idx);
+            const auto res = extract_verified_tarball(evil_tar, evil_sha, trav_dest, runner);
+            ctx.expect(!res.has_value(), std::format("{} rejected", label));
+            if (!res) {
+                ctx.expect(res.error().contains("unsafe archive entry"),
+                           std::format("{} reports unsafe archive entry", label));
+            }
+            ctx.expect(!argo::fs::exists(trav_dest).value_or(true),
+                       std::format("dest_dir not created on {} rejection", label));
         }
-        ctx.expect(!argo::fs::exists(trav_dest).value_or(true),
-                   "dest_dir not created on path traversal rejection");
     }
 
-    // 5. Adversarial: symlink escape tarball (`badlink -> ../../etc/passwd`) rejected!
+    // 5. Adversarial: synthetic symlink & hardlink escape tarballs rejected portably!
     {
+        // 5a. Synthetic symlink escape (`../../etc/passwd` and `C:/Windows/win.ini`)
+        for (const std::string_view bad_target : {"../../etc/passwd", "C:/Windows/win.ini"}) {
+            const auto sym_tar =
+                tmp->path() /
+                (bad_target.starts_with("C:") ? "evil_sym_win.tar.gz" : "evil_sym_dotdot.tar.gz");
+            const std::array<TestTarEntry, 1> entries = {
+                TestTarEntry{"pkg-1.0.0/badlink", '2', std::string(bad_target), {}},
+            };
+            const std::string bytes = build_test_tar_gz(entries);
+            ctx.expect(argo::fs::write_text_file(sym_tar, bytes).has_value(),
+                       "write synthetic symlink tarball");
+            const std::string sym_sha = argo::sha256::sha256_hex(bytes);
+            const auto sym_dest = tmp->path() / "sym_dest_synth";
+            const auto res = extract_verified_tarball(sym_tar, sym_sha, sym_dest, runner);
+            ctx.expect(!res.has_value(),
+                       std::format("synthetic symlink '{}' rejected", bad_target));
+            if (!res) {
+                ctx.expect(res.error().contains("unsafe symlink target"),
+                           "error reports unsafe symlink target");
+            }
+            ctx.expect(!argo::fs::exists(sym_dest).value_or(true),
+                       "dest_dir not created on synthetic symlink rejection");
+        }
+
+        // 5b. Synthetic hardlink escape (`../escape.txt`)
+        {
+            const auto hard_tar = tmp->path() / "evil_hardlink.tar.gz";
+            const std::array<TestTarEntry, 1> entries = {
+                TestTarEntry{"pkg-1.0.0/badhard", '1', "../escape.txt", {}},
+            };
+            const std::string bytes = build_test_tar_gz(entries);
+            ctx.expect(argo::fs::write_text_file(hard_tar, bytes).has_value(),
+                       "write synthetic hardlink tarball");
+            const std::string hard_sha = argo::sha256::sha256_hex(bytes);
+            const auto hard_dest = tmp->path() / "hard_dest_synth";
+            const auto res = extract_verified_tarball(hard_tar, hard_sha, hard_dest, runner);
+            ctx.expect(!res.has_value(), "synthetic hardlink escape rejected");
+            if (!res) {
+                ctx.expect(res.error().contains("unsafe hardlink target"),
+                           "error reports unsafe hardlink target");
+            }
+            ctx.expect(!argo::fs::exists(hard_dest).value_or(true),
+                       "dest_dir not created on synthetic hardlink rejection");
+        }
+
+        // 5c. Filesystem create_symlink test (skips cleanly on non-Admin Windows without privilege)
         const auto sym_stage = tmp->path() / "evil_sym";
         ctx.expect(argo::fs::create_directories(sym_stage / "pkg-1.0.0").has_value(),
                    "mkdir sym_stage");
         std::error_code sym_ec;
         std::filesystem::create_symlink("../../etc/passwd", sym_stage / "pkg-1.0.0" / "badlink",
                                         sym_ec);
-        ctx.expect(!sym_ec, "created test symlink");
-        const auto sym_tar = tmp->path() / "evil_symlink.tar.gz";
-        run_cmd_ok(sym_stage, {"tar", "-czf", sym_tar.string(), "pkg-1.0.0"}, runner);
-        const auto sym_sha = argo::sha256::sha256_file(sym_tar);
-        ctx.expect(sym_sha.has_value(), "hashed evil symlink tar");
+        if (sym_ec) {
+#ifdef _WIN32
+            std::println("[SKIP] filesystem create_symlink test skipped on Windows: {}",
+                         sym_ec.message());
+#else
+            ctx.expect(!sym_ec, "created test symlink");
+#endif
+        } else {
+            const auto sym_tar = tmp->path() / "evil_symlink.tar.gz";
+            run_cmd_ok(sym_stage, {"tar", "-czf", sym_tar.string(), "pkg-1.0.0"}, runner);
+            const auto sym_sha = argo::sha256::sha256_file(sym_tar);
+            ctx.expect(sym_sha.has_value(), "hashed evil symlink tar");
 
-        const auto sym_dest = tmp->path() / "sym_dest";
-        const auto res = extract_verified_tarball(sym_tar, *sym_sha, sym_dest, runner);
-        ctx.expect(!res.has_value(), "symlink escape tarball rejected");
-        if (!res) {
-            ctx.expect(res.error().contains("unsafe symlink target"),
-                       "error reports unsafe symlink target");
+            const auto sym_dest = tmp->path() / "sym_dest";
+            const auto res = extract_verified_tarball(sym_tar, *sym_sha, sym_dest, runner);
+            ctx.expect(!res.has_value(), "symlink escape tarball rejected");
+            if (!res) {
+                ctx.expect(res.error().contains("unsafe symlink target"),
+                           "error reports unsafe symlink target");
+            }
+            ctx.expect(!argo::fs::exists(sym_dest).value_or(true),
+                       "dest_dir not created on symlink rejection");
         }
-        ctx.expect(!argo::fs::exists(sym_dest).value_or(true),
-                   "dest_dir not created on symlink rejection");
     }
 }
 
@@ -639,6 +898,7 @@ void test_registry_prerelease_gating(argo::test::Context& ctx) {
 
 int main() {
     argo::test::Context ctx;
+    test_file_url_normalization(ctx);
     test_sharded_paths_and_json_lines(ctx);
     test_deterministic_tarball_and_adversarial_extraction(ctx);
     test_end_to_end_local_git_registry(ctx);

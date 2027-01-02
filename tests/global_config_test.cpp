@@ -33,9 +33,19 @@ int main() {
                        "registries.local.index");
         }
 
+        // Valid Windows toolchains (`msvc`, `clang-cl`) accepted
+        const auto msvc_cfg =
+            argo::config::parse_global_config("[build]\ntoolchain = \"msvc\"\n");
+        ctx.expect(msvc_cfg.has_value() && msvc_cfg->toolchain == "msvc",
+                   "msvc toolchain accepted in config.toml");
+        const auto clang_cl_cfg =
+            argo::config::parse_global_config("[build]\ntoolchain = \"clang-cl\"\n");
+        ctx.expect(clang_cl_cfg.has_value() && clang_cl_cfg->toolchain == "clang-cl",
+                   "clang-cl toolchain accepted in config.toml");
+
         // Validation errors
         ctx.expect(
-            !argo::config::parse_global_config("[build]\ntoolchain = \"msvc\"\n").has_value(),
+            !argo::config::parse_global_config("[build]\ntoolchain = \"unknown_tc\"\n").has_value(),
             "invalid toolchain rejected");
         ctx.expect(!argo::config::parse_global_config("[build]\njobs = 0\n").has_value(),
                    "jobs == 0 rejected");
@@ -116,11 +126,65 @@ int main() {
                               "ARGO_WRAPPER overrides global");
             }
 
+            // 2b2. ARGO_TOOLCHAIN accepts msvc and clang-cl
+            {
+                argo::config::EnvSnapshot env_msvc;
+                env_msvc.argo_toolchain = "msvc";
+                const auto r_msvc = argo::config::load_global_config(ws_dir, home_dir, env_msvc);
+                ctx.expect(r_msvc.has_value() && r_msvc->toolchain == "msvc",
+                           "ARGO_TOOLCHAIN=msvc accepted");
+
+                argo::config::EnvSnapshot env_ccl;
+                env_ccl.argo_toolchain = "clang-cl";
+                const auto r_ccl = argo::config::load_global_config(ws_dir, home_dir, env_ccl);
+                ctx.expect(r_ccl.has_value() && r_ccl->toolchain == "clang-cl",
+                           "ARGO_TOOLCHAIN=clang-cl accepted");
+            }
+
             // 2c. Invalid ARGO_TOOLCHAIN env value fails
             argo::config::EnvSnapshot bad_env;
-            bad_env.argo_toolchain = "icc";
+            bad_env.argo_toolchain = "unknown_tc";
             ctx.expect(!argo::config::load_global_config(ws_dir, home_dir, bad_env).has_value(),
                        "invalid ARGO_TOOLCHAIN rejected");
+
+            // 2c2. Windows USERPROFILE fallback when ARGO_HOME and HOME are unset
+            {
+                const auto profile_dir = tmp->path() / "win_userprofile";
+                const auto unix_home_dir = tmp->path() / "unix_home";
+                ctx.expect(argo::fs::create_directories(profile_dir / ".argo").has_value(),
+                           "create win_userprofile/.argo");
+                ctx.expect(argo::fs::create_directories(unix_home_dir / ".argo").has_value(),
+                           "create unix_home/.argo");
+                ctx.expect(argo::fs::write_text_file(profile_dir / ".argo" / "config.toml",
+                                                     "[build]\ntoolchain = \"msvc\"\njobs = 6\n")
+                               .has_value(),
+                           "write userprofile config.toml");
+                ctx.expect(argo::fs::write_text_file(unix_home_dir / ".argo" / "config.toml",
+                                                     "[build]\ntoolchain = \"clang\"\njobs = 12\n")
+                               .has_value(),
+                           "write unix home config.toml");
+
+                argo::config::EnvSnapshot win_env;
+                win_env.userprofile = profile_dir.string();
+                const auto win_cfg =
+                    argo::config::load_global_config({}, std::nullopt, win_env);
+                ctx.expect(win_cfg.has_value(),
+                           "load_global_config falls back to USERPROFILE/.argo/config.toml");
+                if (win_cfg) {
+                    ctx.expect_eq(win_cfg->toolchain, std::string("msvc"),
+                                  "USERPROFILE config toolchain == msvc");
+                    ctx.expect(win_cfg->jobs == std::optional<std::size_t>{6},
+                               "USERPROFILE config jobs == 6");
+                }
+
+                // HOME takes precedence over USERPROFILE when both are set
+                win_env.home = unix_home_dir.string();
+                const auto home_wins =
+                    argo::config::load_global_config({}, std::nullopt, win_env);
+                ctx.expect(home_wins.has_value() && home_wins->toolchain == "clang" &&
+                               home_wins->jobs == std::optional<std::size_t>{12},
+                           "HOME takes precedence over USERPROFILE");
+            }
 
             // 2d. Missing config files gracefully return defaults
             const auto empty_ws = tmp->path() / "no_config_here";

@@ -94,6 +94,10 @@ void test_url_helpers(argo::test::Context& ctx) {
                "sparse+http:// recognized");
     ctx.expect(is_sparse_registry_url("sparse+file:///tmp/sparse-index/"),
                "sparse+file:// recognized");
+    ctx.expect(is_sparse_registry_url("sparse+file:///C:/argo/sparse-index/"),
+               "sparse+file:///C:/ recognized");
+    ctx.expect(is_sparse_registry_url("sparse+file://C:/argo/sparse-index/"),
+               "sparse+file://C:/ recognized");
     ctx.expect(!is_sparse_registry_url("https://index.crates.io/"), "plain https:// rejected");
     ctx.expect(!is_sparse_registry_url("file:///tmp/index"), "plain file:// rejected");
     ctx.expect(!is_sparse_registry_url("git+https://example.com/index.git"),
@@ -229,6 +233,9 @@ void test_mocked_http_200_304_offline_and_errors(argo::test::Context& ctx) {
                    "Accept: text/plain header sent");
         ctx.expect(!has_header(mock.calls[0], "If-None-Match: \"v1-etag\""),
                    "no If-None-Match on cold fetch");
+        const bool has_empty_arg =
+            std::ranges::any_of(mock.calls[0].args, [](const std::string& a) { return a.empty(); });
+        ctx.expect(!has_empty_arg, "curl argv contains no empty string arguments");
     }
 
     const auto cache_path = sparse_package_cache_path(url, "argo-demo", cache_root);
@@ -440,10 +447,23 @@ void test_e2e_sparse_file_pubgrub_and_verified_tarball_fetch(argo::test::Context
 
     const std::string sparse_url = "sparse+file://" + index_dir.generic_string() + "/";
 
-    // 1. Verify config fetch directly from sparse+file://
+    // 1. Verify config fetch directly from sparse+file:// (and RFC 8089 triple-slash on Windows)
     const auto cfg = fetch_sparse_config(sparse_url, cache_root, false, runner);
     ctx.expect(cfg.has_value() && cfg->dl.contains("{crate}-{version}.tar.gz"),
                "sparse+file:// config.json loaded");
+    {
+        const std::string generic_idx = index_dir.generic_string();
+        const std::string triple_slash_url =
+            generic_idx.starts_with('/') ? ("sparse+file://" + generic_idx + "/")
+                                         : ("sparse+file:///" + generic_idx + "/");
+        const auto cfg3 = fetch_sparse_config(triple_slash_url, cache_root, false, runner);
+        ctx.expect(cfg3.has_value() && cfg3->dl == cfg->dl,
+                   "RFC 8089 triple-slash sparse+file:///C:/... config.json loads cleanly");
+        const auto recs3 =
+            fetch_sparse_package_records(triple_slash_url, "math-core", cache_root, false, runner);
+        ctx.expect(recs3.has_value() && recs3->size() == 3,
+                   "RFC 8089 triple-slash sparse+file:///C:/... shard records load cleanly");
+    }
 
     // 2. Run REAL PubGrub dependency resolution via SparseRegistryDependencyProvider
     SparseRegistryDependencyProvider provider(sparse_url, cache_root, false, runner);

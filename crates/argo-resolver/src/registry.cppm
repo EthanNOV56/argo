@@ -82,6 +82,13 @@ parse_index_lines(std::string_view content);
 [[nodiscard]] std::string serialize_index_record(const RegistryVersionRecord& record);
 [[nodiscard]] std::string serialize_index_lines(std::span<const RegistryVersionRecord> records);
 
+// Converts a `file://` URL (or local path) into a normalized filesystem path:
+// - `file:///C:/foo` -> `C:/foo`
+// - `file://C:/foo`  -> `C:/foo`
+// - `file://localhost/C:/foo` -> `C:/foo`
+// - `file:///tmp/foo` -> `/tmp/foo`
+[[nodiscard]] std::filesystem::path file_url_to_path(std::string_view url_or_path);
+
 // Creates a byte-deterministic `.tar.gz` archive of `pkg_dir` (excluding `.git/`, `target/`,
 // `.argo/`, `.DS_Store`, `*.tmp.*`), atomically committing to `output_tar_gz`.
 [[nodiscard]] std::expected<PackedTarball, std::string>
@@ -250,6 +257,10 @@ struct TempPathGuard {
     return token.find("..") == std::string_view::npos;
 }
 
+[[nodiscard]] bool is_ascii_letter(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
 [[nodiscard]] bool contains_unsafe_path_segment(std::string_view p) noexcept {
     if (p.empty() || p.front() == '/' || p.front() == '\\') {
         return true;
@@ -257,14 +268,26 @@ struct TempPathGuard {
     if (p.find('\0') != std::string_view::npos) {
         return true;
     }
+    // Reject backslashes (POSIX tar paths use '/'; backslashes can smuggle separators or
+    // UNC/device paths on Windows).
+    if (p.find('\\') != std::string_view::npos) {
+        return true;
+    }
+    // Reject Windows drive-letter prefixes such as `C:foo`, `C:/foo`, `a:/bar`.
+    if (p.size() >= 2 && is_ascii_letter(p[0]) && p[1] == ':') {
+        return true;
+    }
     std::size_t pos = 0;
     while (pos <= p.size()) {
-        std::size_t sep = p.find_first_of("/\\", pos);
+        std::size_t sep = p.find('/', pos);
         if (sep == std::string_view::npos) {
             sep = p.size();
         }
         const std::string_view seg = p.substr(pos, sep - pos);
         if (seg == "..") {
+            return true;
+        }
+        if (seg.size() >= 2 && is_ascii_letter(seg[0]) && seg[1] == ':') {
             return true;
         }
         if (sep == p.size()) {
@@ -273,6 +296,192 @@ struct TempPathGuard {
         pos = sep + 1;
     }
     return false;
+}
+
+void rename_with_retry(const std::filesystem::path& from, const std::filesystem::path& to,
+                       std::error_code& ec) noexcept {
+    std::filesystem::rename(from, to, ec);
+#ifdef _WIN32
+    constexpr std::array<int, 5> kBackoffMs = {20, 40, 80, 160, 320};
+    for (const int delay_ms : kBackoffMs) {
+        if (!ec) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        ec.clear();
+        std::filesystem::rename(from, to, ec);
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Pure ISO C++23 deterministic POSIX ustar `.tar` + RFC 1952 `.gz` writer
+// (RFC 1951 DEFLATE stored blocks + IEEE CRC-32; zero external dependencies).
+// ---------------------------------------------------------------------------
+
+constexpr auto kCrc32Table = []() noexcept {
+    std::array<std::uint32_t, 256> table{};
+    for (std::uint32_t i = 0; i < 256u; ++i) {
+        std::uint32_t c = i;
+        for (int k = 0; k < 8; ++k) {
+            c = (c & 1u) != 0u ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
+        }
+        table[i] = c;
+    }
+    return table;
+}();
+
+[[nodiscard]] std::uint32_t crc32_ieee(std::string_view data) noexcept {
+    std::uint32_t crc = 0xFFFFFFFFu;
+    for (const char ch : data) {
+        const auto b = static_cast<unsigned char>(ch);
+        crc = kCrc32Table[(crc ^ b) & 0xFFu] ^ (crc >> 8u);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+[[nodiscard]] bool write_octal_field(std::span<char> dst, std::uint64_t value) noexcept {
+    if (dst.size() < 2) {
+        return false;
+    }
+    const std::size_t digits = dst.size() - 1;
+    dst[digits] = '\0';
+    for (std::size_t i = digits; i > 0; --i) {
+        dst[i - 1] = static_cast<char>('0' + static_cast<unsigned>(value & 7u));
+        value >>= 3u;
+    }
+    return value == 0u;
+}
+
+[[nodiscard]] bool split_ustar_path(std::string_view full_path, std::string_view& prefix_out,
+                                    std::string_view& name_out) noexcept {
+    if (full_path.empty()) {
+        return false;
+    }
+    if (full_path.size() <= 100u) {
+        prefix_out = {};
+        name_out = full_path;
+        return true;
+    }
+    if (full_path.size() > 256u) {
+        return false;
+    }
+    const std::size_t max_slash = std::min<std::size_t>(155u, full_path.size() - 1u);
+    for (std::size_t i = max_slash; i > 0; --i) {
+        if (full_path[i] == '/') {
+            const std::size_t name_len = full_path.size() - (i + 1u);
+            if (name_len > 0u && name_len <= 100u) {
+                prefix_out = full_path.substr(0, i);
+                name_out = full_path.substr(i + 1u);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::expected<void, std::string>
+append_ustar_file_entry(std::string& tar_bytes, std::string_view entry_path,
+                        std::string_view content) {
+    std::string_view prefix_part;
+    std::string_view name_part;
+    if (!split_ustar_path(entry_path, prefix_part, name_part)) {
+        return std::unexpected(std::format(
+            "path '{}' exceeds POSIX ustar path length limits (max 155 prefix + 100 name)",
+            entry_path));
+    }
+
+    std::array<char, 512> hdr{};
+    std::ranges::copy(name_part, hdr.begin());
+    (void)write_octal_field(std::span<char>(hdr.data() + 100, 8), 0644u);
+    (void)write_octal_field(std::span<char>(hdr.data() + 108, 8), 0u);
+    (void)write_octal_field(std::span<char>(hdr.data() + 116, 8), 0u);
+    if (!write_octal_field(std::span<char>(hdr.data() + 124, 12),
+                           static_cast<std::uint64_t>(content.size()))) {
+        return std::unexpected(
+            std::format("file '{}' exceeds POSIX ustar 8 GiB size limit", entry_path));
+    }
+    (void)write_octal_field(std::span<char>(hdr.data() + 136, 12), 0u); // mtime = 0
+    std::fill_n(hdr.data() + 148, 8, ' ');                              // checksum placeholder
+    hdr[156] = '0';                                                     // regular file
+    // POSIX ustar magic ("ustar\0") and version ("00").
+    constexpr std::string_view kUstarMagic = "ustar";
+    std::ranges::copy(kUstarMagic, hdr.begin() + 257);
+    hdr[262] = '\0';
+    hdr[263] = '0';
+    hdr[264] = '0';
+    // uname (265..296) and gname (297..328) stay all-NUL empty strings.
+    (void)write_octal_field(std::span<char>(hdr.data() + 329, 8), 0u); // devmajor
+    (void)write_octal_field(std::span<char>(hdr.data() + 337, 8), 0u); // devminor
+    if (!prefix_part.empty()) {
+        std::ranges::copy(prefix_part, hdr.begin() + 345);
+    }
+
+    std::uint32_t chksum = 0;
+    for (const char ch : hdr) {
+        chksum += static_cast<unsigned char>(ch);
+    }
+    for (int i = 5; i >= 0; --i) {
+        hdr[148u + static_cast<std::size_t>(i)] = static_cast<char>('0' + (chksum & 7u));
+        chksum >>= 3u;
+    }
+    hdr[154] = '\0';
+    hdr[155] = ' ';
+
+    tar_bytes.append(hdr.data(), hdr.size());
+    tar_bytes.append(content.data(), content.size());
+    const std::size_t rem = content.size() % 512u;
+    if (rem != 0u) {
+        tar_bytes.append(512u - rem, '\0');
+    }
+    return {};
+}
+
+[[nodiscard]] std::string wrap_rfc1952_gzip_stored(std::string_view raw) {
+    const std::size_t num_blocks = (raw.size() / 65535u) + 1u;
+    std::string out;
+    out.reserve(10u + raw.size() + num_blocks * 5u + 8u);
+
+    // RFC 1952 10-byte header: ID1=0x1f, ID2=0x8b, CM=8 (DEFLATE), FLG=0, MTIME=0, XFL=0, OS=0xff.
+    constexpr std::array<unsigned char, 10> kGzipHeader = {
+        0x1fu, 0x8bu, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0xffu,
+    };
+    for (const unsigned char b : kGzipHeader) {
+        out.push_back(static_cast<char>(b));
+    }
+
+    // RFC 1951 DEFLATE stored blocks (BTYPE=00), up to 65535 bytes each.
+    std::size_t off = 0;
+    do {
+        const std::size_t remaining = raw.size() - off;
+        const auto chunk_len =
+            static_cast<std::uint16_t>(std::min<std::size_t>(65535u, remaining));
+        const bool is_final = (off + chunk_len == raw.size());
+        const auto nlen = static_cast<std::uint16_t>(~chunk_len);
+
+        out.push_back(static_cast<char>(is_final ? 0x01u : 0x00u));
+        out.push_back(static_cast<char>(chunk_len & 0xffu));
+        out.push_back(static_cast<char>((chunk_len >> 8u) & 0xffu));
+        out.push_back(static_cast<char>(nlen & 0xffu));
+        out.push_back(static_cast<char>((nlen >> 8u) & 0xffu));
+        if (chunk_len > 0u) {
+            out.append(raw.data() + off, chunk_len);
+        }
+        off += chunk_len;
+    } while (off < raw.size());
+
+    // RFC 1952 trailer: IEEE CRC-32 (little-endian) + ISIZE mod 2^32 (little-endian).
+    const std::uint32_t crc = crc32_ieee(raw);
+    const auto isize = static_cast<std::uint32_t>(raw.size() & 0xFFFFFFFFu);
+    auto append_u32_le = [&out](std::uint32_t v) {
+        out.push_back(static_cast<char>(v & 0xffu));
+        out.push_back(static_cast<char>((v >> 8u) & 0xffu));
+        out.push_back(static_cast<char>((v >> 16u) & 0xffu));
+        out.push_back(static_cast<char>((v >> 24u) & 0xffu));
+    };
+    append_u32_le(crc);
+    append_u32_le(isize);
+    return out;
 }
 
 [[nodiscard]] std::string replace_all(std::string text, std::string_view from,
@@ -578,10 +787,26 @@ std::string serialize_index_lines(std::span<const RegistryVersionRecord> records
     return out;
 }
 
+std::filesystem::path file_url_to_path(std::string_view url_or_path) {
+    std::string_view sv = url_or_path;
+    if (sv.starts_with("file://")) {
+        sv.remove_prefix(7);
+        if (sv.starts_with("localhost/")) {
+            sv.remove_prefix(9); // keep leading '/'
+        }
+        // Normalize Windows drive-letter URLs: `file:///C:/foo` -> `C:/foo`.
+        if (sv.size() >= 3 && sv[0] == '/' && is_ascii_letter(sv[1]) && sv[2] == ':') {
+            sv.remove_prefix(1);
+        }
+    }
+    return std::filesystem::path(sv);
+}
+
 std::expected<PackedTarball, std::string>
 pack_deterministic_tarball(const std::filesystem::path& pkg_dir, std::string_view name,
                            std::string_view version, const std::filesystem::path& output_tar_gz,
                            argo::process::ProcessRunner& runner) {
+    (void)runner;
     if (!is_safe_pkg_token(name)) {
         return std::unexpected(std::format("invalid package name '{}' for tarball", name));
     }
@@ -598,7 +823,7 @@ pack_deterministic_tarball(const std::filesystem::path& pkg_dir, std::string_vie
     }
 
     // Collect regular files deterministically, excluding VCS/build/temp artifacts.
-    std::vector<std::string> rel_files;
+    std::vector<std::pair<std::string, std::filesystem::path>> entries;
     std::error_code ec;
     for (std::filesystem::recursive_directory_iterator it(pkg_dir, ec), end; it != end && !ec;
          it.increment(ec)) {
@@ -625,16 +850,36 @@ pack_deterministic_tarball(const std::filesystem::path& pkg_dir, std::string_vie
             return std::unexpected(
                 std::format("unsupported newline in packaged filename '{}'", posix_rel));
         }
-        rel_files.push_back(posix_rel);
+        entries.emplace_back(posix_rel, it->path());
     }
     if (ec) {
         return std::unexpected(
             std::format("failed to scan '{}': {}", pkg_dir.string(), ec.message()));
     }
-    if (rel_files.empty()) {
+    if (entries.empty()) {
         return std::unexpected(std::format("no packageable files found in '{}'", pkg_dir.string()));
     }
-    std::ranges::sort(rel_files);
+    std::ranges::sort(entries, [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    // Build deterministic POSIX ustar stream in memory.
+    std::string tar_bytes;
+    const std::string root_prefix = std::format("{}-{}/", name, version);
+    for (const auto& [posix_rel, full_path] : entries) {
+        const auto content = argo::fs::read_text_file(full_path);
+        if (!content) {
+            return std::unexpected(
+                std::format("failed to read '{}': {}", full_path.string(), content.error()));
+        }
+        const std::string archive_path = root_prefix + posix_rel;
+        if (auto app = append_ustar_file_entry(tar_bytes, archive_path, *content); !app) {
+            return std::unexpected(app.error());
+        }
+    }
+    // Two 512-byte zero EOF blocks per POSIX ustar.
+    tar_bytes.append(1024u, '\0');
+
+    const std::string gzip_bytes = wrap_rfc1952_gzip_stored(tar_bytes);
+    std::string digest = argo::sha256::sha256_hex(gzip_bytes);
 
     if (const auto parent = output_tar_gz.parent_path(); !parent.empty()) {
         if (auto mk = argo::fs::create_directories(parent); !mk) {
@@ -642,52 +887,21 @@ pack_deterministic_tarball(const std::filesystem::path& pkg_dir, std::string_vie
         }
     }
 
-    const auto tmp_list = unique_sibling_tmp(output_tar_gz, "filelist");
-    const auto tmp_tar = unique_sibling_tmp(output_tar_gz, "pack.tar");
-    auto tmp_gz = tmp_tar;
-    tmp_gz += ".gz";
-
-    TempPathGuard list_guard{tmp_list};
-    TempPathGuard tar_guard{tmp_tar};
+    const auto tmp_gz = unique_sibling_tmp(output_tar_gz, "pack.tar.gz");
     TempPathGuard gz_guard{tmp_gz};
-
-    std::string list_content;
-    for (const auto& f : rel_files) {
-        list_content += f;
-        list_content.push_back('\n');
-    }
-    if (auto w = argo::fs::write_text_file(tmp_list, list_content); !w) {
+    if (auto w = argo::fs::write_text_file(tmp_gz, gzip_bytes); !w) {
         return std::unexpected(w.error());
     }
 
-    const std::string transform_arg = std::format("s,^,{}-{}/,", name, version);
-    auto tar_res =
-        run_cmd({"tar", "--sort=name", "--mtime=@0", "--owner=0", "--group=0", "--numeric-owner",
-                 "--transform=" + transform_arg, "-cf", tmp_tar.string(), "-T", tmp_list.string()},
-                pkg_dir, runner);
-    if (!tar_res) {
-        return std::unexpected(std::format("failed to create tar archive: {}", tar_res.error()));
-    }
-
-    auto gz_res = run_cmd({"gzip", "-n", "-f", tmp_tar.string()}, std::nullopt, runner);
-    if (!gz_res) {
-        return std::unexpected(std::format("failed to compress tar archive: {}", gz_res.error()));
-    }
-
-    auto digest = argo::sha256::sha256_file(tmp_gz);
-    if (!digest) {
-        return std::unexpected(std::format("failed to hash packed tarball: {}", digest.error()));
-    }
-
     std::error_code ren_ec;
-    std::filesystem::rename(tmp_gz, output_tar_gz, ren_ec);
+    rename_with_retry(tmp_gz, output_tar_gz, ren_ec);
     if (ren_ec) {
         return std::unexpected(std::format("failed to commit tarball '{}': {}",
                                            output_tar_gz.string(), ren_ec.message()));
     }
     gz_guard.release();
 
-    return PackedTarball{output_tar_gz, std::move(*digest)};
+    return PackedTarball{output_tar_gz, std::move(digest)};
 }
 
 std::expected<std::filesystem::path, std::string>
@@ -831,10 +1045,14 @@ extract_verified_tarball(const std::filesystem::path& tarball_path, std::string_
         return std::unexpected(mk.error());
     }
 
-    if (auto ex_res = run_cmd({"tar", "-xzf", tarball_path.string(), "-C", tmp_dir.string(),
-                               "--no-same-owner", "--no-same-permissions"},
-                              std::nullopt, runner);
-        !ex_res) {
+    std::vector<std::string> extract_args = {
+        "tar", "-xzf", tarball_path.string(), "-C", tmp_dir.string(),
+    };
+#ifndef _WIN32
+    extract_args.push_back("--no-same-owner");
+    extract_args.push_back("--no-same-permissions");
+#endif
+    if (auto ex_res = run_cmd(std::move(extract_args), std::nullopt, runner); !ex_res) {
         return std::unexpected(std::format("failed to extract tarball: {}", ex_res.error()));
     }
 
@@ -851,7 +1069,7 @@ extract_verified_tarball(const std::filesystem::path& tarball_path, std::string_
     std::filesystem::remove_all(dest_dir, rm_dest_ec);
 
     std::error_code ren_ec;
-    std::filesystem::rename(move_src, dest_dir, ren_ec);
+    rename_with_retry(move_src, dest_dir, ren_ec);
     if (ren_ec) {
         return std::unexpected(std::format("failed to commit extracted directory '{}': {}",
                                            dest_dir.string(), ren_ec.message()));
@@ -918,7 +1136,7 @@ sync_registry_index(std::string_view index_url, const std::filesystem::path& cac
     std::error_code ex_ec;
     if (std::filesystem::exists(tmp_dir, ex_ec) && !ex_ec) {
         std::error_code ren_ec;
-        std::filesystem::rename(tmp_dir, index_dir, ren_ec);
+        rename_with_retry(tmp_dir, index_dir, ren_ec);
         if (ren_ec) {
             return std::unexpected(std::format("failed to commit registry index '{}': {}",
                                                index_dir.string(), ren_ec.message()));
@@ -1146,16 +1364,13 @@ fetch_registry_package(const std::filesystem::path& index_dir, const RegistryVer
                 std::format("failed to download '{}': {}", dl_url, c_res.error()));
         }
     } else {
-        std::string local_src = dl_url;
-        if (local_src.starts_with("file://")) {
-            local_src.erase(0, 7);
-        }
+        const std::filesystem::path local_src = file_url_to_path(dl_url);
         std::error_code cp_ec;
         std::filesystem::copy_file(local_src, tmp_dl,
                                    std::filesystem::copy_options::overwrite_existing, cp_ec);
         if (cp_ec) {
-            return std::unexpected(
-                std::format("failed to copy package tarball '{}': {}", local_src, cp_ec.message()));
+            return std::unexpected(std::format("failed to copy package tarball '{}': {}",
+                                               local_src.string(), cp_ec.message()));
         }
     }
 
@@ -1171,7 +1386,7 @@ fetch_registry_package(const std::filesystem::path& index_dir, const RegistryVer
     }
 
     std::error_code ren_ec;
-    std::filesystem::rename(tmp_dl, tarball_cache, ren_ec);
+    rename_with_retry(tmp_dl, tarball_cache, ren_ec);
     if (ren_ec) {
         return std::unexpected(std::format("failed to commit tarball '{}': {}",
                                            tarball_cache.string(), ren_ec.message()));
@@ -1237,10 +1452,7 @@ publish_to_registry(const std::filesystem::path& pkg_dir, const RegistryVersionR
             return std::unexpected(
                 std::format("cannot directly write tarball to remote URL '{}'", dl_dest));
         }
-        if (dl_dest.starts_with("file://")) {
-            dl_dest.erase(0, 7);
-        }
-        target_tarball = std::filesystem::path(dl_dest);
+        target_tarball = file_url_to_path(dl_dest);
     }
 
     auto packed =

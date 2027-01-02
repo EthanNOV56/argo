@@ -137,6 +137,7 @@ class Editor {
 
     struct SectionSpan {
         std::string name;
+        std::vector<std::string> path_segments;
         bool is_root = false;
         std::size_t header_line = 0; // meaningful when !is_root
         std::size_t end_line = 0;    // inclusive index of last line belonging to section
@@ -273,12 +274,39 @@ bool Value::operator==(const Value& other) const noexcept {
 
 // --- Document methods ---
 
+namespace {
+[[nodiscard]] std::optional<std::vector<std::string>>
+parse_dotted_key_segments(std::string_view text, std::size_t& pos);
+} // namespace
+
 const Table* Document::get_table(std::string_view table_name) const noexcept {
-    const auto it = tables.find(table_name);
-    if (it == tables.end()) {
+    if (const auto it = tables.find(table_name); it != tables.end()) {
+        return &it->second;
+    }
+    if (table_name.empty()) {
         return nullptr;
     }
-    return &it->second;
+    try {
+        std::size_t pos = 0;
+        const auto segs = parse_dotted_key_segments(table_name, pos);
+        if (!segs || segs->empty() || pos != table_name.size()) {
+            return nullptr;
+        }
+        const Table* cur = &root;
+        for (const auto& seg : *segs) {
+            const auto it = cur->find(seg);
+            if (it == cur->end()) {
+                return nullptr;
+            }
+            cur = it->second.as_table();
+            if (cur == nullptr) {
+                return nullptr;
+            }
+        }
+        return cur;
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 const Value* Document::get_value(std::string_view table_name, std::string_view key) const noexcept {
@@ -342,6 +370,28 @@ const TableArray* Document::get_table_array(std::string_view name) const noexcep
         if (const auto* arr = direct->second.as_table_array()) {
             return arr;
         }
+    }
+    try {
+        std::size_t pos = 0;
+        if (const auto segs = parse_dotted_key_segments(name, pos);
+            segs && !segs->empty() && pos == name.size()) {
+            const Table* cur = &root;
+            for (std::size_t i = 0; i < segs->size(); ++i) {
+                const auto it = cur->find((*segs)[i]);
+                if (it == cur->end()) {
+                    return nullptr;
+                }
+                if (i + 1 == segs->size()) {
+                    return it->second.as_table_array();
+                }
+                cur = it->second.as_table();
+                if (cur == nullptr) {
+                    return nullptr;
+                }
+            }
+        }
+    } catch (...) {
+        return nullptr;
     }
     const Table* cur = &root;
     std::size_t start = 0;
@@ -1652,10 +1702,11 @@ struct MultilineScanState {
     return std::string(line.substr(start));
 }
 
-// Parses a key path (bare, quoted, or dotted) from the front of `text` for Editor indexing.
-// Updates `pos` past the parsed key path and returns the normalized dotted key string.
-[[nodiscard]] std::optional<std::string> parse_editor_key_path(std::string_view text,
-                                                               std::size_t& pos) {
+// Parses a key path (bare, quoted, or dotted) from `text` starting at `pos`.
+// Updates `pos` past the parsed key path (and trailing horizontal whitespace)
+// and returns the exact unescaped key segments.
+[[nodiscard]] std::optional<std::vector<std::string>>
+parse_dotted_key_segments(std::string_view text, std::size_t& pos) {
     std::vector<std::string> segments;
     while (true) {
         while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) {
@@ -1666,6 +1717,9 @@ struct MultilineScanState {
         }
 
         if (text[pos] == '"') {
+            if (pos + 2 < text.size() && text[pos + 1] == '"' && text[pos + 2] == '"') {
+                return std::nullopt;
+            }
             ++pos;
             std::string seg;
             bool closed = false;
@@ -1699,6 +1753,25 @@ struct MultilineScanState {
                     case 'f':
                         seg.push_back('\f');
                         break;
+                    case 'u':
+                    case 'U': {
+                        const std::size_t count = (esc == 'u') ? 4u : 8u;
+                        if (pos + count > text.size()) {
+                            return std::nullopt;
+                        }
+                        std::uint32_t cp = 0;
+                        for (std::size_t k = 0; k < count; ++k) {
+                            if (!is_hex_digit(text[pos + k])) {
+                                return std::nullopt;
+                            }
+                            cp = (cp << 4u) | hex_value(text[pos + k]);
+                        }
+                        pos += count;
+                        if (!append_utf8(seg, cp)) {
+                            return std::nullopt;
+                        }
+                        break;
+                    }
                     default:
                         seg.push_back(esc);
                         break;
@@ -1712,6 +1785,9 @@ struct MultilineScanState {
             }
             segments.push_back(std::move(seg));
         } else if (text[pos] == '\'') {
+            if (pos + 2 < text.size() && text[pos + 1] == '\'' && text[pos + 2] == '\'') {
+                return std::nullopt;
+            }
             ++pos;
             const std::size_t start = pos;
             while (pos < text.size() && text[pos] != '\'') {
@@ -1742,7 +1818,18 @@ struct MultilineScanState {
         }
         break;
     }
-    return join_key_path(segments);
+    return segments;
+}
+
+// Parses a key path (bare, quoted, or dotted) from the front of `text` for Editor indexing.
+// Updates `pos` past the parsed key path and returns the normalized dotted key string.
+[[nodiscard]] std::optional<std::string> parse_editor_key_path(std::string_view text,
+                                                               std::size_t& pos) {
+    auto segs = parse_dotted_key_segments(text, pos);
+    if (!segs) {
+        return std::nullopt;
+    }
+    return join_key_path(*segs);
 }
 
 enum class HeaderKind {
@@ -1754,7 +1841,16 @@ enum class HeaderKind {
 struct ParsedHeader {
     HeaderKind kind = HeaderKind::None;
     std::string name;
+    std::vector<std::string> segments;
 };
+
+[[nodiscard]] bool has_only_ws_or_comment(std::string_view rest) noexcept {
+    std::size_t i = 0;
+    while (i < rest.size() && (rest[i] == ' ' || rest[i] == '\t' || rest[i] == '\r')) {
+        ++i;
+    }
+    return i == rest.size() || rest[i] == '#';
+}
 
 [[nodiscard]] ParsedHeader parse_editor_header_line(std::string_view trimmed_line) {
     if (trimmed_line.empty() || trimmed_line.front() != '[') {
@@ -1762,8 +1858,8 @@ struct ParsedHeader {
     }
     if (trimmed_line.size() >= 4 && trimmed_line[1] == '[') {
         std::size_t pos = 2;
-        auto name = parse_editor_key_path(trimmed_line, pos);
-        if (!name) {
+        auto segs = parse_dotted_key_segments(trimmed_line, pos);
+        if (!segs) {
             return {};
         }
         while (pos < trimmed_line.size() &&
@@ -1771,24 +1867,135 @@ struct ParsedHeader {
             ++pos;
         }
         if (pos + 1 < trimmed_line.size() && trimmed_line[pos] == ']' &&
-            trimmed_line[pos + 1] == ']') {
-            return ParsedHeader{HeaderKind::ArrayOfTables, std::move(*name)};
+            trimmed_line[pos + 1] == ']' &&
+            has_only_ws_or_comment(trimmed_line.substr(pos + 2))) {
+            std::string joined = join_key_path(*segs);
+            return ParsedHeader{HeaderKind::ArrayOfTables, std::move(joined), std::move(*segs)};
         }
         return {};
     }
 
     std::size_t pos = 1;
-    auto name = parse_editor_key_path(trimmed_line, pos);
-    if (!name) {
+    auto segs = parse_dotted_key_segments(trimmed_line, pos);
+    if (!segs) {
         return {};
     }
     while (pos < trimmed_line.size() && (trimmed_line[pos] == ' ' || trimmed_line[pos] == '\t')) {
         ++pos;
     }
-    if (pos < trimmed_line.size() && trimmed_line[pos] == ']') {
-        return ParsedHeader{HeaderKind::StandardTable, std::move(*name)};
+    if (pos < trimmed_line.size() && trimmed_line[pos] == ']' &&
+        has_only_ws_or_comment(trimmed_line.substr(pos + 1))) {
+        std::string joined = join_key_path(*segs);
+        return ParsedHeader{HeaderKind::StandardTable, std::move(joined), std::move(*segs)};
     }
     return {};
+}
+
+[[nodiscard]] std::string format_editor_key_segment(std::string_view seg) {
+    if (is_valid_bare_key(seg)) {
+        return std::string(seg);
+    }
+    const bool can_literal =
+        seg.find('\'') == std::string_view::npos &&
+        std::ranges::none_of(seg, [](char c) noexcept {
+            return c == '\n' || c == '\r' || is_disallowed_control_char(c);
+        });
+    if (can_literal) {
+        std::string out;
+        out.reserve(seg.size() + 2);
+        out.push_back('\'');
+        out.append(seg);
+        out.push_back('\'');
+        return out;
+    }
+    std::string quoted;
+    quoted.reserve(seg.size() + 2);
+    quoted.push_back('"');
+    for (const char c : seg) {
+        switch (c) {
+        case '"':
+            quoted += "\\\"";
+            break;
+        case '\\':
+            quoted += "\\\\";
+            break;
+        case '\n':
+            quoted += "\\n";
+            break;
+        case '\r':
+            quoted += "\\r";
+            break;
+        case '\t':
+            quoted += "\\t";
+            break;
+        default:
+            quoted.push_back(c);
+            break;
+        }
+    }
+    quoted.push_back('"');
+    return quoted;
+}
+
+// Formats a section identifier for emitting a new `[...]` header.
+// Preserves valid TOML dotted key syntax (e.g. `target.'cfg(windows)'.build` or
+// `target."cfg(msvc)".dependencies`), while safely quoting unquoted flat dotted
+// section paths such as `target.cfg(windows).build`.
+[[nodiscard]] std::string format_editor_section_header(std::string_view section) {
+    const auto trimmed = trim_horiz(section);
+    std::size_t pos = 0;
+    if (const auto segs = parse_dotted_key_segments(trimmed, pos);
+        segs && !segs->empty() && pos == trimmed.size()) {
+        return std::string(trimmed);
+    }
+
+    std::vector<std::string_view> parts;
+    std::size_t start = 0;
+    std::size_t paren_depth = 0;
+    bool in_double = false;
+    bool in_single = false;
+    bool escaped = false;
+    for (std::size_t i = 0; i < trimmed.size(); ++i) {
+        const char c = trimmed[i];
+        if (in_double) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_double = false;
+            }
+            continue;
+        }
+        if (in_single) {
+            if (c == '\'') {
+                in_single = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_double = true;
+        } else if (c == '\'') {
+            in_single = true;
+        } else if (c == '(') {
+            ++paren_depth;
+        } else if (c == ')' && paren_depth > 0) {
+            --paren_depth;
+        } else if (c == '.' && paren_depth == 0) {
+            parts.push_back(trimmed.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    parts.push_back(trimmed.substr(start));
+
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) {
+            out.push_back('.');
+        }
+        out += format_editor_key_segment(trim_horiz(parts[i]));
+    }
+    return out;
 }
 
 [[nodiscard]] std::string format_editor_key(std::string_view key) {
@@ -1945,10 +2152,11 @@ void Editor::reindex() {
 
         // Check for `[section]` or `[[array_of_tables]]` headers.
         if (trimmed.front() == '[') {
-            const auto hdr = parse_editor_header_line(trimmed);
+            auto hdr = parse_editor_header_line(trimmed);
             if (hdr.kind == HeaderKind::StandardTable) {
                 SectionSpan span;
-                span.name = hdr.name;
+                span.name = std::move(hdr.name);
+                span.path_segments = std::move(hdr.segments);
                 span.is_root = false;
                 span.header_line = i;
                 span.end_line = i;
@@ -2033,12 +2241,14 @@ void Editor::reindex() {
 
 void Editor::set_entry(std::string_view section, std::string_view key,
                        std::string_view formatted_value) {
-    // Normalize target section name if needed.
+    // Normalize target section name and exact path segments if valid TOML key path.
     std::string norm_section(section);
+    std::optional<std::vector<std::string>> target_segments;
     if (!section.empty()) {
         std::size_t p = 0;
-        if (auto parsed = parse_editor_key_path(section, p); parsed && p == section.size()) {
-            norm_section = std::move(*parsed);
+        if (auto segs = parse_dotted_key_segments(section, p); segs && p == section.size()) {
+            norm_section = join_key_path(*segs);
+            target_segments = std::move(*segs);
         }
     }
 
@@ -2070,15 +2280,27 @@ void Editor::set_entry(std::string_view section, std::string_view key,
         return out;
     };
 
-    // Locate matching section span.
+    // Locate matching section span (exact segment match preferred; flat name fallback for
+    // callers passing unquoted dotted names like `target.cfg(windows).build`).
     std::optional<std::size_t> sec_idx;
-    for (std::size_t i = 0; i < sections_.size(); ++i) {
-        if (sections_[i].name == norm_section) {
-            if (sections_[i].is_root && !norm_section.empty()) {
-                continue;
+    if (norm_section.empty()) {
+        sec_idx = std::size_t{0};
+    } else {
+        if (target_segments.has_value()) {
+            for (std::size_t i = 0; i < sections_.size(); ++i) {
+                if (!sections_[i].is_root && sections_[i].path_segments == *target_segments) {
+                    sec_idx = i;
+                    break;
+                }
             }
-            sec_idx = i;
-            break;
+        }
+        if (!sec_idx.has_value()) {
+            for (std::size_t i = 0; i < sections_.size(); ++i) {
+                if (!sections_[i].is_root && sections_[i].name == norm_section) {
+                    sec_idx = i;
+                    break;
+                }
+            }
         }
     }
 
@@ -2126,6 +2348,9 @@ void Editor::set_entry(std::string_view section, std::string_view key,
                             --insert_line;
                         }
                     }
+                    if (!sec.keys.empty()) {
+                        insert_line = std::max(insert_line, sec.keys.back().end_line + 1);
+                    }
                 }
             } else {
                 // Walk backward from end of section down to header_line.
@@ -2136,6 +2361,9 @@ void Editor::set_entry(std::string_view section, std::string_view key,
                         insert_line = idx + 1;
                         break;
                     }
+                }
+                if (!sec.keys.empty()) {
+                    insert_line = std::max(insert_line, sec.keys.back().end_line + 1);
                 }
             }
 
@@ -2159,7 +2387,7 @@ void Editor::set_entry(std::string_view section, std::string_view key,
         if (!lines_.empty() && !trim_horiz(lines_.back()).empty()) {
             lines_.emplace_back();
         }
-        lines_.push_back(std::format("[{}]", section));
+        lines_.push_back(std::format("[{}]", format_editor_section_header(section)));
     }
     for (auto& line : repl) {
         lines_.push_back(std::move(line));
@@ -2170,10 +2398,12 @@ void Editor::set_entry(std::string_view section, std::string_view key,
 
 bool Editor::remove_entry(std::string_view section, std::string_view key) {
     std::string norm_section(section);
+    std::optional<std::vector<std::string>> target_segments;
     if (!section.empty()) {
         std::size_t p = 0;
-        if (auto parsed = parse_editor_key_path(section, p); parsed && p == section.size()) {
-            norm_section = std::move(*parsed);
+        if (auto segs = parse_dotted_key_segments(section, p); segs && p == section.size()) {
+            norm_section = join_key_path(*segs);
+            target_segments = std::move(*segs);
         }
     }
 
@@ -2185,23 +2415,40 @@ bool Editor::remove_entry(std::string_view section, std::string_view key) {
         }
     }
 
-    for (const auto& sec : sections_) {
-        if (sec.name != norm_section) {
-            continue;
+    const SectionSpan* matched_sec = nullptr;
+    if (norm_section.empty()) {
+        if (!sections_.empty()) {
+            matched_sec = &sections_[0];
         }
-        if (sec.is_root && !norm_section.empty()) {
-            continue;
-        }
-        for (const auto& ks : sec.keys) {
-            if (ks.normalized_key == norm_key || ks.raw_key == key) {
-                const auto erase_begin =
-                    lines_.begin() + static_cast<std::ptrdiff_t>(ks.start_line);
-                const auto erase_end =
-                    lines_.begin() + static_cast<std::ptrdiff_t>(ks.end_line + 1);
-                lines_.erase(erase_begin, erase_end);
-                reindex();
-                return true;
+    } else {
+        if (target_segments.has_value()) {
+            for (const auto& sec : sections_) {
+                if (!sec.is_root && sec.path_segments == *target_segments) {
+                    matched_sec = &sec;
+                    break;
+                }
             }
+        }
+        if (matched_sec == nullptr) {
+            for (const auto& sec : sections_) {
+                if (!sec.is_root && sec.name == norm_section) {
+                    matched_sec = &sec;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (matched_sec == nullptr) {
+        return false;
+    }
+    for (const auto& ks : matched_sec->keys) {
+        if (ks.normalized_key == norm_key || ks.raw_key == key) {
+            const auto erase_begin = lines_.begin() + static_cast<std::ptrdiff_t>(ks.start_line);
+            const auto erase_end = lines_.begin() + static_cast<std::ptrdiff_t>(ks.end_line + 1);
+            lines_.erase(erase_begin, erase_end);
+            reindex();
+            return true;
         }
     }
     return false;

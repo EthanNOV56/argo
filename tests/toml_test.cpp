@@ -723,5 +723,141 @@ int main() {
                    "rejects excessively deep dotted key assignment (> 128 segments)");
     }
 
+    // 14. Quoted dotted table headers (`[target.'cfg(...)'.*]`) in Parser & Editor
+    {
+        constexpr std::string_view kTargetToml =
+            "# Cross-platform manifest\n"
+            "[package]\n"
+            "name = \"xplat\"\n"
+            "version = \"0.1.0\"\n"
+            "\n"
+            "[profile.dev]\n"
+            "opt_level = 0\n"
+            "\n"
+            "[target.'cfg(windows)'.build]\n"
+            "flags = [\"/utf-8\"] # win flags\n"
+            "links = [\"ws2_32\"]\n"
+            "\n"
+            "[target.'cfg(all(unix, clang))'.profile.dev]\n"
+            "flags = [\"-fsanitize=address\"]\n"
+            "\n"
+            "[target.\"cfg(msvc)\".dependencies]\n"
+            "win-sdk = { path = \"../win-sdk\" }\n"
+            "\n"
+            "[target.'cfg(target_os = \"windows\")'.build]\n"
+            "defines = [\"WIN32_LEAN_AND_MEAN\"]\n"
+            "\n"
+            "[a.\"b.c\".d]\n"
+            "val = 99\n";
+
+        const auto doc = argo::toml::parse(kTargetToml);
+        ctx.expect(doc.has_value(), "quoted dotted [target.'cfg(...)'.*] headers parse cleanly");
+        if (doc) {
+            // Existing flat get_table("profile.dev") remains intact
+            ctx.expect(doc->get_int("profile.dev", "opt_level") == 0,
+                       "profile.dev flat lookup works alongside quoted target tables");
+
+            // Document::root preserves exact key segments: target -> cfg(windows) -> build
+            const auto target_it = doc->root.find("target");
+            ctx.expect(target_it != doc->root.end() && target_it->second.as_table() != nullptr,
+                       "root['target'] exists as table");
+            if (target_it != doc->root.end() && target_it->second.as_table() != nullptr) {
+                const auto& target_tbl = *target_it->second.as_table();
+                ctx.expect(target_tbl.contains("cfg(windows)"),
+                           "root.target preserves exact 'cfg(windows)' segment");
+                ctx.expect(target_tbl.contains("cfg(all(unix, clang))"),
+                           "root.target preserves exact 'cfg(all(unix, clang))' segment");
+                ctx.expect(target_tbl.contains("cfg(msvc)"),
+                           "root.target preserves exact 'cfg(msvc)' segment");
+                ctx.expect(target_tbl.contains("cfg(target_os = \"windows\")"),
+                           "root.target preserves quoted inner string in cfg key");
+
+                const auto* win_tbl = target_tbl.at("cfg(windows)").as_table();
+                ctx.expect(win_tbl != nullptr && win_tbl->contains("build"),
+                           "root.target['cfg(windows)'].build exists");
+                if (win_tbl && win_tbl->contains("build")) {
+                    const auto* b_tbl = win_tbl->at("build").as_table();
+                    ctx.expect(b_tbl != nullptr && b_tbl->at("links").as_string_array() != nullptr,
+                               "build.links accessible through root hierarchy");
+                }
+            }
+
+            // Document::root preserves literal dot inside quoted segment `[a."b.c".d]`
+            const auto* a_tbl = doc->root.at("a").as_table();
+            ctx.expect(a_tbl != nullptr && a_tbl->contains("b.c"),
+                       "root.a preserves literal dot inside 'b.c' segment");
+
+            // Both flat and TOML-quoted get_table lookups work seamlessly
+            ctx.expect(doc->get_table("target.cfg(windows).build") != nullptr,
+                       "flat get_table(\"target.cfg(windows).build\") works");
+            ctx.expect(doc->get_table("target.'cfg(windows)'.build") != nullptr,
+                       "quoted get_table(\"target.'cfg(windows)'.build\") works");
+            ctx.expect(doc->get_table("target.'cfg(all(unix, clang))'.profile.dev") != nullptr,
+                       "quoted get_table for nested profile.dev works");
+            ctx.expect(doc->get_table("target.\"cfg(msvc)\".dependencies") != nullptr,
+                       "double-quoted get_table for dependencies works");
+            ctx.expect(doc->get_int("a.\"b.c\".d", "val") == 99,
+                       "quoted segment containing dot resolves cleanly via get_int");
+            ctx.expect(doc->get_string_array("target.'cfg(target_os = \"windows\")'.build",
+                                             "defines") != nullptr,
+                       "cfg header with inner double quotes resolves via get_string_array");
+        }
+
+        // Comment-preserving Editor safety on `[target.'cfg(...)'.*]` sections
+        auto ed = argo::toml::Editor::parse(kTargetToml);
+        ctx.expect(ed.has_value(), "Editor::parse succeeds on quoted dotted target headers");
+        if (ed) {
+            ctx.expect_eq(ed->render(), std::string(kTargetToml),
+                          "Editor round-trips quoted dotted headers byte-identically");
+
+            // Update existing key inside [target.'cfg(windows)'.build] preserving comment & header
+            ed->set_entry("target.'cfg(windows)'.build", "flags", "[\"/utf-8\", \"/W4\"]");
+            // Insert new key using flat unquoted lookup against existing quoted section
+            ed->set_entry("target.cfg(windows).build", "defines", "[\"UNICODE\"]");
+            // Append brand-new quoted section via quoted syntax
+            ed->set_entry("target.'cfg(macos)'.build", "links", "[\"c++\"]");
+            // Append brand-new section via unquoted flat syntax -> must emit valid quoted header!
+            ed->set_entry("target.cfg(linux).build", "links", "[\"pthread\"]");
+            // Remove a key inside double-quoted header section
+            ctx.expect(ed->remove_entry("target.\"cfg(msvc)\".dependencies", "win-sdk"),
+                       "remove_entry works inside [target.\"cfg(msvc)\".dependencies]");
+            ctx.expect(!ed->remove_entry("target.\"cfg(msvc)\".dependencies", "win-sdk"),
+                       "second remove_entry returns false");
+
+            const auto rendered = ed->render();
+            ctx.expect(rendered.contains("[target.'cfg(windows)'.build]\n"
+                                         "flags = [\"/utf-8\", \"/W4\"] # win flags\n"
+                                         "links = [\"ws2_32\"]\n"
+                                         "defines = [\"UNICODE\"]\n"),
+                       "Editor updates & inserts in [target.'cfg(windows)'.build] cleanly");
+            ctx.expect(rendered.contains("[target.'cfg(all(unix, clang))'.profile.dev]\n"
+                                         "flags = [\"-fsanitize=address\"]\n"),
+                       "sibling [target.'cfg(all(unix, clang))'.profile.dev] untouched");
+            ctx.expect(rendered.contains("[target.'cfg(macos)'.build]\nlinks = [\"c++\"]"),
+                       "Editor appends quoted [target.'cfg(macos)'.build] cleanly");
+            ctx.expect(rendered.contains("[target.'cfg(linux)'.build]\nlinks = [\"pthread\"]"),
+                       "Editor auto-quotes unquoted flat section name on append");
+
+            const auto validated = ed->validate();
+            ctx.expect(validated.has_value(),
+                       "edited manifest with [target.'cfg(...)'.*] validates cleanly");
+            if (validated) {
+                const auto* win_defs =
+                    validated->get_string_array("target.'cfg(windows)'.build", "defines");
+                ctx.expect(win_defs != nullptr && win_defs->size() == 1 &&
+                               (*win_defs)[0] == "UNICODE",
+                           "validated inserted defines in target.'cfg(windows)'.build");
+                const auto* lin_links =
+                    validated->get_string_array("target.'cfg(linux)'.build", "links");
+                ctx.expect(lin_links != nullptr && lin_links->size() == 1 &&
+                               (*lin_links)[0] == "pthread",
+                           "validated auto-quoted target.'cfg(linux)'.build");
+                ctx.expect(validated->get_inline_table("target.\"cfg(msvc)\".dependencies",
+                                                       "win-sdk") == nullptr,
+                           "validated removed win-sdk dependency");
+            }
+        }
+    }
+
     return ctx.summary();
 }

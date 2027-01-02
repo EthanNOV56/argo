@@ -31,7 +31,10 @@ struct GitCheckout {
 };
 
 // Resolves Argo's global cache root directory with precedence:
-// `override_root` -> `$ARGO_CACHE_DIR` -> `$XDG_CACHE_HOME/argo` -> `$HOME/.cache/argo`.
+// - POSIX:   `override_root` -> `$ARGO_CACHE_DIR` -> `$XDG_CACHE_HOME/argo` -> `$HOME/.cache/argo`
+//            -> temp dir.
+// - Windows: `override_root` -> `%ARGO_CACHE_DIR%` -> `%LOCALAPPDATA%\argo\cache`
+//            -> `%USERPROFILE%\.argo\cache` -> temp dir.
 [[nodiscard]] std::filesystem::path
 resolve_cache_root(const std::filesystem::path& override_root = {});
 
@@ -209,9 +212,44 @@ run_git(std::vector<std::string> args, std::optional<std::filesystem::path> work
     return sha;
 }
 
+[[nodiscard]] std::optional<std::string> read_env_var(const char* name) {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const char* val = std::getenv(name);
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+    if (val == nullptr || val[0] == '\0') {
+        return std::nullopt;
+    }
+    return std::string(val);
+}
+
+void rename_with_retry(const std::filesystem::path& from, const std::filesystem::path& to,
+                       std::error_code& ec) noexcept {
+    std::filesystem::rename(from, to, ec);
+#ifdef _WIN32
+    constexpr std::array<int, 5> kBackoffMs = {20, 40, 80, 160, 320};
+    for (const int delay_ms : kBackoffMs) {
+        if (!ec) {
+            break;
+        }
+        std::error_code ex_ec;
+        if (std::filesystem::exists(to, ex_ec) && !ex_ec) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        ec.clear();
+        std::filesystem::rename(from, to, ec);
+    }
+#endif
+}
+
 void log_fetching_status(std::string_view name, const GitSpec& spec) {
-    if (const char* quiet = std::getenv("ARGO_QUIET");
-        quiet != nullptr && (std::string_view(quiet) == "1" || std::string_view(quiet) == "true")) {
+    if (const auto quiet = read_env_var("ARGO_QUIET");
+        quiet.has_value() && (*quiet == "1" || *quiet == "true")) {
         return;
     }
     std::string ref_desc;
@@ -304,16 +342,24 @@ std::filesystem::path resolve_cache_root(const std::filesystem::path& override_r
     if (!override_root.empty()) {
         return override_root;
     }
-    if (const char* env_cache = std::getenv("ARGO_CACHE_DIR");
-        env_cache != nullptr && env_cache[0] != '\0') {
-        return std::filesystem::path(env_cache);
+    if (const auto env_cache = read_env_var("ARGO_CACHE_DIR"); env_cache.has_value()) {
+        return std::filesystem::path(*env_cache);
     }
-    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] != '\0') {
-        return std::filesystem::path(xdg) / "argo";
+#ifdef _WIN32
+    if (const auto local_app_data = read_env_var("LOCALAPPDATA"); local_app_data.has_value()) {
+        return std::filesystem::path(*local_app_data) / "argo" / "cache";
     }
-    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
-        return std::filesystem::path(home) / ".cache" / "argo";
+    if (const auto user_profile = read_env_var("USERPROFILE"); user_profile.has_value()) {
+        return std::filesystem::path(*user_profile) / ".argo" / "cache";
     }
+#else
+    if (const auto xdg = read_env_var("XDG_CACHE_HOME"); xdg.has_value()) {
+        return std::filesystem::path(*xdg) / "argo";
+    }
+    if (const auto home = read_env_var("HOME"); home.has_value()) {
+        return std::filesystem::path(*home) / ".cache" / "argo";
+    }
+#endif
     std::error_code ec;
     const auto tmp = std::filesystem::temp_directory_path(ec);
     if (!ec && !tmp.empty()) {
@@ -447,7 +493,7 @@ fetch_git_dependency(std::string_view name, const GitSpec& spec,
         std::error_code exists_ec;
         if (std::filesystem::exists(tmp_db, exists_ec) && !exists_ec) {
             std::error_code ren_ec;
-            std::filesystem::rename(tmp_db, db_dir, ren_ec);
+            rename_with_retry(tmp_db, db_dir, ren_ec);
             if (ren_ec) {
                 std::error_code rm_ec;
                 std::filesystem::remove_all(tmp_db, rm_ec);
@@ -537,7 +583,7 @@ fetch_git_dependency(std::string_view name, const GitSpec& spec,
     std::error_code exists_ec;
     if (std::filesystem::exists(tmp_checkout, exists_ec) && !exists_ec) {
         std::error_code ren_ec;
-        std::filesystem::rename(tmp_checkout, checkout_dir, ren_ec);
+        rename_with_retry(tmp_checkout, checkout_dir, ren_ec);
         if (ren_ec) {
             std::error_code rm_ec;
             std::filesystem::remove_all(tmp_checkout, rm_ec);

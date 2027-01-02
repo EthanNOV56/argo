@@ -48,6 +48,7 @@ struct ProfileConfig {
     std::vector<std::string> flags = {};
     std::string lto = {}; // "" | "off" | "thin" | "fat"
     std::vector<std::string> link_flags = {};
+    std::string crt = {}; // "" | "dynamic" | "static"
 };
 
 struct BuildConfig {
@@ -144,6 +145,56 @@ struct WorkspaceConfig {
     std::optional<LintsConfig> lints = std::nullopt;
 };
 
+// Target platform and toolchain context used to evaluate `[target.'cfg(...)'.*]` sections.
+struct TargetContext {
+    std::string os = {};       // "windows" | "linux" | "macos"
+    std::string arch = {};     // "x86_64" | "aarch64"
+    std::string compiler = {}; // "msvc" | "clang" | "clang-cl" | "gcc"
+
+    [[nodiscard]] bool operator==(const TargetContext&) const noexcept = default;
+};
+
+struct TargetBuildOverride {
+    std::vector<std::string> flags = {};
+    std::vector<std::string> include_dirs = {};
+    std::vector<std::string> system_include_dirs = {};
+    std::vector<std::string> defines = {};
+    std::vector<std::string> private_defines = {};
+    std::vector<std::string> public_defines = {};
+    std::vector<std::string> links = {};
+    std::vector<std::string> link_dirs = {};
+    std::vector<std::string> link_flags = {};
+    std::vector<std::string> sources = {};
+    std::vector<std::string> exclude = {};
+    std::vector<std::string> pkg_config = {};
+    std::vector<std::string> pkg_config_paths = {};
+    std::vector<std::string> xrepo = {};
+    std::optional<std::string> scanner = std::nullopt;
+    std::optional<bool> rpath = std::nullopt;
+    std::optional<bool> cas = std::nullopt;
+    std::optional<std::size_t> cas_max_mb = std::nullopt;
+};
+
+struct TargetProfileOverride {
+    std::optional<int> opt_level = std::nullopt;
+    std::optional<bool> debug = std::nullopt;
+    std::vector<std::string> flags = {};
+    std::optional<std::string> lto = std::nullopt;
+    std::vector<std::string> link_flags = {};
+    std::optional<std::string> crt = std::nullopt;
+};
+
+struct TargetOverride {
+    std::string cfg_expr = {};
+    std::optional<TargetBuildOverride> build = std::nullopt;
+    std::optional<TargetProfileOverride> dev_profile = std::nullopt;
+    std::optional<TargetProfileOverride> release_profile = std::nullopt;
+    std::vector<Dependency> dependencies = {};
+    std::vector<Dependency> dev_dependencies = {};
+    std::vector<Dependency> build_dependencies = {};
+    std::optional<LintsConfig> lints = std::nullopt;
+};
+
 struct Manifest {
     Package package = {};
     ProfileConfig dev_profile{0, true, {}, {}};
@@ -166,6 +217,7 @@ struct Manifest {
     std::map<std::string, std::vector<std::string>, std::less<>> features = {};
     std::vector<std::string> warnings = {};
     bool is_synthesized = false;
+    std::vector<TargetOverride> target_overrides = {};
 };
 
 // ---------------------------------------------------------------------------
@@ -247,12 +299,36 @@ resolve_workspace_inheritance(Manifest& member, const WorkspaceConfig& ws,
 [[nodiscard]] Manifest synthesize_bare_manifest(const Dependency& dep,
                                                 const std::filesystem::path& dep_dir);
 
-// Translates declarative `[lints.cxx]` entries into compiler warning flags:
-// - `"allow"` -> `"-Wno-<name>"`
-// - `"warn"`  -> `"-W<name>"`
-// - `"deny"`  -> warning groups (`"all"`, `"extra"`, `"pedantic"`) emit
-//   `"-W<name>"` + `"-Werror"`; specific warnings emit `"-Werror=<name>"`.
+// Returns the host `TargetContext` (`os`, `arch`, and optional active `compiler`).
+[[nodiscard]] TargetContext host_target_context(std::string_view compiler = {});
+
+// Validates Cargo-style `cfg(...)` syntax and predicate names without evaluating against a target.
+[[nodiscard]] std::expected<void, std::string> validate_cfg_expr(std::string_view cfg_expr);
+
+// Parses and evaluates a Cargo-style `cfg(...)` expression against `ctx`.
+[[nodiscard]] std::expected<bool, std::string> evaluate_cfg(std::string_view cfg_expr,
+                                                            const TargetContext& ctx);
+
+// Merges matching `[target.'cfg(...)'.*]` overrides in-place on `manifest` for `ctx`
+// (active-target semantics) and clears `manifest.target_overrides` for idempotence.
+void resolve_target_overrides(Manifest& manifest, const TargetContext& ctx);
+
+// Returns a copy of `manifest` with all matching `[target.'cfg(...)'.*]` overrides applied.
+[[nodiscard]] Manifest apply_target_overrides(const Manifest& manifest, const TargetContext& ctx);
+
+enum class LintBackend {
+    GnuClang,
+    Msvc,
+};
+
+// Translates declarative `[lints.cxx]` entries into compiler warning flags for the
+// GNU/Clang backend (`-Wall`, `-Werror=<name>`, `-Wno-<name>`).
 [[nodiscard]] std::vector<std::string> lints_to_cxx_flags(const LintsConfig& lints);
+
+// Translates declarative `[lints.cxx]` entries into compiler warning flags for `backend`
+// (`LintBackend::GnuClang` or `LintBackend::Msvc`).
+[[nodiscard]] std::vector<std::string> lints_to_cxx_flags(const LintsConfig& lints,
+                                                          LintBackend backend);
 
 // Returns a curated `clang-tidy` `--checks=...` filter string for `"recommended"`
 // or `"strict"`, or an empty string for empty/unknown presets.
@@ -282,18 +358,285 @@ namespace {
 }
 
 [[nodiscard]] std::expected<std::vector<std::string>, std::string>
-parse_optional_string_array(const argo::toml::Document& doc, const argo::toml::Table& tbl,
-                            std::string_view section, std::string_view key) {
-    if (!tbl.contains(key)) {
+parse_optional_string_array_from_table(const argo::toml::Table& tbl, std::string_view section,
+                                       std::string_view key) {
+    const auto it = tbl.find(key);
+    if (it == tbl.end()) {
         return std::vector<std::string>{};
     }
-    const auto* arr = doc.get_string_array(section, key);
+    const auto* arr = it->second.as_string_array();
     if (arr == nullptr) {
         return std::unexpected(
             std::format("invalid '{}.{}' (expected array of strings)", section, key));
     }
     return *arr;
 }
+
+[[nodiscard]] std::expected<std::vector<std::string>, std::string>
+parse_optional_string_array(const argo::toml::Document& /*doc*/, const argo::toml::Table& tbl,
+                            std::string_view section, std::string_view key) {
+    return parse_optional_string_array_from_table(tbl, section, key);
+}
+
+// ---------------------------------------------------------------------------
+// Cargo-style `cfg(...)` recursive-descent parser & evaluator
+// ---------------------------------------------------------------------------
+
+class CfgParser {
+  public:
+    explicit CfgParser(std::string_view src, const TargetContext* ctx) noexcept
+        : src_(src), ctx_(ctx) {}
+
+    [[nodiscard]] std::expected<bool, std::string> parse_and_eval() {
+        skip_ws();
+        auto ident = parse_ident();
+        if (!ident || *ident != "cfg") {
+            return std::unexpected(std::format(
+                "invalid target predicate '{}' (expected 'cfg(...)')", src_));
+        }
+        skip_ws();
+        if (!consume('(')) {
+            return std::unexpected(std::format(
+                "invalid target predicate '{}': expected '(' after 'cfg'", src_));
+        }
+        skip_ws();
+        auto val = parse_predicate(0);
+        if (!val) {
+            return std::unexpected(val.error());
+        }
+        skip_ws();
+        if (!consume(')')) {
+            return std::unexpected(std::format(
+                "invalid target predicate '{}': expected closing ')'", src_));
+        }
+        skip_ws();
+        if (pos_ != src_.size()) {
+            return std::unexpected(std::format(
+                "invalid target predicate '{}': unexpected trailing characters '{}'", src_,
+                src_.substr(pos_)));
+        }
+        return *val;
+    }
+
+  private:
+    static constexpr std::size_t kMaxCfgDepth = 64;
+
+    void skip_ws() noexcept {
+        while (pos_ < src_.size() &&
+               (src_[pos_] == ' ' || src_[pos_] == '\t' || src_[pos_] == '\r' ||
+                src_[pos_] == '\n')) {
+            ++pos_;
+        }
+    }
+
+    [[nodiscard]] bool consume(char expected) noexcept {
+        if (pos_ < src_.size() && src_[pos_] == expected) {
+            ++pos_;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] static bool is_ident_start(char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    }
+
+    [[nodiscard]] static bool is_ident_char(char c) noexcept {
+        return is_ident_start(c) || (c >= '0' && c <= '9') || c == '-';
+    }
+
+    [[nodiscard]] std::optional<std::string_view> parse_ident() noexcept {
+        const std::size_t start = pos_;
+        if (pos_ >= src_.size() || !is_ident_start(src_[pos_])) {
+            return std::nullopt;
+        }
+        ++pos_;
+        while (pos_ < src_.size() && is_ident_char(src_[pos_])) {
+            ++pos_;
+        }
+        return src_.substr(start, pos_ - start);
+    }
+
+    [[nodiscard]] std::expected<std::string, std::string> parse_quoted_string() {
+        if (pos_ >= src_.size() || (src_[pos_] != '"' && src_[pos_] != '\'')) {
+            return std::unexpected(std::format(
+                "invalid cfg expression '{}': expected quoted string value", src_));
+        }
+        const char quote = src_[pos_++];
+        std::string out;
+        while (pos_ < src_.size()) {
+            const char c = src_[pos_++];
+            if (c == quote) {
+                return out;
+            }
+            if (quote == '"' && c == '\\') {
+                if (pos_ >= src_.size()) {
+                    return std::unexpected(std::format(
+                        "invalid cfg expression '{}': unterminated escape in string", src_));
+                }
+                const char esc = src_[pos_++];
+                if (esc == '"' || esc == '\\') {
+                    out.push_back(esc);
+                } else {
+                    return std::unexpected(std::format(
+                        "invalid cfg expression '{}': unsupported escape '\\{}'", src_, esc));
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return std::unexpected(std::format(
+            "invalid cfg expression '{}': unterminated string literal", src_));
+    }
+
+    [[nodiscard]] std::expected<bool, std::string> parse_predicate(std::size_t depth) {
+        if (depth >= kMaxCfgDepth) {
+            return std::unexpected(std::format(
+                "invalid cfg expression '{}': maximum nesting depth exceeded", src_));
+        }
+        skip_ws();
+        auto ident = parse_ident();
+        if (!ident) {
+            return std::unexpected(std::format(
+                "invalid cfg expression '{}': expected predicate name", src_));
+        }
+        skip_ws();
+
+        // Combinator: all(...), any(...), not(...)
+        if (pos_ < src_.size() && src_[pos_] == '(') {
+            if (*ident != "all" && *ident != "any" && *ident != "not") {
+                return std::unexpected(std::format(
+                    "invalid cfg expression '{}': unknown combinator '{}'", src_, *ident));
+            }
+            ++pos_; // consume '('
+            skip_ws();
+            if (pos_ < src_.size() && src_[pos_] == ')') {
+                return std::unexpected(std::format(
+                    "invalid cfg expression '{}': '{}()' requires at least one predicate", src_,
+                    *ident));
+            }
+
+            if (*ident == "not") {
+                auto inner = parse_predicate(depth + 1);
+                if (!inner) {
+                    return std::unexpected(inner.error());
+                }
+                skip_ws();
+                if (!consume(')')) {
+                    return std::unexpected(std::format(
+                        "invalid cfg expression '{}': 'not(...)' accepts exactly one predicate",
+                        src_));
+                }
+                return !(*inner);
+            }
+
+            const bool is_all = (*ident == "all");
+            bool acc = is_all;
+            while (true) {
+                auto elem = parse_predicate(depth + 1);
+                if (!elem) {
+                    return std::unexpected(elem.error());
+                }
+                if (is_all) {
+                    acc = acc && *elem;
+                } else {
+                    acc = acc || *elem;
+                }
+                skip_ws();
+                if (consume(',')) {
+                    skip_ws();
+                    continue;
+                }
+                if (consume(')')) {
+                    return acc;
+                }
+                return std::unexpected(std::format(
+                    "invalid cfg expression '{}': expected ',' or ')' inside '{}(...)'", src_,
+                    *ident));
+            }
+        }
+
+        // Key-value predicate: target_os = "...", target_arch = "...", compiler = "...",
+        //                      target_family = "windows"|"unix"
+        if (pos_ < src_.size() && src_[pos_] == '=') {
+            ++pos_; // consume '='
+            skip_ws();
+            auto value = parse_quoted_string();
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            if (value->empty()) {
+                return std::unexpected(std::format(
+                    "invalid cfg expression '{}': empty value for key '{}'", src_, *ident));
+            }
+
+            if (*ident == "target_os") {
+                return ctx_ != nullptr && ctx_->os == *value;
+            }
+            if (*ident == "target_arch") {
+                return ctx_ != nullptr && ctx_->arch == *value;
+            }
+            if (*ident == "compiler") {
+                return ctx_ != nullptr && ctx_->compiler == *value;
+            }
+            if (*ident == "target_family") {
+                if (*value != "windows" && *value != "unix") {
+                    return std::unexpected(std::format(
+                        "invalid cfg expression '{}': invalid target_family '{}' (expected "
+                        "\"windows\" or \"unix\")",
+                        src_, *value));
+                }
+                if (ctx_ == nullptr) {
+                    return false;
+                }
+                if (*value == "windows") {
+                    return ctx_->os == "windows";
+                }
+                return ctx_->os == "linux" || ctx_->os == "macos";
+            }
+            return std::unexpected(std::format(
+                "invalid cfg expression '{}': unknown cfg key '{}'", src_, *ident));
+        }
+
+        // Bare predicate
+        if (*ident == "windows") {
+            return ctx_ != nullptr && ctx_->os == "windows";
+        }
+        if (*ident == "unix") {
+            return ctx_ != nullptr && (ctx_->os == "linux" || ctx_->os == "macos");
+        }
+        if (*ident == "linux") {
+            return ctx_ != nullptr && ctx_->os == "linux";
+        }
+        if (*ident == "macos") {
+            return ctx_ != nullptr && ctx_->os == "macos";
+        }
+        if (*ident == "msvc") {
+            return ctx_ != nullptr && ctx_->compiler == "msvc";
+        }
+        if (*ident == "clang") {
+            return ctx_ != nullptr && ctx_->compiler == "clang";
+        }
+        if (*ident == "clang-cl") {
+            return ctx_ != nullptr && ctx_->compiler == "clang-cl";
+        }
+        if (*ident == "gcc") {
+            return ctx_ != nullptr && ctx_->compiler == "gcc";
+        }
+        if (*ident == "x86_64") {
+            return ctx_ != nullptr && ctx_->arch == "x86_64";
+        }
+        if (*ident == "aarch64") {
+            return ctx_ != nullptr && ctx_->arch == "aarch64";
+        }
+        return std::unexpected(std::format(
+            "invalid cfg expression '{}': unknown cfg predicate '{}'", src_, *ident));
+    }
+
+    std::string_view src_;
+    const TargetContext* ctx_ = nullptr;
+    std::size_t pos_ = 0;
+};
 
 [[nodiscard]] std::expected<Package, std::string>
 parse_package_section(const argo::toml::Table& pkg_tbl) {
@@ -391,16 +734,13 @@ parse_package_section(const argo::toml::Table& pkg_tbl) {
     return pkg;
 }
 
-// Parses an optional `[profile.*]` section, starting from `defaults`.
+// Parses an optional `[profile.*]` table, starting from `defaults`.
 [[nodiscard]] std::expected<ProfileConfig, std::string>
-parse_profile(const argo::toml::Document& doc, std::string_view section, ProfileConfig defaults) {
-    const auto* tbl = doc.get_table(section);
-    if (tbl == nullptr) {
-        return defaults;
-    }
+parse_profile_table(const argo::toml::Table& tbl, std::string_view section,
+                    ProfileConfig defaults) {
     ProfileConfig cfg = std::move(defaults);
-    if (tbl->contains("opt_level")) {
-        const auto opt = doc.get_int(section, "opt_level");
+    if (const auto opt_it = tbl.find("opt_level"); opt_it != tbl.end()) {
+        const auto opt = opt_it->second.as_int();
         if (!opt || *opt < 0 || *opt > 3) {
             return std::unexpected(
                 std::format("invalid '{}.opt_level' (expected integer 0..3)", section));
@@ -408,27 +748,27 @@ parse_profile(const argo::toml::Document& doc, std::string_view section, Profile
         cfg.opt_level = static_cast<int>(*opt);
     }
 
-    if (tbl->contains("debug")) {
-        const auto dbg = doc.get_bool(section, "debug");
+    if (const auto dbg_it = tbl.find("debug"); dbg_it != tbl.end()) {
+        const auto dbg = dbg_it->second.as_bool();
         if (!dbg) {
             return std::unexpected(std::format("invalid '{}.debug' (expected boolean)", section));
         }
         cfg.debug = *dbg;
     }
 
-    auto flags = parse_optional_string_array(doc, *tbl, section, "flags");
+    auto flags = parse_optional_string_array_from_table(tbl, section, "flags");
     if (!flags) {
         return std::unexpected(flags.error());
     }
     cfg.flags = std::move(*flags);
 
-    auto link_flags = parse_optional_string_array(doc, *tbl, section, "link_flags");
+    auto link_flags = parse_optional_string_array_from_table(tbl, section, "link_flags");
     if (!link_flags) {
         return std::unexpected(link_flags.error());
     }
     cfg.link_flags = std::move(*link_flags);
 
-    if (const auto lto_it = tbl->find("lto"); lto_it != tbl->end()) {
+    if (const auto lto_it = tbl.find("lto"); lto_it != tbl.end()) {
         if (const auto b = lto_it->second.as_bool()) {
             cfg.lto = *b ? "fat" : "off";
         } else if (const auto s = lto_it->second.as_string()) {
@@ -445,7 +785,213 @@ parse_profile(const argo::toml::Document& doc, std::string_view section, Profile
         }
     }
 
+    if (const auto crt_it = tbl.find("crt"); crt_it != tbl.end()) {
+        const auto s = crt_it->second.as_string();
+        if (!s || (*s != "dynamic" && *s != "static")) {
+            return std::unexpected(
+                std::format("invalid '{}.crt' (expected \"dynamic\" or \"static\")", section));
+        }
+        cfg.crt = std::string(*s);
+    }
+
     return cfg;
+}
+
+[[nodiscard]] std::expected<ProfileConfig, std::string>
+parse_profile(const argo::toml::Document& doc, std::string_view section, ProfileConfig defaults) {
+    const auto* tbl = doc.get_table(section);
+    if (tbl == nullptr) {
+        return defaults;
+    }
+    return parse_profile_table(*tbl, section, std::move(defaults));
+}
+
+[[nodiscard]] std::expected<TargetProfileOverride, std::string>
+parse_target_profile_override(const argo::toml::Table& tbl, std::string_view section) {
+    TargetProfileOverride ov;
+    if (const auto opt_it = tbl.find("opt_level"); opt_it != tbl.end()) {
+        const auto opt = opt_it->second.as_int();
+        if (!opt || *opt < 0 || *opt > 3) {
+            return std::unexpected(
+                std::format("invalid '{}.opt_level' (expected integer 0..3)", section));
+        }
+        ov.opt_level = static_cast<int>(*opt);
+    }
+    if (const auto dbg_it = tbl.find("debug"); dbg_it != tbl.end()) {
+        const auto dbg = dbg_it->second.as_bool();
+        if (!dbg) {
+            return std::unexpected(std::format("invalid '{}.debug' (expected boolean)", section));
+        }
+        ov.debug = *dbg;
+    }
+    auto flags = parse_optional_string_array_from_table(tbl, section, "flags");
+    if (!flags) {
+        return std::unexpected(flags.error());
+    }
+    ov.flags = std::move(*flags);
+
+    auto link_flags = parse_optional_string_array_from_table(tbl, section, "link_flags");
+    if (!link_flags) {
+        return std::unexpected(link_flags.error());
+    }
+    ov.link_flags = std::move(*link_flags);
+
+    if (const auto lto_it = tbl.find("lto"); lto_it != tbl.end()) {
+        if (const auto b = lto_it->second.as_bool()) {
+            ov.lto = *b ? std::string("fat") : std::string("off");
+        } else if (const auto s = lto_it->second.as_string()) {
+            if (*s != "off" && *s != "thin" && *s != "fat") {
+                return std::unexpected(
+                    std::format("invalid '{}.lto' (expected false, true, \"off\", \"thin\", or "
+                                "\"fat\")",
+                                section));
+            }
+            ov.lto = std::string(*s);
+        } else {
+            return std::unexpected(std::format(
+                "invalid '{}.lto' (expected boolean or \"off\"|\"thin\"|\"fat\")", section));
+        }
+    }
+    if (const auto crt_it = tbl.find("crt"); crt_it != tbl.end()) {
+        const auto s = crt_it->second.as_string();
+        if (!s || (*s != "dynamic" && *s != "static")) {
+            return std::unexpected(
+                std::format("invalid '{}.crt' (expected \"dynamic\" or \"static\")", section));
+        }
+        ov.crt = std::string(*s);
+    }
+    return ov;
+}
+
+[[nodiscard]] std::expected<TargetBuildOverride, std::string>
+parse_target_build_override(const argo::toml::Table& tbl, std::string_view section) {
+    TargetBuildOverride ov;
+    auto flags = parse_optional_string_array_from_table(tbl, section, "flags");
+    if (!flags) {
+        return std::unexpected(flags.error());
+    }
+    auto include_dirs = parse_optional_string_array_from_table(tbl, section, "include_dirs");
+    if (!include_dirs) {
+        return std::unexpected(include_dirs.error());
+    }
+    auto system_include_dirs =
+        parse_optional_string_array_from_table(tbl, section, "system_include_dirs");
+    if (!system_include_dirs) {
+        return std::unexpected(system_include_dirs.error());
+    }
+    auto defines = parse_optional_string_array_from_table(tbl, section, "defines");
+    if (!defines) {
+        return std::unexpected(defines.error());
+    }
+    auto private_defines = parse_optional_string_array_from_table(tbl, section, "private_defines");
+    if (!private_defines) {
+        return std::unexpected(private_defines.error());
+    }
+    auto public_defines = parse_optional_string_array_from_table(tbl, section, "public_defines");
+    if (!public_defines) {
+        return std::unexpected(public_defines.error());
+    }
+    auto links = parse_optional_string_array_from_table(tbl, section, "links");
+    if (!links) {
+        return std::unexpected(links.error());
+    }
+    auto link_libs = parse_optional_string_array_from_table(tbl, section, "link_libs");
+    if (!link_libs) {
+        return std::unexpected(link_libs.error());
+    }
+    auto link_search = parse_optional_string_array_from_table(tbl, section, "link_search");
+    if (!link_search) {
+        return std::unexpected(link_search.error());
+    }
+    auto link_dirs = parse_optional_string_array_from_table(tbl, section, "link_dirs");
+    if (!link_dirs) {
+        return std::unexpected(link_dirs.error());
+    }
+    auto link_flags = parse_optional_string_array_from_table(tbl, section, "link_flags");
+    if (!link_flags) {
+        return std::unexpected(link_flags.error());
+    }
+    auto pkg_config = parse_optional_string_array_from_table(tbl, section, "pkg_config");
+    if (!pkg_config) {
+        return std::unexpected(pkg_config.error());
+    }
+    auto pkg_config_paths =
+        parse_optional_string_array_from_table(tbl, section, "pkg_config_paths");
+    if (!pkg_config_paths) {
+        return std::unexpected(pkg_config_paths.error());
+    }
+    auto pkg_config_dirs = parse_optional_string_array_from_table(tbl, section, "pkg_config_dirs");
+    if (!pkg_config_dirs) {
+        return std::unexpected(pkg_config_dirs.error());
+    }
+    auto xrepo = parse_optional_string_array_from_table(tbl, section, "xrepo");
+    if (!xrepo) {
+        return std::unexpected(xrepo.error());
+    }
+    auto sources = parse_optional_string_array_from_table(tbl, section, "sources");
+    if (!sources) {
+        return std::unexpected(sources.error());
+    }
+    auto exclude = parse_optional_string_array_from_table(tbl, section, "exclude");
+    if (!exclude) {
+        return std::unexpected(exclude.error());
+    }
+
+    if (const auto sc_it = tbl.find("scanner"); sc_it != tbl.end()) {
+        const auto scanner = sc_it->second.as_string();
+        if (!scanner ||
+            (*scanner != "auto" && *scanner != "fast" && *scanner != "clang-scan-deps")) {
+            return std::unexpected(std::format(
+                "invalid '{}.scanner' (expected \"auto\", \"fast\", or \"clang-scan-deps\")",
+                section));
+        }
+        ov.scanner = std::string(*scanner);
+    }
+    if (const auto rp_it = tbl.find("rpath"); rp_it != tbl.end()) {
+        const auto rpath = rp_it->second.as_bool();
+        if (!rpath) {
+            return std::unexpected(std::format("invalid '{}.rpath' (expected boolean)", section));
+        }
+        ov.rpath = *rpath;
+    }
+    if (const auto cas_it = tbl.find("cas"); cas_it != tbl.end()) {
+        const auto cas = cas_it->second.as_bool();
+        if (!cas) {
+            return std::unexpected(std::format("invalid '{}.cas' (expected boolean)", section));
+        }
+        ov.cas = *cas;
+    }
+    if (const auto mb_it = tbl.find("cas_max_mb"); mb_it != tbl.end()) {
+        const auto mb = mb_it->second.as_int();
+        if (!mb || *mb < 16) {
+            return std::unexpected(
+                std::format("invalid '{}.cas_max_mb' (expected integer >= 16)", section));
+        }
+        ov.cas_max_mb = static_cast<std::size_t>(*mb);
+    }
+
+    ov.flags = std::move(*flags);
+    ov.include_dirs = std::move(*include_dirs);
+    ov.system_include_dirs = std::move(*system_include_dirs);
+    ov.defines = std::move(*defines);
+    ov.private_defines = std::move(*private_defines);
+    ov.public_defines = std::move(*public_defines);
+    ov.links = std::move(*links);
+    ov.links.insert(ov.links.end(), std::make_move_iterator(link_libs->begin()),
+                    std::make_move_iterator(link_libs->end()));
+    ov.link_dirs = std::move(*link_search);
+    ov.link_dirs.insert(ov.link_dirs.end(), std::make_move_iterator(link_dirs->begin()),
+                        std::make_move_iterator(link_dirs->end()));
+    ov.link_flags = std::move(*link_flags);
+    ov.pkg_config = std::move(*pkg_config);
+    ov.pkg_config_paths = std::move(*pkg_config_paths);
+    ov.pkg_config_paths.insert(ov.pkg_config_paths.end(),
+                               std::make_move_iterator(pkg_config_dirs->begin()),
+                               std::make_move_iterator(pkg_config_dirs->end()));
+    ov.xrepo = std::move(*xrepo);
+    ov.sources = std::move(*sources);
+    ov.exclude = std::move(*exclude);
+    return ov;
 }
 
 [[nodiscard]] bool is_valid_feature_name_token(std::string_view name) noexcept {
@@ -1127,16 +1673,11 @@ parse_dependency_entry(std::string_view name, const argo::toml::Value& val, bool
 }
 
 [[nodiscard]] std::expected<std::vector<Dependency>, std::string>
-parse_dependencies_section(const argo::toml::Document& doc, std::string_view section,
-                           bool allow_workspace, bool allow_optional) {
-    const auto* deps_tbl = doc.get_table(section);
-    if (deps_tbl == nullptr) {
-        return std::vector<Dependency>{};
-    }
-
+parse_dependencies_table(const argo::toml::Table& deps_tbl, std::string_view section,
+                         bool allow_workspace, bool allow_optional) {
     std::vector<Dependency> deps;
-    deps.reserve(deps_tbl->size());
-    for (const auto& [name, val] : *deps_tbl) {
+    deps.reserve(deps_tbl.size());
+    for (const auto& [name, val] : deps_tbl) {
         auto dep = parse_dependency_entry(name, val, allow_workspace, allow_optional, section);
         if (!dep) {
             return std::unexpected(dep.error());
@@ -1146,9 +1687,42 @@ parse_dependencies_section(const argo::toml::Document& doc, std::string_view sec
     return deps;
 }
 
+[[nodiscard]] std::expected<std::vector<Dependency>, std::string>
+parse_dependencies_section(const argo::toml::Document& doc, std::string_view section,
+                           bool allow_workspace, bool allow_optional) {
+    const auto* deps_tbl = doc.get_table(section);
+    if (deps_tbl == nullptr) {
+        return std::vector<Dependency>{};
+    }
+    return parse_dependencies_table(*deps_tbl, section, allow_workspace, allow_optional);
+}
+
+[[nodiscard]] bool is_all_ascii_digits(std::string_view s) noexcept {
+    return !s.empty() &&
+           std::ranges::all_of(s, [](char c) noexcept { return c >= '0' && c <= '9'; });
+}
+
+[[nodiscard]] bool is_msvc_warning_code(std::string_view key,
+                                        std::string_view& digits_out) noexcept {
+    if (is_all_ascii_digits(key) && key.size() <= 6) {
+        digits_out = key;
+        return true;
+    }
+    if (key.size() >= 2 && key.size() <= 7 && (key.front() == 'C' || key.front() == 'c') &&
+        is_all_ascii_digits(key.substr(1))) {
+        digits_out = key.substr(1);
+        return true;
+    }
+    return false;
+}
+
 [[nodiscard]] bool is_valid_lint_key(std::string_view key) noexcept {
     if (key.empty()) {
         return false;
+    }
+    std::string_view digits;
+    if (is_msvc_warning_code(key, digits)) {
+        return true;
     }
     const auto is_alpha = [](char c) noexcept {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
@@ -1166,17 +1740,11 @@ parse_dependencies_section(const argo::toml::Document& doc, std::string_view sec
     return true;
 }
 
-[[nodiscard]] std::expected<std::optional<LintsConfig>, std::string>
-parse_lints_section(const argo::toml::Document& doc, std::string_view section,
-                    bool allow_workspace) {
-    const auto* tbl = doc.get_table(section);
-    if (tbl == nullptr) {
-        return std::optional<LintsConfig>{std::nullopt};
-    }
-
+[[nodiscard]] std::expected<LintsConfig, std::string>
+parse_lints_table(const argo::toml::Table& tbl, std::string_view section, bool allow_workspace) {
     LintsConfig cfg;
 
-    if (const auto ws_it = tbl->find("workspace"); ws_it != tbl->end()) {
+    if (const auto ws_it = tbl.find("workspace"); ws_it != tbl.end()) {
         if (!allow_workspace) {
             return std::unexpected(std::format("[{}] cannot specify 'workspace'", section));
         }
@@ -1188,7 +1756,7 @@ parse_lints_section(const argo::toml::Document& doc, std::string_view section,
         cfg.workspace = *b;
     }
 
-    if (const auto cxx_it = tbl->find("cxx"); cxx_it != tbl->end()) {
+    if (const auto cxx_it = tbl.find("cxx"); cxx_it != tbl.end()) {
         const auto* cxx_tbl = cxx_it->second.as_table();
         if (cxx_tbl == nullptr) {
             return std::unexpected(
@@ -1197,8 +1765,8 @@ parse_lints_section(const argo::toml::Document& doc, std::string_view section,
         for (const auto& [lint_name, val] : *cxx_tbl) {
             if (!is_valid_lint_key(lint_name)) {
                 return std::unexpected(std::format(
-                    "invalid lint key '{}' in [{}.cxx] (must start with an ASCII letter and "
-                    "contain only letters, digits, '-', '_', or '+')",
+                    "invalid lint key '{}' in [{}.cxx] (must be an ASCII warning name or numeric "
+                    "MSVC warning code)",
                     lint_name, section));
             }
             const auto level = val.as_string();
@@ -1212,7 +1780,7 @@ parse_lints_section(const argo::toml::Document& doc, std::string_view section,
         }
     }
 
-    if (const auto clippy_it = tbl->find("clippy"); clippy_it != tbl->end()) {
+    if (const auto clippy_it = tbl.find("clippy"); clippy_it != tbl.end()) {
         const auto* clippy_tbl = clippy_it->second.as_table();
         if (clippy_tbl == nullptr) {
             return std::unexpected(std::format("invalid '{}.clippy' (expected table)", section));
@@ -1241,7 +1809,155 @@ parse_lints_section(const argo::toml::Document& doc, std::string_view section,
         }
     }
 
-    return std::optional<LintsConfig>{std::move(cfg)};
+    return cfg;
+}
+
+[[nodiscard]] std::expected<std::optional<LintsConfig>, std::string>
+parse_lints_section(const argo::toml::Document& doc, std::string_view section,
+                    bool allow_workspace) {
+    const auto* tbl = doc.get_table(section);
+    if (tbl == nullptr) {
+        return std::optional<LintsConfig>{std::nullopt};
+    }
+    auto parsed = parse_lints_table(*tbl, section, allow_workspace);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
+    }
+    return std::optional<LintsConfig>{std::move(*parsed)};
+}
+
+[[nodiscard]] std::expected<std::vector<TargetOverride>, std::string>
+parse_target_overrides_section(const argo::toml::Document& doc) {
+    std::vector<TargetOverride> overrides;
+    const auto target_it = doc.root.find("target");
+    if (target_it == doc.root.end()) {
+        return overrides;
+    }
+    const auto* target_tbl = target_it->second.as_table();
+    if (target_tbl == nullptr) {
+        return std::unexpected("invalid 'target' (expected table)");
+    }
+
+    overrides.reserve(target_tbl->size());
+    for (const auto& [cfg_key, cfg_val] : *target_tbl) {
+        if (auto v = validate_cfg_expr(cfg_key); !v) {
+            return std::unexpected(v.error());
+        }
+        const auto* cfg_tbl = cfg_val.as_table();
+        if (cfg_tbl == nullptr) {
+            return std::unexpected(
+                std::format("invalid 'target.{}' (expected table)", cfg_key));
+        }
+
+        TargetOverride ov;
+        ov.cfg_expr = cfg_key;
+        const std::string prefix = std::format("target.{}", cfg_key);
+
+        if (const auto build_it = cfg_tbl->find("build"); build_it != cfg_tbl->end()) {
+            const auto* b_tbl = build_it->second.as_table();
+            if (b_tbl == nullptr) {
+                return std::unexpected(
+                    std::format("invalid '{}.build' (expected table)", prefix));
+            }
+            auto parsed = parse_target_build_override(*b_tbl, prefix + ".build");
+            if (!parsed) {
+                return std::unexpected(parsed.error());
+            }
+            ov.build = std::move(*parsed);
+        }
+
+        if (const auto prof_it = cfg_tbl->find("profile"); prof_it != cfg_tbl->end()) {
+            const auto* p_tbl = prof_it->second.as_table();
+            if (p_tbl == nullptr) {
+                return std::unexpected(
+                    std::format("invalid '{}.profile' (expected table)", prefix));
+            }
+            if (const auto dev_it = p_tbl->find("dev"); dev_it != p_tbl->end()) {
+                const auto* dev_tbl = dev_it->second.as_table();
+                if (dev_tbl == nullptr) {
+                    return std::unexpected(
+                        std::format("invalid '{}.profile.dev' (expected table)", prefix));
+                }
+                auto parsed = parse_target_profile_override(*dev_tbl, prefix + ".profile.dev");
+                if (!parsed) {
+                    return std::unexpected(parsed.error());
+                }
+                ov.dev_profile = std::move(*parsed);
+            }
+            if (const auto rel_it = p_tbl->find("release"); rel_it != p_tbl->end()) {
+                const auto* rel_tbl = rel_it->second.as_table();
+                if (rel_tbl == nullptr) {
+                    return std::unexpected(
+                        std::format("invalid '{}.profile.release' (expected table)", prefix));
+                }
+                auto parsed = parse_target_profile_override(*rel_tbl, prefix + ".profile.release");
+                if (!parsed) {
+                    return std::unexpected(parsed.error());
+                }
+                ov.release_profile = std::move(*parsed);
+            }
+        }
+
+        if (const auto deps_it = cfg_tbl->find("dependencies"); deps_it != cfg_tbl->end()) {
+            const auto* d_tbl = deps_it->second.as_table();
+            if (d_tbl == nullptr) {
+                return std::unexpected(
+                    std::format("invalid '{}.dependencies' (expected table)", prefix));
+            }
+            auto parsed =
+                parse_dependencies_table(*d_tbl, prefix + ".dependencies", true, true);
+            if (!parsed) {
+                return std::unexpected(parsed.error());
+            }
+            ov.dependencies = std::move(*parsed);
+        }
+
+        if (const auto dev_deps_it = cfg_tbl->find("dev-dependencies");
+            dev_deps_it != cfg_tbl->end()) {
+            const auto* d_tbl = dev_deps_it->second.as_table();
+            if (d_tbl == nullptr) {
+                return std::unexpected(
+                    std::format("invalid '{}.dev-dependencies' (expected table)", prefix));
+            }
+            auto parsed =
+                parse_dependencies_table(*d_tbl, prefix + ".dev-dependencies", true, false);
+            if (!parsed) {
+                return std::unexpected(parsed.error());
+            }
+            ov.dev_dependencies = std::move(*parsed);
+        }
+
+        if (const auto build_deps_it = cfg_tbl->find("build-dependencies");
+            build_deps_it != cfg_tbl->end()) {
+            const auto* d_tbl = build_deps_it->second.as_table();
+            if (d_tbl == nullptr) {
+                return std::unexpected(
+                    std::format("invalid '{}.build-dependencies' (expected table)", prefix));
+            }
+            auto parsed =
+                parse_dependencies_table(*d_tbl, prefix + ".build-dependencies", true, false);
+            if (!parsed) {
+                return std::unexpected(parsed.error());
+            }
+            ov.build_dependencies = std::move(*parsed);
+        }
+
+        if (const auto lints_it = cfg_tbl->find("lints"); lints_it != cfg_tbl->end()) {
+            const auto* l_tbl = lints_it->second.as_table();
+            if (l_tbl == nullptr) {
+                return std::unexpected(
+                    std::format("invalid '{}.lints' (expected table)", prefix));
+            }
+            auto parsed = parse_lints_table(*l_tbl, prefix + ".lints", /*allow_workspace=*/true);
+            if (!parsed) {
+                return std::unexpected(parsed.error());
+            }
+            ov.lints = std::move(*parsed);
+        }
+
+        overrides.push_back(std::move(ov));
+    }
+    return overrides;
 }
 
 [[nodiscard]] std::expected<std::optional<WorkspaceConfig>, std::string>
@@ -1319,6 +2035,37 @@ parse_workspace_section(const argo::toml::Document& doc) {
         return std::unexpected(ws_lints.error());
     }
     ws.lints = std::move(*ws_lints);
+
+    if (const auto ws_prof_it = ws_tbl->find("profile"); ws_prof_it != ws_tbl->end()) {
+        const auto* ws_prof_tbl = ws_prof_it->second.as_table();
+        if (ws_prof_tbl == nullptr) {
+            return std::unexpected("invalid 'workspace.profile' (expected table)");
+        }
+        if (const auto dev_it = ws_prof_tbl->find("dev"); dev_it != ws_prof_tbl->end()) {
+            const auto* dev_tbl = dev_it->second.as_table();
+            if (dev_tbl == nullptr) {
+                return std::unexpected("invalid 'workspace.profile.dev' (expected table)");
+            }
+            auto parsed =
+                parse_profile_table(*dev_tbl, "workspace.profile.dev", ProfileConfig{0, true, {}, {}});
+            if (!parsed) {
+                return std::unexpected(parsed.error());
+            }
+            ws.dev_profile = std::move(*parsed);
+        }
+        if (const auto rel_it = ws_prof_tbl->find("release"); rel_it != ws_prof_tbl->end()) {
+            const auto* rel_tbl = rel_it->second.as_table();
+            if (rel_tbl == nullptr) {
+                return std::unexpected("invalid 'workspace.profile.release' (expected table)");
+            }
+            auto parsed = parse_profile_table(*rel_tbl, "workspace.profile.release",
+                                              ProfileConfig{3, false, {}, {}});
+            if (!parsed) {
+                return std::unexpected(parsed.error());
+            }
+            ws.release_profile = std::move(*parsed);
+        }
+    }
 
     return std::optional<WorkspaceConfig>{std::move(ws)};
 }
@@ -1445,11 +2192,11 @@ void warn_unknown_keys(const argo::toml::Table& tbl, std::string_view section,
 collect_unknown_key_warnings(const argo::toml::Document& doc) {
     std::vector<std::string> warnings;
 
-    static constexpr std::array<std::string_view, 15> kTopLevelKeys = {
+    static constexpr std::array<std::string_view, 16> kTopLevelKeys = {
         "package",          "workspace", "profile",          "build",   "lints",
         "lib",              "features",  "dependencies",     "dev-dependencies",
         "build-dependencies", "bin",     "test",             "example", "bench",
-        "registries",
+        "registries",       "target",
     };
     warn_unknown_keys(doc.root, "", kTopLevelKeys, warnings);
 
@@ -1460,40 +2207,40 @@ collect_unknown_key_warnings(const argo::toml::Document& doc) {
         warn_unknown_keys(*tbl, "package", kPackageKeys, warnings);
     }
 
+    static constexpr std::array<std::string_view, 21> kBuildKeys = {
+        "flags",
+        "include_dirs",
+        "system_include_dirs",
+        "defines",
+        "private_defines",
+        "public_defines",
+        "links",
+        "link_libs",
+        "link_dirs",
+        "link_search",
+        "link_flags",
+        "rpath",
+        "pkg_config",
+        "pkg_config_paths",
+        "pkg_config_dirs",
+        "xrepo",
+        "sources",
+        "exclude",
+        "scanner",
+        "cas",
+        "cas_max_mb",
+    };
     if (const auto* tbl = doc.get_table("build")) {
-        static constexpr std::array<std::string_view, 21> kBuildKeys = {
-            "flags",
-            "include_dirs",
-            "system_include_dirs",
-            "defines",
-            "private_defines",
-            "public_defines",
-            "links",
-            "link_libs",
-            "link_dirs",
-            "link_search",
-            "link_flags",
-            "rpath",
-            "pkg_config",
-            "pkg_config_paths",
-            "pkg_config_dirs",
-            "xrepo",
-            "sources",
-            "exclude",
-            "scanner",
-            "cas",
-            "cas_max_mb",
-        };
         warn_unknown_keys(*tbl, "build", kBuildKeys, warnings);
     }
 
+    static constexpr std::array<std::string_view, 2> kProfileSubtables = {"dev", "release"};
     if (const auto* tbl = doc.get_table("profile")) {
-        static constexpr std::array<std::string_view, 2> kProfileSubtables = {"dev", "release"};
         warn_unknown_keys(*tbl, "profile", kProfileSubtables, warnings);
     }
 
-    static constexpr std::array<std::string_view, 5> kProfileKeys = {
-        "opt_level", "debug", "flags", "link_flags", "lto",
+    static constexpr std::array<std::string_view, 6> kProfileKeys = {
+        "opt_level", "debug", "flags", "link_flags", "lto", "crt",
     };
     if (const auto* tbl = doc.get_table("profile.dev")) {
         warn_unknown_keys(*tbl, "profile.dev", kProfileKeys, warnings);
@@ -1511,22 +2258,31 @@ collect_unknown_key_warnings(const argo::toml::Document& doc) {
     }
 
     if (const auto* tbl = doc.get_table("workspace")) {
-        static constexpr std::array<std::string_view, 6> kWorkspaceKeys = {
-            "members", "exclude", "default-members", "package", "dependencies", "lints",
+        static constexpr std::array<std::string_view, 7> kWorkspaceKeys = {
+            "members", "exclude", "default-members", "package", "dependencies", "lints", "profile",
         };
         warn_unknown_keys(*tbl, "workspace", kWorkspaceKeys, warnings);
     }
+    if (const auto* tbl = doc.get_table("workspace.profile")) {
+        warn_unknown_keys(*tbl, "workspace.profile", kProfileSubtables, warnings);
+    }
+    if (const auto* tbl = doc.get_table("workspace.profile.dev")) {
+        warn_unknown_keys(*tbl, "workspace.profile.dev", kProfileKeys, warnings);
+    }
+    if (const auto* tbl = doc.get_table("workspace.profile.release")) {
+        warn_unknown_keys(*tbl, "workspace.profile.release", kProfileKeys, warnings);
+    }
 
+    static constexpr std::array<std::string_view, 3> kLintsKeys = {
+        "workspace", "cxx", "clippy",
+    };
+    static constexpr std::array<std::string_view, 2> kLintsClippyKeys = {
+        "preset", "checks",
+    };
     if (const auto* tbl = doc.get_table("lints")) {
-        static constexpr std::array<std::string_view, 3> kLintsKeys = {
-            "workspace", "cxx", "clippy",
-        };
         warn_unknown_keys(*tbl, "lints", kLintsKeys, warnings);
     }
     if (const auto* tbl = doc.get_table("lints.clippy")) {
-        static constexpr std::array<std::string_view, 2> kLintsClippyKeys = {
-            "preset", "checks",
-        };
         warn_unknown_keys(*tbl, "lints.clippy", kLintsClippyKeys, warnings);
     }
     if (const auto* tbl = doc.get_table("workspace.lints")) {
@@ -1536,10 +2292,7 @@ collect_unknown_key_warnings(const argo::toml::Document& doc) {
         warn_unknown_keys(*tbl, "workspace.lints", kWorkspaceLintsKeys, warnings);
     }
     if (const auto* tbl = doc.get_table("workspace.lints.clippy")) {
-        static constexpr std::array<std::string_view, 2> kWorkspaceLintsClippyKeys = {
-            "preset", "checks",
-        };
-        warn_unknown_keys(*tbl, "workspace.lints.clippy", kWorkspaceLintsClippyKeys, warnings);
+        warn_unknown_keys(*tbl, "workspace.lints.clippy", kLintsClippyKeys, warnings);
     }
 
     if (const auto* tbl = doc.get_table("workspace.package")) {
@@ -1589,6 +2342,71 @@ collect_unknown_key_warnings(const argo::toml::Document& doc) {
             if (const auto* reg_tbl = val.as_table()) {
                 const std::string full_sec = std::format("registries.{}", reg_name);
                 warn_unknown_keys(*reg_tbl, full_sec, kRegistryKeys, warnings);
+            }
+        }
+    }
+
+    if (const auto target_it = doc.root.find("target"); target_it != doc.root.end()) {
+        if (const auto* target_tbl = target_it->second.as_table()) {
+            static constexpr std::array<std::string_view, 6> kTargetOverrideSections = {
+                "build", "profile", "dependencies", "dev-dependencies", "build-dependencies",
+                "lints",
+            };
+            for (const auto& [cfg_key, cfg_val] : *target_tbl) {
+                const auto* cfg_tbl = cfg_val.as_table();
+                if (cfg_tbl == nullptr) {
+                    continue;
+                }
+                const std::string prefix = std::format("target.{}", cfg_key);
+                warn_unknown_keys(*cfg_tbl, prefix, kTargetOverrideSections, warnings);
+
+                if (const auto it = cfg_tbl->find("build"); it != cfg_tbl->end()) {
+                    if (const auto* b_tbl = it->second.as_table()) {
+                        warn_unknown_keys(*b_tbl, prefix + ".build", kBuildKeys, warnings);
+                    }
+                }
+                if (const auto it = cfg_tbl->find("profile"); it != cfg_tbl->end()) {
+                    if (const auto* p_tbl = it->second.as_table()) {
+                        warn_unknown_keys(*p_tbl, prefix + ".profile", kProfileSubtables, warnings);
+                        if (const auto dit = p_tbl->find("dev"); dit != p_tbl->end()) {
+                            if (const auto* dt = dit->second.as_table()) {
+                                warn_unknown_keys(*dt, prefix + ".profile.dev", kProfileKeys,
+                                                  warnings);
+                            }
+                        }
+                        if (const auto rit = p_tbl->find("release"); rit != p_tbl->end()) {
+                            if (const auto* rt = rit->second.as_table()) {
+                                warn_unknown_keys(*rt, prefix + ".profile.release", kProfileKeys,
+                                                  warnings);
+                            }
+                        }
+                    }
+                }
+                if (const auto it = cfg_tbl->find("lints"); it != cfg_tbl->end()) {
+                    if (const auto* l_tbl = it->second.as_table()) {
+                        warn_unknown_keys(*l_tbl, prefix + ".lints", kLintsKeys, warnings);
+                        if (const auto cit = l_tbl->find("clippy"); cit != l_tbl->end()) {
+                            if (const auto* ct = cit->second.as_table()) {
+                                warn_unknown_keys(*ct, prefix + ".lints.clippy", kLintsClippyKeys,
+                                                  warnings);
+                            }
+                        }
+                    }
+                }
+                for (const std::string_view dep_sec :
+                     {"dependencies", "dev-dependencies", "build-dependencies"}) {
+                    if (const auto it = cfg_tbl->find(dep_sec); it != cfg_tbl->end()) {
+                        if (const auto* d_tbl = it->second.as_table()) {
+                            for (const auto& [dep_name, dep_val] : *d_tbl) {
+                                if (const auto* dep_tbl = dep_val.as_table()) {
+                                    warn_unknown_keys(
+                                        *dep_tbl, std::format("{}.{}.{}", prefix, dep_sec, dep_name),
+                                        kDepKeys, warnings);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1686,6 +2504,10 @@ std::expected<Manifest, std::string> parse_manifest(std::string_view toml_text) 
     if (!registries) {
         return std::unexpected(registries.error());
     }
+    auto target_overrides = parse_target_overrides_section(*doc);
+    if (!target_overrides) {
+        return std::unexpected(target_overrides.error());
+    }
 
     manifest.dev_profile = std::move(*dev_profile);
     manifest.release_profile = std::move(*release_profile);
@@ -1694,9 +2516,15 @@ std::expected<Manifest, std::string> parse_manifest(std::string_view toml_text) 
     if (manifest.workspace.has_value()) {
         if (manifest.has_dev_profile) {
             manifest.workspace->dev_profile = manifest.dev_profile;
+        } else if (manifest.workspace->dev_profile.has_value()) {
+            manifest.dev_profile = *manifest.workspace->dev_profile;
+            manifest.has_dev_profile = true;
         }
         if (manifest.has_release_profile) {
             manifest.workspace->release_profile = manifest.release_profile;
+        } else if (manifest.workspace->release_profile.has_value()) {
+            manifest.release_profile = *manifest.workspace->release_profile;
+            manifest.has_release_profile = true;
         }
     }
     manifest.build = std::move(*build_cfg);
@@ -1713,6 +2541,7 @@ std::expected<Manifest, std::string> parse_manifest(std::string_view toml_text) 
     manifest.examples = std::move(*examples);
     manifest.benches = std::move(*benches);
     manifest.registries = std::move(*registries);
+    manifest.target_overrides = std::move(*target_overrides);
     manifest.warnings = collect_unknown_key_warnings(*doc);
     return manifest;
 }
@@ -1770,6 +2599,17 @@ resolve_workspace_inheritance(Manifest& member, const WorkspaceConfig& ws,
     }
     if (auto r = resolve_dep_list(member.build_dependencies, ws, ws_root); !r) {
         return std::unexpected(r.error());
+    }
+    for (auto& ov : member.target_overrides) {
+        if (auto r = resolve_dep_list(ov.dependencies, ws, ws_root); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = resolve_dep_list(ov.dev_dependencies, ws, ws_root); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = resolve_dep_list(ov.build_dependencies, ws, ws_root); !r) {
+            return std::unexpected(r.error());
+        }
     }
 
     if (member.lints.workspace) {
@@ -1891,7 +2731,167 @@ Manifest synthesize_bare_manifest(const Dependency& dep, const std::filesystem::
     return m;
 }
 
+TargetContext host_target_context(std::string_view compiler) {
+    TargetContext ctx;
+#if defined(_WIN32)
+    ctx.os = "windows";
+#elif defined(__APPLE__)
+    ctx.os = "macos";
+#elif defined(__linux__)
+    ctx.os = "linux";
+#else
+    ctx.os = "unknown";
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)
+    ctx.arch = "x86_64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    ctx.arch = "aarch64";
+#elif defined(__i386__) || defined(_M_IX86)
+    ctx.arch = "x86";
+#else
+    ctx.arch = "unknown";
+#endif
+
+    ctx.compiler = std::string(compiler);
+    return ctx;
+}
+
+std::expected<void, std::string> validate_cfg_expr(std::string_view cfg_expr) {
+    CfgParser parser(cfg_expr, nullptr);
+    auto res = parser.parse_and_eval();
+    if (!res) {
+        return std::unexpected(std::move(res.error()));
+    }
+    return {};
+}
+
+std::expected<bool, std::string> evaluate_cfg(std::string_view cfg_expr,
+                                              const TargetContext& ctx) {
+    CfgParser parser(cfg_expr, &ctx);
+    return parser.parse_and_eval();
+}
+
+void resolve_target_overrides(Manifest& manifest, const TargetContext& ctx) {
+    auto append_vec = [](std::vector<std::string>& dst, const std::vector<std::string>& src) {
+        dst.insert(dst.end(), src.begin(), src.end());
+    };
+    auto apply_profile_ov = [&append_vec](ProfileConfig& dst, const TargetProfileOverride& ov) {
+        if (ov.opt_level.has_value()) {
+            dst.opt_level = *ov.opt_level;
+        }
+        if (ov.debug.has_value()) {
+            dst.debug = *ov.debug;
+        }
+        append_vec(dst.flags, ov.flags);
+        append_vec(dst.link_flags, ov.link_flags);
+        if (ov.lto.has_value()) {
+            dst.lto = *ov.lto;
+        }
+        if (ov.crt.has_value()) {
+            dst.crt = *ov.crt;
+        }
+    };
+    auto merge_deps = [](std::vector<Dependency>& dst, const std::vector<Dependency>& src) {
+        for (const auto& dep : src) {
+            const auto it = std::ranges::find_if(
+                dst, [&dep](const Dependency& existing) { return existing.name == dep.name; });
+            if (it != dst.end()) {
+                *it = dep;
+            } else {
+                dst.push_back(dep);
+            }
+        }
+    };
+
+    for (const auto& ov : manifest.target_overrides) {
+        const auto matched = evaluate_cfg(ov.cfg_expr, ctx);
+        if (!matched || !*matched) {
+            continue;
+        }
+
+        if (ov.build.has_value()) {
+            const auto& b = *ov.build;
+            append_vec(manifest.build.flags, b.flags);
+            append_vec(manifest.build.include_dirs, b.include_dirs);
+            append_vec(manifest.build.system_include_dirs, b.system_include_dirs);
+            append_vec(manifest.build.defines, b.defines);
+            append_vec(manifest.build.private_defines, b.private_defines);
+            append_vec(manifest.build.public_defines, b.public_defines);
+            append_vec(manifest.build.links, b.links);
+            append_vec(manifest.build.link_dirs, b.link_dirs);
+            append_vec(manifest.build.link_flags, b.link_flags);
+            append_vec(manifest.build.sources, b.sources);
+            append_vec(manifest.build.exclude, b.exclude);
+            append_vec(manifest.build.pkg_config, b.pkg_config);
+            append_vec(manifest.build.pkg_config_paths, b.pkg_config_paths);
+            append_vec(manifest.build.xrepo, b.xrepo);
+            if (b.scanner.has_value()) {
+                manifest.build.scanner = *b.scanner;
+            }
+            if (b.rpath.has_value()) {
+                manifest.build.rpath = *b.rpath;
+            }
+            if (b.cas.has_value()) {
+                manifest.build.cas = *b.cas;
+            }
+            if (b.cas_max_mb.has_value()) {
+                manifest.build.cas_max_mb = *b.cas_max_mb;
+            }
+        }
+
+        if (ov.dev_profile.has_value()) {
+            apply_profile_ov(manifest.dev_profile, *ov.dev_profile);
+            manifest.has_dev_profile = true;
+            if (manifest.workspace.has_value()) {
+                manifest.workspace->dev_profile = manifest.dev_profile;
+            }
+        }
+        if (ov.release_profile.has_value()) {
+            apply_profile_ov(manifest.release_profile, *ov.release_profile);
+            manifest.has_release_profile = true;
+            if (manifest.workspace.has_value()) {
+                manifest.workspace->release_profile = manifest.release_profile;
+            }
+        }
+
+        merge_deps(manifest.dependencies, ov.dependencies);
+        merge_deps(manifest.dev_dependencies, ov.dev_dependencies);
+        merge_deps(manifest.build_dependencies, ov.build_dependencies);
+
+        if (ov.lints.has_value()) {
+            if (ov.lints->workspace) {
+                manifest.lints.workspace = true;
+            }
+            for (const auto& [k, v] : ov.lints->cxx) {
+                manifest.lints.cxx.insert_or_assign(k, v);
+            }
+            if (!ov.lints->clippy_preset.empty()) {
+                manifest.lints.clippy_preset = ov.lints->clippy_preset;
+            }
+            for (const auto& chk : ov.lints->clippy_checks) {
+                if (std::ranges::find(manifest.lints.clippy_checks, chk) ==
+                    manifest.lints.clippy_checks.end()) {
+                    manifest.lints.clippy_checks.push_back(chk);
+                }
+            }
+        }
+    }
+
+    manifest.target_overrides.clear();
+}
+
+Manifest apply_target_overrides(const Manifest& manifest, const TargetContext& ctx) {
+    Manifest copy = manifest;
+    resolve_target_overrides(copy, ctx);
+    return copy;
+}
+
 std::vector<std::string> lints_to_cxx_flags(const LintsConfig& lints) {
+    return lints_to_cxx_flags(lints, LintBackend::GnuClang);
+}
+
+std::vector<std::string> lints_to_cxx_flags(const LintsConfig& lints, LintBackend backend) {
     std::vector<std::string> flags;
     if (lints.cxx.empty()) {
         return flags;
@@ -1908,48 +2908,152 @@ std::vector<std::string> lints_to_cxx_flags(const LintsConfig& lints) {
         return name == "all" || name == "extra" || name == "pedantic";
     };
 
-    // 1. Emit warning-group flags first (`-Wall`, `-Wextra`, `-Wpedantic`, plus `-Werror` if
-    //    any group is `"deny"`) so specific `-Wno-<name>` overrides emitted later take precedence.
-    bool emit_werror = false;
+    if (backend == LintBackend::GnuClang) {
+        // 1. Emit warning-group flags first (`-Wall`, `-Wextra`, `-Wpedantic`, plus `-Werror` if
+        //    any group is `"deny"`) so specific `-Wno-<name>` overrides emitted later take
+        //    precedence.
+        bool emit_werror = false;
+        for (const std::string_view group : kWarningGroups) {
+            const auto it = lints.cxx.find(group);
+            if (it == lints.cxx.end()) {
+                continue;
+            }
+            const std::string_view level = it->second;
+            if (level == "allow") {
+                push_unique("-Wno-" + std::string(group));
+            } else if (level == "warn") {
+                push_unique("-W" + std::string(group));
+            } else if (level == "deny") {
+                push_unique("-W" + std::string(group));
+                emit_werror = true;
+            }
+        }
+        if (emit_werror) {
+            push_unique("-Werror");
+        }
+
+        // 2. Emit specific `"warn"` and `"deny"` flags (skipping MSVC-only numeric codes).
+        for (const auto& [name, level] : lints.cxx) {
+            std::string_view msvc_digits;
+            if (is_warning_group(name) || is_msvc_warning_code(name, msvc_digits)) {
+                continue;
+            }
+            if (level == "warn") {
+                push_unique("-W" + name);
+            } else if (level == "deny") {
+                push_unique("-Werror=" + name);
+            }
+        }
+
+        // 3. Emit specific `"allow"` (`-Wno-<name>`) flags last so they override group enables.
+        for (const auto& [name, level] : lints.cxx) {
+            std::string_view msvc_digits;
+            if (is_warning_group(name) || is_msvc_warning_code(name, msvc_digits)) {
+                continue;
+            }
+            if (level == "allow") {
+                push_unique("-Wno-" + name);
+            }
+        }
+
+        return flags;
+    }
+
+    // LintBackend::Msvc
+    auto emit_msvc_code = [&push_unique](std::string_view code, std::string_view level) {
+        if (level == "allow") {
+            push_unique("/wd" + std::string(code));
+        } else if (level == "warn") {
+            push_unique("/w1" + std::string(code));
+        } else if (level == "deny") {
+            push_unique("/we" + std::string(code));
+        }
+    };
+
+    auto emit_msvc_named_or_code = [&emit_msvc_code](std::string_view name,
+                                                     std::string_view level) {
+        std::string_view digits;
+        if (is_msvc_warning_code(name, digits)) {
+            emit_msvc_code(digits, level);
+            return;
+        }
+        if (name == "shadow") {
+            for (const std::string_view code : {"4456", "4457", "4458", "4459"}) {
+                emit_msvc_code(code, level);
+            }
+        } else if (name == "conversion") {
+            for (const std::string_view code : {"4242", "4244"}) {
+                emit_msvc_code(code, level);
+            }
+        } else if (name == "sign-conversion") {
+            emit_msvc_code("4365", level);
+        } else if (name == "return-type") {
+            emit_msvc_code("4715", level);
+        } else if (name == "unused") {
+            for (const std::string_view code : {"4100", "4189"}) {
+                emit_msvc_code(code, level);
+            }
+        } else if (name == "unused-parameter") {
+            emit_msvc_code("4100", level);
+        } else if (name == "unused-variable") {
+            for (const std::string_view code : {"4101", "4189"}) {
+                emit_msvc_code(code, level);
+            }
+        }
+        // Unknown GNU/Clang-only lint names are safely ignored on MSVC.
+    };
+
+    // 1. Warning groups first (`/W4`, `/permissive-`, `/WX`).
+    bool emit_wx = false;
     for (const std::string_view group : kWarningGroups) {
         const auto it = lints.cxx.find(group);
         if (it == lints.cxx.end()) {
             continue;
         }
         const std::string_view level = it->second;
-        if (level == "allow") {
-            push_unique("-Wno-" + std::string(group));
-        } else if (level == "warn") {
-            push_unique("-W" + std::string(group));
-        } else if (level == "deny") {
-            push_unique("-W" + std::string(group));
-            emit_werror = true;
+        if (group == "all") {
+            if (level == "allow") {
+                push_unique("/W0");
+            } else if (level == "warn") {
+                push_unique("/W4");
+            } else if (level == "deny") {
+                push_unique("/W4");
+                emit_wx = true;
+            }
+        } else if (group == "extra") {
+            if (level == "warn") {
+                push_unique("/W4");
+            } else if (level == "deny") {
+                push_unique("/W4");
+                emit_wx = true;
+            }
+        } else if (group == "pedantic") {
+            if (level == "warn") {
+                push_unique("/permissive-");
+            } else if (level == "deny") {
+                push_unique("/permissive-");
+                emit_wx = true;
+            }
         }
     }
-    if (emit_werror) {
-        push_unique("-Werror");
+    if (emit_wx) {
+        push_unique("/WX");
     }
 
-    // 2. Emit specific `"warn"` and `"deny"` flags.
+    // 2. Specific warn/deny rules.
     for (const auto& [name, level] : lints.cxx) {
-        if (is_warning_group(name)) {
+        if (is_warning_group(name) || level == "allow") {
             continue;
         }
-        if (level == "warn") {
-            push_unique("-W" + name);
-        } else if (level == "deny") {
-            push_unique("-Werror=" + name);
-        }
+        emit_msvc_named_or_code(name, level);
     }
 
-    // 3. Emit specific `"allow"` (`-Wno-<name>`) flags last so they override group enables.
+    // 3. Specific allow rules (`/wdXXXX`) emitted last so they override `/W4` / `/WX`.
     for (const auto& [name, level] : lints.cxx) {
-        if (is_warning_group(name)) {
+        if (is_warning_group(name) || level != "allow") {
             continue;
         }
-        if (level == "allow") {
-            push_unique("-Wno-" + name);
-        }
+        emit_msvc_named_or_code(name, level);
     }
 
     return flags;

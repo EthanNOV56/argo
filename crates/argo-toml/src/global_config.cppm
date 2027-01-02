@@ -30,6 +30,7 @@ struct EnvSnapshot {
     std::optional<std::string> home = std::nullopt;
     std::optional<std::string> argo_cas = std::nullopt;
     std::optional<std::string> argo_cas_max_mb = std::nullopt;
+    std::optional<std::string> userprofile = std::nullopt;
 };
 
 // Parses `ARGO_CAS` boolean string ("1"/"true"/"on" -> true, "0"/"false"/"off" -> false).
@@ -92,7 +93,14 @@ namespace argo::config {
 namespace {
 
 [[nodiscard]] std::optional<std::string> read_env_var(const char* name) {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
     const char* val = std::getenv(name);
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
     if (val == nullptr || val[0] == '\0') {
         return std::nullopt;
     }
@@ -100,7 +108,7 @@ namespace {
 }
 
 [[nodiscard]] bool is_valid_toolchain(std::string_view tc) noexcept {
-    return tc == "clang" || tc == "gcc";
+    return tc == "clang" || tc == "gcc" || tc == "msvc" || tc == "clang-cl";
 }
 
 [[nodiscard]] bool is_valid_registry_index(std::string_view idx) noexcept {
@@ -248,7 +256,9 @@ std::expected<GlobalConfig, std::string> parse_global_config(std::string_view to
         if (build_tbl->contains("toolchain")) {
             const auto tc = doc->get_string("build", "toolchain");
             if (!tc || !is_valid_toolchain(*tc)) {
-                return std::unexpected("invalid 'build.toolchain' (expected \"clang\" or \"gcc\")");
+                return std::unexpected(
+                    "invalid 'build.toolchain' (expected \"clang\", \"gcc\", \"msvc\", or "
+                    "\"clang-cl\")");
             }
             cfg.toolchain = std::string(*tc);
         }
@@ -327,11 +337,15 @@ load_global_config(const std::filesystem::path& workspace_dir,
         env.home = read_env_var("HOME");
         env.argo_cas = read_env_var("ARGO_CAS");
         env.argo_cas_max_mb = read_env_var("ARGO_CAS_MAX_MB");
+#ifdef _WIN32
+        env.userprofile = read_env_var("USERPROFILE");
+#endif
     }
 
     GlobalConfig cfg;
 
-    // 1. Global user config (`$ARGO_HOME/config.toml` or `$HOME/.argo/config.toml`).
+    // 1. Global user config (`$ARGO_HOME/config.toml`, `$HOME/.argo/config.toml`, or
+    //    `%USERPROFILE%\.argo\config.toml` fallback on Windows when `HOME` is unset).
     std::filesystem::path user_cfg_path;
     if (home_override.has_value() && !home_override->empty()) {
         const auto direct = *home_override / "config.toml";
@@ -345,6 +359,8 @@ load_global_config(const std::filesystem::path& workspace_dir,
         user_cfg_path = std::filesystem::path(*env.argo_home) / "config.toml";
     } else if (env.home.has_value() && !env.home->empty()) {
         user_cfg_path = std::filesystem::path(*env.home) / ".argo" / "config.toml";
+    } else if (env.userprofile.has_value() && !env.userprofile->empty()) {
+        user_cfg_path = std::filesystem::path(*env.userprofile) / ".argo" / "config.toml";
     }
 
     if (!user_cfg_path.empty()) {
@@ -366,7 +382,8 @@ load_global_config(const std::filesystem::path& workspace_dir,
     if (env.argo_toolchain.has_value() && !env.argo_toolchain->empty()) {
         if (!is_valid_toolchain(*env.argo_toolchain)) {
             return std::unexpected(
-                std::format("invalid ARGO_TOOLCHAIN '{}' (expected \"clang\" or \"gcc\")",
+                std::format("invalid ARGO_TOOLCHAIN '{}' (expected \"clang\", \"gcc\", \"msvc\", "
+                            "or \"clang-cl\")",
                             *env.argo_toolchain));
         }
         cfg.toolchain = *env.argo_toolchain;

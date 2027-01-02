@@ -91,7 +91,7 @@ fetch_sparse_config(std::string_view sparse_url, const std::filesystem::path& ca
 // Fetches sharded JSON Lines package records from a sparse registry.
 // - `sparse+file://`: reads `<dir>/<sharded_path>` directly (zero git/curl).
 // - `sparse+http(s)://`: sends conditional `If-None-Match` / `If-Modified-Since`
-//   via `curl -sS -L -D <hdr_tmp> -o <body_tmp> -w ""` (explicit argv, zero shell),
+//   via `curl -sS -L -D <hdr_tmp> -o <body_tmp>` (explicit argv, zero shell),
 //   reuses cache on `304 Not Modified`, updates cache atomically on `200 OK`,
 //   returns empty vector on `404`/`410`, and reads cache-only when `offline`.
 [[nodiscard]] std::expected<std::vector<argo::registry::RegistryVersionRecord>, std::string>
@@ -354,11 +354,23 @@ parse_registry_config_json(std::string_view raw, std::string_view origin) {
 }
 
 [[nodiscard]] std::filesystem::path file_url_to_dir(std::string_view base_url) {
-    std::string_view p = base_url;
-    if (p.starts_with("file://")) {
-        p.remove_prefix(7);
+    return argo::registry::file_url_to_path(base_url);
+}
+
+void rename_with_retry(const std::filesystem::path& from, const std::filesystem::path& to,
+                       std::error_code& ec) noexcept {
+    std::filesystem::rename(from, to, ec);
+#ifdef _WIN32
+    constexpr std::array<int, 5> kBackoffMs = {20, 40, 80, 160, 320};
+    for (const int delay_ms : kBackoffMs) {
+        if (!ec) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        ec.clear();
+        std::filesystem::rename(from, to, ec);
     }
-    return std::filesystem::path(p);
+#endif
 }
 
 } // namespace
@@ -695,8 +707,6 @@ fetch_sparse_package_records(std::string_view sparse_url, std::string_view pkg_n
         hdr_tmp.string(),
         "-o",
         body_tmp.string(),
-        "-w",
-        "",
         "-H",
         "Accept: text/plain",
         "-H",
@@ -867,16 +877,13 @@ std::expected<std::filesystem::path, std::string> fetch_sparse_package(
                                                dl_url, res->exit_code, detail));
         }
     } else {
-        std::string local_src = dl_url;
-        if (local_src.starts_with("file://")) {
-            local_src.erase(0, 7);
-        }
+        const std::filesystem::path local_src = argo::registry::file_url_to_path(dl_url);
         std::error_code cp_ec;
         std::filesystem::copy_file(local_src, tmp_dl,
                                    std::filesystem::copy_options::overwrite_existing, cp_ec);
         if (cp_ec) {
-            return std::unexpected(
-                std::format("failed to copy package tarball '{}': {}", local_src, cp_ec.message()));
+            return std::unexpected(std::format("failed to copy package tarball '{}': {}",
+                                               local_src.string(), cp_ec.message()));
         }
     }
 
@@ -891,7 +898,7 @@ std::expected<std::filesystem::path, std::string> fetch_sparse_package(
     }
 
     std::error_code ren_ec;
-    std::filesystem::rename(tmp_dl, tarball_cache, ren_ec);
+    rename_with_retry(tmp_dl, tarball_cache, ren_ec);
     if (ren_ec) {
         return std::unexpected(std::format("failed to commit tarball '{}': {}",
                                            tarball_cache.string(), ren_ec.message()));

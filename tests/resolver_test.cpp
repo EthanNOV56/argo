@@ -1051,6 +1051,55 @@ void test_registry_prerelease_gating_end_to_end(argo::test::Context& ctx) {
     }
 }
 
+void test_target_cfg_manifest_resolution_compat(argo::test::Context& ctx) {
+    const auto tmp = argo::test::TempDir::create("res-target-cfg");
+    ctx.expect(tmp.has_value(), "created temp dir");
+    if (!tmp) {
+        return;
+    }
+
+    PosixProcessRunner runner;
+    write_pkg(tmp->path() / "common-dep", "[package]\nname = \"common-dep\"\nversion = \"0.1.0\"\n");
+    write_pkg(tmp->path() / "win-dep", "[package]\nname = \"win-dep\"\nversion = \"0.1.0\"\n");
+    write_pkg(tmp->path() / "unix-dep", "[package]\nname = \"unix-dep\"\nversion = \"0.1.0\"\n");
+
+    const auto app_dir = tmp->path() / "xplat-app";
+    write_pkg(app_dir,
+              "[package]\nname = \"xplat-app\"\nversion = \"0.1.0\"\n\n"
+              "[dependencies]\n"
+              "common-dep = { path = \"../common-dep\" }\n\n"
+              "[target.'cfg(windows)'.dependencies]\n"
+              "win-dep = { path = \"../win-dep\" }\n\n"
+              "[target.'cfg(unix)'.dependencies]\n"
+              "unix-dep = { path = \"../unix-dep\" }\n\n"
+              "[target.'cfg(all(unix, clang))'.profile.dev]\n"
+              "flags = [\"-fsanitize=address\"]\n");
+
+    // 1. Resolver parses manifests containing [target.'cfg(...)'.*] sections cleanly
+    ResolveOptions opts;
+    opts.write_lockfile = false;
+    opts.cache_root = tmp->path() / "cache";
+    const auto res = resolve_project_dependencies(app_dir, opts, runner);
+    ctx.expect(res.has_value(), "resolver loads manifest with [target.'cfg(...)'.*] sections");
+    if (res) {
+        const auto app_idx = index_of_pkg(*res, "xplat-app");
+        ctx.expect(app_idx < res->packages.size(), "xplat-app in resolved graph");
+        if (app_idx < res->packages.size()) {
+            const auto& raw_manifest = res->packages[app_idx].manifest;
+            ctx.expect_eq(raw_manifest.target_overrides.size(), std::size_t{3},
+                          "resolver retains all 3 target_overrides on loaded manifest");
+            const auto win_manifest = argo::manifest::apply_target_overrides(
+                raw_manifest, argo::manifest::TargetContext{"windows", "x86_64", "msvc"});
+            ctx.expect_eq(win_manifest.dependencies.size(), std::size_t{2},
+                          "active-target Windows manifest selects common-dep + win-dep");
+            const auto lin_manifest = argo::manifest::apply_target_overrides(
+                raw_manifest, argo::manifest::TargetContext{"linux", "x86_64", "clang"});
+            ctx.expect_eq(lin_manifest.dependencies.size(), std::size_t{2},
+                          "active-target Linux manifest selects common-dep + unix-dep");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1060,5 +1109,6 @@ int main() {
     test_sparse_file_registry_lockfile_and_update(ctx);
     test_features_activation_and_optional_dep_gating(ctx);
     test_registry_prerelease_gating_end_to_end(ctx);
+    test_target_cfg_manifest_resolution_compat(ctx);
     return ctx.summary();
 }
