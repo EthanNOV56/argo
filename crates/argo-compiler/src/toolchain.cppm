@@ -3,11 +3,15 @@ export module argo.toolchain;
 import std;
 import argo.fs;
 import argo.process;
+import argo.process.native;
+import argo.toolchain.vs_env;
 
 // ---------------------------------------------------------------------------
 // Public API (exported from `argo.toolchain`)
-// Compiler toolchain abstraction. Supports Clang 21 + libc++ (`ClangToolchain`)
-// and GCC 15+ + libstdc++ (`GccToolchain` in `argo.toolchain.gcc`).
+// Compiler toolchain abstraction. Supports Clang + libc++/MSVC STL (`ClangToolchain`),
+// GCC 15+ + libstdc++ (`GccToolchain` in `argo.toolchain.gcc`), native MSVC
+// (`MsvcToolchain` in `argo.toolchain.msvc`), and Clang-cl (`ClangClToolchain`
+// in `argo.toolchain.clang_cl`).
 // ---------------------------------------------------------------------------
 
 export namespace argo::toolchain {
@@ -17,25 +21,31 @@ enum class BuildProfile {
     Release,
 };
 
+enum class DepfileFormat {
+    Makefile,
+    MsvcJson,
+};
+
 struct CompileOptions {
     BuildProfile profile = BuildProfile::Debug;
-    int opt_level = 0; // Emits -O0 .. -O3
-    bool debug = true; // Emits -g when true
+    int opt_level = 0; // Emits -O0 .. -O3 (or /Od, /O1, /O2 on MSVC)
+    bool debug = true; // Emits -g (or /Z7 on MSVC) when true
     std::vector<std::string> flags = {};
     std::vector<std::string> include_dirs = {};
     std::vector<std::string> defines = {};
     std::vector<std::string> links = {};
-    std::vector<std::string> link_dirs = {}; // Emits -L<dir> at link time
+    std::vector<std::string> link_dirs = {}; // Emits -L<dir> (or /LIBPATH:<dir>) at link time
     std::string target_triple = {};          // Cross/explicit target triple
     std::string wrapper = {};                // Opt-in compile wrapper (e.g. "sccache")
-    bool pic = false;                        // Emits -fPIC for cdylib/shared libraries
+    bool pic = false;                        // Emits -fPIC for cdylib/shared libraries on POSIX
     std::string lto = {};                    // "" | "off" | "thin" | "fat"
     bool pgo_generate = false;               // Emits PGO instrumentation flags
     std::filesystem::path pgo_use = {};      // Emits PGO profile-use flag when non-empty
-    std::filesystem::path depfile = {};       // Optional -MMD -MF <depfile> output path
+    std::filesystem::path depfile = {};       // Optional depfile output path
     std::vector<std::string> link_flags = {}; // Raw linker flags emitted at link time only
-    std::vector<std::string> system_include_dirs = {}; // Emits -isystem <dir>
-    std::string cxx_standard = "c++23";                // Emits -std=<cxx_standard> for C++ TUs
+    std::vector<std::string> system_include_dirs = {}; // Emits -isystem / /external:I <dir>
+    std::string cxx_standard = "c++23";                // C++ standard (c++11..c++26)
+    std::string crt = {};                              // "" | "dynamic" | "static" (Windows CRT)
 
     [[nodiscard]] static CompileOptions for_profile(BuildProfile profile);
 };
@@ -140,9 +150,16 @@ struct ClangConfig {
     // Optional fast linker passed via `-fuse-ld=<linker>` (e.g. "mold", "lld", or absolute path).
     std::string linker;
     // When true, `std.pcm`/`std.o` are stored in the shared global cache directory
-    // (`$ARGO_CACHE_DIR`, `$XDG_CACHE_HOME/argo`, or `$HOME/.cache/argo`) with
-    // automatic fallback to project-local `target/<profile>/std`.
+    // (`$ARGO_CACHE_DIR`, `%LOCALAPPDATA%\argo\cache`, `$XDG_CACHE_HOME/argo`, or
+    // `$HOME/.cache/argo`) with automatic fallback to project-local `target/<profile>/std`.
     bool use_global_std_cache = false;
+    // True when targeting the Windows MSVC ABI with MSVC STL `std.ixx`.
+    bool msvc_abi = false;
+    // Isolated environment overrides (INCLUDE, LIB, PATH, etc.) when VS env was
+    // discovered outside an active Developer Shell.
+    std::map<std::string, std::string> env_overrides = {};
+    // Static archiver executable for Windows MSVC ABI (`llvm-lib`, `lib`, or `llvm-ar`).
+    std::string archiver = {};
 };
 
 // Locates `std.cppm` for libc++ and auto-detects the fastest available linker
@@ -177,16 +194,51 @@ merge_pgo_profiles(const std::filesystem::path& raw_prof_dir,
     return hash;
 }
 
-// Shared internal helpers reused by concrete toolchain backends (Clang & GCC).
+// Shared internal helpers reused by concrete toolchain backends (Clang, GCC, MSVC, Clang-cl).
 namespace detail {
+
+enum class EffectiveCrt {
+    DynamicDebug,
+    DynamicRelease,
+    StaticDebug,
+    StaticRelease,
+};
+
+enum class ResponseFileSyntax {
+    Windows, // Space-separated Windows/MSVC quoting (cl, link, lib, clang-cl, lld-link, llvm-lib)
+    Gnu,     // GNU-style backslash-escaped quoting (clang++, g++, ar)
+};
+
+inline constexpr std::size_t kDefaultRspThreshold = 8192;
+
+// Resolves effective Windows CRT mode from `opts.profile` and `opts.crt`.
+[[nodiscard]] EffectiveCrt resolve_effective_crt(const CompileOptions& opts) noexcept;
+
+// Returns `/MDd`, `/MD`, `/MTd`, or `/MT` for MSVC & clang-cl.
+[[nodiscard]] std::string_view msvc_crt_flag(const CompileOptions& opts) noexcept;
+
+// Returns `-fms-runtime-lib={dll_dbg,dll,static_dbg,static}` for Windows GNU-driver Clang.
+[[nodiscard]] std::string_view clang_ms_runtime_flag(const CompileOptions& opts) noexcept;
+
+// Returns compact fingerprint token `"MDd"`, `"MD"`, `"MTd"`, or `"MT"`.
+[[nodiscard]] std::string_view crt_fingerprint_token(const CompileOptions& opts) noexcept;
+
+// Returns true if `flags` already specifies an explicit `/MD*` or `/MT*` CRT switch.
+[[nodiscard]] bool has_explicit_msvc_crt_flag(std::span<const std::string> flags) noexcept;
+
+// Returns true if `flags` already specifies `-fms-runtime-lib=*`.
+[[nodiscard]] bool has_explicit_clang_ms_runtime_flag(std::span<const std::string> flags) noexcept;
 
 // Returns true for compiler flags that affect Clang PCM / GCC GCM module
 // configuration compatibility (floating-point/math, language/ABI dialect,
 // target CPU/ISA, sanitizer, and stdlib hardening flags).
 [[nodiscard]] bool is_pcm_compat_flag(std::string_view flag) noexcept;
 
+// Returns true for MSVC/clang-cl flags that affect `.ifc`/`.pcm` BMI binary compatibility.
+[[nodiscard]] bool is_msvc_bmi_compat_flag(std::string_view flag) noexcept;
+
 // Returns true for PCM-compatibility flags that are also codegen-safe when
-// compiling an already-precompiled `.pcm` to `.o` (omits preprocessor `-D*`).
+// compiling an already-precompiled `.pcm` to `.o`/`.obj` (omits preprocessor `-D*`).
 [[nodiscard]] bool is_pcm_codegen_flag(std::string_view flag) noexcept;
 
 // Alias for `is_pcm_compat_flag` retained for ABI/sanitizer flag callers.
@@ -198,23 +250,97 @@ namespace detail {
 // Generates a thread-safe unique sibling temp path for atomic commits.
 [[nodiscard]] std::filesystem::path make_unique_tmp_path(const std::filesystem::path& target);
 
+// Estimates quoted Windows command-line length for `@rsp` spill decisions.
+[[nodiscard]] std::size_t
+estimate_command_line_length(std::span<const std::string> args) noexcept;
+
+// Formats `args` as UTF-8 response-file content using `syntax`.
+[[nodiscard]] std::string format_response_file(std::span<const std::string> args,
+                                               ResponseFileSyntax syntax);
+
+// Move-only RAII guard that deletes a spilled `.rsp` file on destruction.
+class ScopedResponseFile {
+  public:
+    ScopedResponseFile() noexcept = default;
+    explicit ScopedResponseFile(std::filesystem::path path) noexcept : path_(std::move(path)) {}
+    ScopedResponseFile(const ScopedResponseFile&) = delete;
+    ScopedResponseFile& operator=(const ScopedResponseFile&) = delete;
+    ScopedResponseFile(ScopedResponseFile&& other) noexcept
+        : path_(std::exchange(other.path_, {})) {}
+    ScopedResponseFile& operator=(ScopedResponseFile&& other) noexcept {
+        if (this != &other) {
+            cleanup();
+            path_ = std::exchange(other.path_, {});
+        }
+        return *this;
+    }
+    ~ScopedResponseFile() {
+        cleanup();
+    }
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept {
+        return path_;
+    }
+
+    [[nodiscard]] bool active() const noexcept {
+        return !path_.empty();
+    }
+
+  private:
+    void cleanup() noexcept {
+        if (!path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path_, ec);
+            path_.clear();
+        }
+    }
+
+    std::filesystem::path path_;
+};
+
+// When `estimate_command_line_length(args) > threshold`, spills `args[preserve_prefix..]`
+// to a unique UTF-8 `.rsp` file and returns `{args[0..preserve_prefix), "@" + rsp}` paired
+// with an RAII cleanup guard. Otherwise returns `args` untouched with an inactive guard.
+[[nodiscard]] std::expected<std::pair<std::vector<std::string>, ScopedResponseFile>, std::string>
+maybe_spill_to_response_file(std::vector<std::string> args, ResponseFileSyntax syntax,
+                             std::size_t threshold = kDefaultRspThreshold,
+                             std::size_t preserve_prefix = 1,
+                             const std::filesystem::path& rsp_dir_hint = {});
+
 // Runs `args` via `runner`, prints captured diagnostics atomically, and checks exit code == 0.
 [[nodiscard]] std::expected<void, std::string> run_checked(argo::process::ProcessRunner& runner,
                                                            std::vector<std::string> args,
                                                            std::string_view step_name);
 
+// Extended `run_checked` supporting isolated `env_overrides` and automatic UTF-8 `@rsp`
+// spilling when command-line length exceeds `kDefaultRspThreshold`.
+[[nodiscard]] std::expected<void, std::string>
+run_checked(argo::process::ProcessRunner& runner, std::vector<std::string> args,
+            std::string_view step_name, const std::map<std::string, std::string>& env_overrides,
+            bool allow_rsp_spill = false,
+            ResponseFileSyntax rsp_syntax = ResponseFileSyntax::Windows,
+            std::size_t preserve_prefix = 1);
+
 // Prepends `opts.wrapper` as `argv[0]` when configured (compile invocations only).
 void prepend_wrapper(std::vector<std::string>& args, const CompileOptions& opts);
 
 // Appends `-L<dir>` for `opts.link_dirs`, raw `opts.link_flags`, and formatted
-// library specs for `opts.links` (link invocations only).
-void append_link_dirs_and_libs(std::vector<std::string>& args, const CompileOptions& opts);
+// library specs for `opts.links` (GNU/Clang driver link invocations).
+void append_link_dirs_and_libs(std::vector<std::string>& args, const CompileOptions& opts,
+                               bool msvc_abi = false);
+
+// Appends `/LIBPATH:<dir>`, raw `opts.link_flags`, and `.lib` library specs for
+// MSVC `link.exe` and `lld-link.exe` invocations.
+void append_msvc_link_dirs_and_libs(std::vector<std::string>& args, const CompileOptions& opts);
 
 // Normalizes `opts.lto` to `""`, `"thin"`, or `"fat"`.
 [[nodiscard]] std::string_view normalize_lto_mode(std::string_view lto) noexcept;
 
-// Returns true for C++-only flags that must be stripped when compiling `.c` C17 sources.
+// Returns true for C++-only GNU/Clang flags that must be stripped when compiling `.c` C17 sources.
 [[nodiscard]] bool is_cpp_only_flag(std::string_view flag) noexcept;
+
+// Returns true for C++-only MSVC/clang-cl flags that must be stripped when compiling `.c` sources.
+[[nodiscard]] bool is_msvc_cpp_only_flag(std::string_view flag) noexcept;
 
 // Appends `-MMD -MF <depfile>` when `depfile` is non-empty.
 void append_depfile_flags(std::vector<std::string>& args, const std::filesystem::path& depfile);
@@ -228,9 +354,10 @@ void clear_native_arch_cache();
 
 // Shared implementation used by `ClangToolchain` and `GccToolchain` to resolve
 // `-march=native` / `-mcpu=native` / `-mtune=native` via cached `-###` probes.
-[[nodiscard]] std::expected<CompileOptions, std::string>
-canonicalize_native_arch_options_impl(const CompileOptions& opts, std::string_view compiler,
-                                      bool is_gcc, argo::process::ProcessRunner& runner);
+[[nodiscard]] std::expected<CompileOptions, std::string> canonicalize_native_arch_options_impl(
+    const CompileOptions& opts, std::string_view compiler, bool is_gcc,
+    argo::process::ProcessRunner& runner,
+    const std::map<std::string, std::string>& env_overrides = {});
 
 // Returns a deterministic metadata + content digest token for `pgo_path`
 // (regular `.profdata` file or GCC profile directory) so overwriting a profile
@@ -244,22 +371,85 @@ class Toolchain {
   public:
     virtual ~Toolchain() = default;
 
-    // Returns the BMI file extension used by this toolchain (".pcm" for Clang, ".gcm" for GCC).
+    // Returns the canonical toolchain identifier ("clang", "gcc", "msvc", "clang-cl").
+    [[nodiscard]] virtual std::string_view toolchain_id() const noexcept {
+        return "clang";
+    }
+
+    // Returns the BMI file extension used by this toolchain (".pcm", ".gcm", or ".ifc").
     [[nodiscard]] virtual std::string_view module_extension() const noexcept {
         return ".pcm";
     }
 
-    // Returns the C++ compiler executable name/path (e.g. "clang++-21" or "g++-15").
+    // Returns the object file extension (".o" on POSIX, ".obj" on Windows MSVC ABI).
+    [[nodiscard]] virtual std::string_view object_extension() const noexcept {
+        return ".o";
+    }
+
+    // Returns the executable file extension ("" on POSIX, ".exe" on Windows).
+    [[nodiscard]] virtual std::string_view exe_extension() const noexcept {
+        return "";
+    }
+
+    // Returns the platform static library filename for `name` ("lib<name>.a" or "<name>.lib").
+    [[nodiscard]] virtual std::string static_lib_filename(std::string_view name) const {
+        return std::format("lib{}.a", name);
+    }
+
+    // Returns the platform shared library filename for `name`
+    // ("lib<name>.so", "lib<name>.dylib", or "<name>.dll").
+    [[nodiscard]] virtual std::string shared_lib_filename(std::string_view name) const {
+#ifdef __APPLE__
+        return std::format("lib{}.dylib", name);
+#else
+        return std::format("lib{}.so", name);
+#endif
+    }
+
+    // Returns the Windows DLL import library filename ("<name>.lib") or empty on POSIX.
+    [[nodiscard]] virtual std::string import_lib_filename(std::string_view /*name*/) const {
+        return {};
+    }
+
+    // Returns the header dependency file format emitted by this toolchain.
+    [[nodiscard]] virtual DepfileFormat depfile_format() const noexcept {
+        return DepfileFormat::Makefile;
+    }
+
+    // Returns the runtime dynamic-library search path environment variable name
+    // ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", or "PATH").
+    [[nodiscard]] virtual std::string_view runtime_lib_env_var() const noexcept {
+#ifdef __APPLE__
+        return "DYLD_LIBRARY_PATH";
+#else
+        return "LD_LIBRARY_PATH";
+#endif
+    }
+
+    // Returns true for MSVC-CLI frontends (`msvc`, `clang-cl`), false for GNU drivers (`clang`, `gcc`).
+    [[nodiscard]] virtual bool uses_msvc_flags() const noexcept {
+        return false;
+    }
+
+    // Returns isolated environment variable overrides (e.g. VS INCLUDE/LIB/PATH)
+    // required when invoking compiler/linker/scanner subprocesses outside a Dev Shell.
+    [[nodiscard]] virtual const std::map<std::string, std::string>&
+    env_overrides() const noexcept {
+        static const std::map<std::string, std::string> kEmpty;
+        return kEmpty;
+    }
+
+    // Returns the C++ compiler executable name/path (e.g. "clang++-21", "g++-15", "cl.exe").
     [[nodiscard]] virtual std::string cxx_compiler() const {
         return "clang++";
     }
 
-    // Returns the paired C compiler executable name/path (e.g. "clang-21" or "gcc-15").
+    // Returns the paired C compiler executable name/path (e.g. "clang-21", "gcc-15", "cl.exe").
     [[nodiscard]] virtual std::string c_compiler() const {
         return "clang";
     }
 
-    // Returns the C++ standard library ABI name ("libc++" or "libstdc++").
+    // Returns the C++ standard library ABI name ("libc++", "libstdc++", or "msvc-stl").
     [[nodiscard]] virtual std::string_view stdlib_name() const noexcept {
         return "libc++";
     }
@@ -382,8 +572,62 @@ class ClangToolchain final : public Toolchain {
   public:
     explicit ClangToolchain(ClangConfig config);
 
+    [[nodiscard]] std::string_view toolchain_id() const noexcept override {
+        return "clang";
+    }
+
     [[nodiscard]] std::string_view module_extension() const noexcept override {
         return ".pcm";
+    }
+
+    [[nodiscard]] std::string_view object_extension() const noexcept override {
+        return config_.msvc_abi ? ".obj" : ".o";
+    }
+
+    [[nodiscard]] std::string_view exe_extension() const noexcept override {
+        return config_.msvc_abi ? ".exe" : "";
+    }
+
+    [[nodiscard]] std::string static_lib_filename(std::string_view name) const override {
+        return config_.msvc_abi ? std::format("{}.lib", name) : std::format("lib{}.a", name);
+    }
+
+    [[nodiscard]] std::string shared_lib_filename(std::string_view name) const override {
+        if (config_.msvc_abi) {
+            return std::format("{}.dll", name);
+        }
+#ifdef __APPLE__
+        return std::format("lib{}.dylib", name);
+#else
+        return std::format("lib{}.so", name);
+#endif
+    }
+
+    [[nodiscard]] std::string import_lib_filename(std::string_view name) const override {
+        return config_.msvc_abi ? std::format("{}.lib", name) : std::string{};
+    }
+
+    [[nodiscard]] DepfileFormat depfile_format() const noexcept override {
+        return DepfileFormat::Makefile;
+    }
+
+    [[nodiscard]] std::string_view runtime_lib_env_var() const noexcept override {
+        if (config_.msvc_abi) {
+            return "PATH";
+        }
+#ifdef __APPLE__
+        return "DYLD_LIBRARY_PATH";
+#else
+        return "LD_LIBRARY_PATH";
+#endif
+    }
+
+    [[nodiscard]] bool uses_msvc_flags() const noexcept override {
+        return false;
+    }
+
+    [[nodiscard]] const std::map<std::string, std::string>& env_overrides() const noexcept override {
+        return config_.env_overrides;
     }
 
     [[nodiscard]] std::string cxx_compiler() const override {
@@ -395,7 +639,7 @@ class ClangToolchain final : public Toolchain {
     }
 
     [[nodiscard]] std::string_view stdlib_name() const noexcept override {
-        return "libc++";
+        return config_.msvc_abi ? "msvc-stl" : "libc++";
     }
 
     [[nodiscard]] std::expected<CompileOptions, std::string>
@@ -514,6 +758,118 @@ std::string cxx_std_flag(const CompileOptions& opts) {
 
 namespace detail {
 
+EffectiveCrt resolve_effective_crt(const CompileOptions& opts) noexcept {
+    const bool is_static = (opts.crt == "static");
+    const bool is_debug_profile = (opts.profile == BuildProfile::Debug);
+    if (is_static) {
+        return is_debug_profile ? EffectiveCrt::StaticDebug : EffectiveCrt::StaticRelease;
+    }
+    return is_debug_profile ? EffectiveCrt::DynamicDebug : EffectiveCrt::DynamicRelease;
+}
+
+std::string_view msvc_crt_flag(const CompileOptions& opts) noexcept {
+    switch (resolve_effective_crt(opts)) {
+    case EffectiveCrt::DynamicDebug:
+        return "/MDd";
+    case EffectiveCrt::DynamicRelease:
+        return "/MD";
+    case EffectiveCrt::StaticDebug:
+        return "/MTd";
+    case EffectiveCrt::StaticRelease:
+        return "/MT";
+    }
+    return "/MDd";
+}
+
+std::string_view clang_ms_runtime_flag(const CompileOptions& opts) noexcept {
+    switch (resolve_effective_crt(opts)) {
+    case EffectiveCrt::DynamicDebug:
+        return "-fms-runtime-lib=dll_dbg";
+    case EffectiveCrt::DynamicRelease:
+        return "-fms-runtime-lib=dll";
+    case EffectiveCrt::StaticDebug:
+        return "-fms-runtime-lib=static_dbg";
+    case EffectiveCrt::StaticRelease:
+        return "-fms-runtime-lib=static";
+    }
+    return "-fms-runtime-lib=dll_dbg";
+}
+
+std::string_view crt_fingerprint_token(const CompileOptions& opts) noexcept {
+    switch (resolve_effective_crt(opts)) {
+    case EffectiveCrt::DynamicDebug:
+        return "MDd";
+    case EffectiveCrt::DynamicRelease:
+        return "MD";
+    case EffectiveCrt::StaticDebug:
+        return "MTd";
+    case EffectiveCrt::StaticRelease:
+        return "MT";
+    }
+    return "MDd";
+}
+
+bool has_explicit_msvc_crt_flag(std::span<const std::string> flags) noexcept {
+    for (const auto& f : flags) {
+        if (f == "/MD" || f == "/MDd" || f == "/MT" || f == "/MTd" || f == "-MD" || f == "-MDd" ||
+            f == "-MT" || f == "-MTd") {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool has_explicit_clang_ms_runtime_flag(std::span<const std::string> flags) noexcept {
+    for (const auto& f : flags) {
+        if (f.starts_with("-fms-runtime-lib=")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_msvc_bmi_compat_flag(std::string_view flag) noexcept {
+    if (flag.size() < 2 || (flag[0] != '/' && flag[0] != '-')) {
+        return false;
+    }
+    const std::string_view body = flag.substr(1);
+    static constexpr auto kExact = std::to_array<std::string_view>({
+        "GR-",
+        "GR",
+        "J",
+        "GL",
+        "MD",
+        "MDd",
+        "MT",
+        "MTd",
+        "fsanitize=address",
+        "permissive",
+        "permissive-",
+    });
+    for (const auto exact : kExact) {
+        if (body == exact) {
+            return true;
+        }
+    }
+    static constexpr auto kPrefixes = std::to_array<std::string_view>({
+        "fp:",
+        "arch:",
+        "EH",
+        "Zc:",
+        "D_ITERATOR_DEBUG_LEVEL",
+        "D_SECURE_SCL",
+        "D_HAS_EXCEPTIONS",
+        "D_CRT_SECURE_NO_WARNINGS",
+        "D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+    });
+    for (const auto prefix : kPrefixes) {
+        if (body.starts_with(prefix)) {
+            return true;
+        }
+    }
+    return is_pcm_compat_flag(flag);
+}
+
 bool is_pcm_compat_flag(std::string_view flag) noexcept {
     static constexpr auto kExactFlags = std::to_array<std::string_view>({
         // Floating-point & math flags
@@ -629,8 +985,9 @@ bool is_pcm_compat_flag(std::string_view flag) noexcept {
         "-msse",
         "-mbmi",
         "-mamx-",
-        // Sanitizer & stdlib hardening flags
+        // Sanitizer, Windows CRT & stdlib hardening flags
         "-fsanitize=",
+        "-fms-runtime-lib=",
         "-D_LIBCPP_HARDENING_MODE",
         "-D_LIBCPP_ENABLE_",
         "-D_GLIBCXX_DEBUG=",
@@ -687,14 +1044,127 @@ std::filesystem::path make_unique_tmp_path(const std::filesystem::path& target) 
     return tmp;
 }
 
-std::expected<void, std::string> run_checked(argo::process::ProcessRunner& runner,
-                                             std::vector<std::string> args,
-                                             std::string_view step_name) {
+std::size_t estimate_command_line_length(std::span<const std::string> args) noexcept {
+    std::size_t total = 0;
+    for (const auto& arg : args) {
+        // Account for potential surrounding quotes + trailing space separator.
+        total += arg.size() + 3;
+    }
+    return total;
+}
+
+namespace {
+
+[[nodiscard]] std::string gnu_rsp_quote_arg(std::string_view arg) {
+    if (arg.empty()) {
+        return R"("")";
+    }
+    const bool needs_quotes =
+        arg.find_first_of(" \t\r\n\v\"'\\") != std::string_view::npos;
+    if (!needs_quotes) {
+        return std::string(arg);
+    }
+    std::string out;
+    out.reserve(arg.size() + 4);
+    out.push_back('"');
+    for (const char ch : arg) {
+        if (ch == '\\' || ch == '"') {
+            out.push_back('\\');
+        }
+        out.push_back(ch);
+    }
+    out.push_back('"');
+    return out;
+}
+
+} // namespace
+
+std::string format_response_file(std::span<const std::string> args, ResponseFileSyntax syntax) {
+    std::string out;
+    out.reserve(estimate_command_line_length(args));
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) {
+            out.push_back(' ');
+        }
+        if (syntax == ResponseFileSyntax::Windows) {
+            out += argo::process::win32_quote_arg(args[i]);
+        } else {
+            out += gnu_rsp_quote_arg(args[i]);
+        }
+    }
+    return out;
+}
+
+std::expected<std::pair<std::vector<std::string>, ScopedResponseFile>, std::string>
+maybe_spill_to_response_file(std::vector<std::string> args, ResponseFileSyntax syntax,
+                             std::size_t threshold, std::size_t preserve_prefix,
+                             const std::filesystem::path& rsp_dir_hint) {
+    if (args.size() <= preserve_prefix || estimate_command_line_length(args) <= threshold) {
+        return std::pair<std::vector<std::string>, ScopedResponseFile>{std::move(args),
+                                                                       ScopedResponseFile{}};
+    }
+
+    std::filesystem::path dir = rsp_dir_hint;
+    if (dir.empty()) {
+        std::error_code ec;
+        dir = std::filesystem::temp_directory_path(ec);
+        if (ec || dir.empty()) {
+            return std::unexpected(
+                std::format("failed to resolve temp directory for @rsp file: {}", ec.message()));
+        }
+    } else if (auto mk = argo::fs::create_directories(dir); !mk) {
+        return std::unexpected(mk.error());
+    }
+
+    const auto rsp_base = dir / "argo-cmd.rsp";
+    auto rsp_path = make_unique_tmp_path(rsp_base);
+    rsp_path += ".rsp";
+
+    const std::span<const std::string> tail(args.data() + preserve_prefix,
+                                            args.size() - preserve_prefix);
+    const std::string content = format_response_file(tail, syntax);
+    if (auto w = argo::fs::write_text_file(rsp_path, content); !w) {
+        return std::unexpected(
+            std::format("failed to write response file '{}': {}", rsp_path.string(), w.error()));
+    }
+
+    std::vector<std::string> spilled;
+    spilled.reserve(preserve_prefix + 1);
+    for (std::size_t i = 0; i < preserve_prefix; ++i) {
+        spilled.push_back(std::move(args[i]));
+    }
+    spilled.push_back("@" + rsp_path.string());
+    return std::pair<std::vector<std::string>, ScopedResponseFile>{
+        std::move(spilled), ScopedResponseFile(std::move(rsp_path))};
+}
+
+std::expected<void, std::string>
+run_checked(argo::process::ProcessRunner& runner, std::vector<std::string> args,
+            std::string_view step_name, const std::map<std::string, std::string>& env_overrides,
+            bool allow_rsp_spill, ResponseFileSyntax rsp_syntax, std::size_t preserve_prefix) {
     static std::mutex diag_mtx;
-    const argo::process::CommandSpec spec{std::move(args), std::nullopt, /*capture_output=*/true};
+    const std::vector<std::string> display_args = args;
+
+    ScopedResponseFile rsp_guard;
+    if (allow_rsp_spill && args.size() > preserve_prefix &&
+        estimate_command_line_length(args) > kDefaultRspThreshold) {
+        auto spilled = maybe_spill_to_response_file(std::move(args), rsp_syntax,
+                                                    kDefaultRspThreshold, preserve_prefix);
+        if (!spilled) {
+            return std::unexpected(std::format("{} failed: {}", step_name, spilled.error()));
+        }
+        args = std::move(spilled->first);
+        rsp_guard = std::move(spilled->second);
+    }
+
+    argo::process::CommandSpec spec;
+    spec.args = std::move(args);
+    spec.capture_output = true;
+    spec.env_overrides = env_overrides;
+
     const auto res = runner.run(spec);
     if (!res) {
-        const std::string cmd = argo::process::join_shell_command(spec.args);
+        const std::string cmd = argo::process::join_shell_command(display_args);
         return std::unexpected(
             std::format("{} failed: {}\n  command: {}", step_name, res.error(), cmd));
     }
@@ -703,11 +1173,18 @@ std::expected<void, std::string> run_checked(argo::process::ProcessRunner& runne
         std::print(std::cerr, "{}", res->output);
     }
     if (res->exit_code != 0) {
-        const std::string cmd = argo::process::join_shell_command(spec.args);
+        const std::string cmd = argo::process::join_shell_command(display_args);
         return std::unexpected(std::format("{} failed with exit code {}\n  command: {}", step_name,
                                            res->exit_code, cmd));
     }
     return {};
+}
+
+std::expected<void, std::string> run_checked(argo::process::ProcessRunner& runner,
+                                             std::vector<std::string> args,
+                                             std::string_view step_name) {
+    static const std::map<std::string, std::string> kNoEnv;
+    return run_checked(runner, std::move(args), step_name, kNoEnv, /*allow_rsp_spill=*/false);
 }
 
 void prepend_wrapper(std::vector<std::string>& args, const CompileOptions& opts) {
@@ -716,7 +1193,37 @@ void prepend_wrapper(std::vector<std::string>& args, const CompileOptions& opts)
     }
 }
 
-void append_link_dirs_and_libs(std::vector<std::string>& args, const CompileOptions& opts) {
+namespace {
+
+[[nodiscard]] bool ends_with_ci(std::string_view sv, std::string_view suffix) noexcept {
+    if (sv.size() < suffix.size()) {
+        return false;
+    }
+    const std::size_t off = sv.size() - suffix.size();
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        char a = sv[off + i];
+        char b = suffix[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool has_path_sep(std::string_view sv) noexcept {
+    return sv.find('/') != std::string_view::npos || sv.find('\\') != std::string_view::npos;
+}
+
+} // namespace
+
+void append_link_dirs_and_libs(std::vector<std::string>& args, const CompileOptions& opts,
+                               bool msvc_abi) {
     for (const auto& dir : opts.link_dirs) {
         if (dir.empty()) {
             continue;
@@ -736,6 +1243,33 @@ void append_link_dirs_and_libs(std::vector<std::string>& args, const CompileOpti
         if (lib.empty()) {
             continue;
         }
+        if (msvc_abi) {
+            if (lib.starts_with("-l") || lib.starts_with("-Wl,") || lib.starts_with("-") ||
+                lib.starts_with("/")) {
+                args.push_back(lib);
+            } else {
+                std::string_view spec = lib;
+                if (spec.starts_with("static=")) {
+                    spec.remove_prefix(7);
+                } else if (spec.starts_with("dylib=")) {
+                    spec.remove_prefix(6);
+                }
+                if (spec.starts_with(':')) {
+                    spec.remove_prefix(1);
+                }
+                if (spec.empty()) {
+                    continue;
+                }
+                if (has_path_sep(spec) || ends_with_ci(spec, ".lib") ||
+                    ends_with_ci(spec, ".dll")) {
+                    args.push_back(std::string(spec));
+                } else {
+                    args.push_back("-l" + std::string(spec));
+                }
+            }
+            continue;
+        }
+
         if (lib.starts_with("-l") || lib.starts_with("-Wl,") || lib.starts_with("-")) {
             args.push_back(lib);
         } else if (lib.starts_with("static=")) {
@@ -745,7 +1279,7 @@ void append_link_dirs_and_libs(std::vector<std::string>& args, const CompileOpti
             }
             if (rest.starts_with(':')) {
                 args.push_back("-l" + std::string(rest));
-            } else if (rest.find('/') != std::string_view::npos) {
+            } else if (has_path_sep(rest)) {
                 args.push_back(std::string(rest));
             } else if (rest.ends_with(".a")) {
                 args.push_back("-l:" + std::string(rest));
@@ -762,7 +1296,7 @@ void append_link_dirs_and_libs(std::vector<std::string>& args, const CompileOpti
             }
             if (spec.starts_with(':')) {
                 args.push_back("-l" + std::string(spec));
-            } else if (spec.find('/') != std::string_view::npos) {
+            } else if (has_path_sep(spec)) {
                 args.push_back(std::string(spec));
             } else if (spec.ends_with(".so") || spec.contains(".so.") ||
                        spec.ends_with(".dylib") || spec.ends_with(".a")) {
@@ -770,6 +1304,72 @@ void append_link_dirs_and_libs(std::vector<std::string>& args, const CompileOpti
             } else {
                 args.push_back("-l" + std::string(spec));
             }
+        }
+    }
+}
+
+void append_msvc_link_dirs_and_libs(std::vector<std::string>& args, const CompileOptions& opts) {
+    for (const auto& dir : opts.link_dirs) {
+        if (dir.empty()) {
+            continue;
+        }
+        if (dir.starts_with("/LIBPATH:") || dir.starts_with("-LIBPATH:") ||
+            dir.starts_with("/libpath:") || dir.starts_with("-libpath:")) {
+            args.push_back(dir);
+        } else if (dir.starts_with("-L")) {
+            args.push_back("/LIBPATH:" + dir.substr(2));
+        } else {
+            args.push_back("/LIBPATH:" + dir);
+        }
+    }
+    for (const auto& flag : opts.link_flags) {
+        if (!flag.empty()) {
+            args.push_back(flag);
+        }
+    }
+    for (const auto& lib : opts.links) {
+        if (lib.empty()) {
+            continue;
+        }
+        if (lib.starts_with("/")) {
+            args.push_back(lib);
+            continue;
+        }
+        if (lib.starts_with("-l")) {
+            std::string_view rest = std::string_view(lib).substr(2);
+            if (rest.starts_with(':')) {
+                rest.remove_prefix(1);
+            }
+            if (rest.empty()) {
+                continue;
+            }
+            if (ends_with_ci(rest, ".lib") || has_path_sep(rest)) {
+                args.push_back(std::string(rest));
+            } else {
+                args.push_back(std::string(rest) + ".lib");
+            }
+            continue;
+        }
+        if (lib.starts_with("-")) {
+            args.push_back(lib);
+            continue;
+        }
+        std::string_view spec = lib;
+        if (spec.starts_with("static=")) {
+            spec.remove_prefix(7);
+        } else if (spec.starts_with("dylib=")) {
+            spec.remove_prefix(6);
+        }
+        if (spec.starts_with(':')) {
+            spec.remove_prefix(1);
+        }
+        if (spec.empty()) {
+            continue;
+        }
+        if (has_path_sep(spec) || ends_with_ci(spec, ".lib") || ends_with_ci(spec, ".obj")) {
+            args.push_back(std::string(spec));
+        } else {
+            args.push_back(std::string(spec) + ".lib");
         }
     }
 }
@@ -790,6 +1390,20 @@ bool is_cpp_only_flag(std::string_view flag) noexcept {
            flag.starts_with("-fmodule-") || flag == "-fno-exceptions" || flag == "-fno-rtti" ||
            flag == "-Weffc++" || flag == "-Wold-style-cast" || flag == "-Woverloaded-virtual" ||
            flag == "-Wnon-virtual-dtor";
+}
+
+bool is_msvc_cpp_only_flag(std::string_view flag) noexcept {
+    if (is_cpp_only_flag(flag)) {
+        return true;
+    }
+    if (flag.size() < 2 || (flag[0] != '/' && flag[0] != '-')) {
+        return false;
+    }
+    const std::string_view body = flag.substr(1);
+    return body.starts_with("std:c++") || body.starts_with("EH") || body == "GR-" || body == "GR" ||
+           body == "permissive-" || body == "permissive" || body == "TP" || body == "interface" ||
+           body == "internalPartition" || body.starts_with("ifc") ||
+           body.starts_with("reference") || body == "Zc:__cplusplus";
 }
 
 void append_depfile_flags(std::vector<std::string>& args, const std::filesystem::path& depfile) {
@@ -1207,7 +1821,8 @@ struct NativeArchCacheState {
 [[nodiscard]] std::optional<NativeProbeResult>
 run_single_native_probe(std::string_view compiler, bool is_gcc, std::string_view target_triple,
                         std::string_view raw_flag, std::optional<int> cpu_id,
-                        argo::process::ProcessRunner& runner) {
+                        argo::process::ProcessRunner& runner,
+                        const std::map<std::string, std::string>& env_overrides) {
     argo::process::CommandSpec spec;
     spec.args.emplace_back(compiler);
     spec.args.emplace_back("-###");
@@ -1217,9 +1832,14 @@ run_single_native_probe(std::string_view compiler, bool is_gcc, std::string_view
     spec.args.emplace_back("-x");
     spec.args.emplace_back("c++");
     spec.args.emplace_back("-c");
+#ifdef _WIN32
+    spec.args.emplace_back("NUL");
+#else
     spec.args.emplace_back("/dev/null");
+#endif
     spec.args.emplace_back(raw_flag);
     spec.capture_output = true;
+    spec.env_overrides = env_overrides;
     if (cpu_id.has_value()) {
         spec.cpu_affinity = std::to_string(*cpu_id);
     }
@@ -1239,7 +1859,8 @@ run_single_native_probe(std::string_view compiler, bool is_gcc, std::string_view
 resolve_native_flag_cached(std::string_view compiler, bool is_gcc, std::string_view target_triple,
                            std::string_view raw_flag, argo::process::ProcessRunner& runner,
                            bool& cpuinfo_loaded, std::vector<int>& rep_cpus,
-                           std::vector<std::string>& divergent_cpuinfo_flags) {
+                           std::vector<std::string>& divergent_cpuinfo_flags,
+                           const std::map<std::string, std::string>& env_overrides) {
     const std::string cache_key =
         std::format("{}|{}|{}|{}", compiler, is_gcc ? "gcc" : "clang", target_triple, raw_flag);
     {
@@ -1266,7 +1887,7 @@ resolve_native_flag_cached(std::string_view compiler, bool is_gcc, std::string_v
         if (!rep_cpus.empty()) {
             for (const int cpu : rep_cpus) {
                 if (auto p = run_single_native_probe(compiler, is_gcc, target_triple, raw_flag, cpu,
-                                                     runner)) {
+                                                     runner, env_overrides)) {
                     probes.push_back(std::move(*p));
                     break;
                 }
@@ -1276,7 +1897,7 @@ resolve_native_flag_cached(std::string_view compiler, bool is_gcc, std::string_v
         probes.reserve(rep_cpus.size());
         for (const int cpu : rep_cpus) {
             if (auto p = run_single_native_probe(compiler, is_gcc, target_triple, raw_flag, cpu,
-                                                 runner)) {
+                                                 runner, env_overrides)) {
                 probes.push_back(std::move(*p));
             }
         }
@@ -1286,7 +1907,7 @@ resolve_native_flag_cached(std::string_view compiler, bool is_gcc, std::string_v
     // affinity mask restricted to a CPU ID not in `rep_cpus`, e.g. `taskset -c 5`).
     if (probes.empty()) {
         if (auto p = run_single_native_probe(compiler, is_gcc, target_triple, raw_flag,
-                                             std::nullopt, runner)) {
+                                             std::nullopt, runner, env_overrides)) {
             probes.push_back(std::move(*p));
         }
     }
@@ -1315,9 +1936,10 @@ void clear_native_arch_cache() {
     cache.entries.clear();
 }
 
-std::expected<CompileOptions, std::string>
-canonicalize_native_arch_options_impl(const CompileOptions& opts, std::string_view compiler,
-                                      bool is_gcc, argo::process::ProcessRunner& runner) {
+std::expected<CompileOptions, std::string> canonicalize_native_arch_options_impl(
+    const CompileOptions& opts, std::string_view compiler, bool is_gcc,
+    argo::process::ProcessRunner& runner,
+    const std::map<std::string, std::string>& env_overrides) {
     // Zero-overhead fast path: skip all probing/locking when no native flag is present.
     const bool has_native = std::ranges::any_of(
         opts.flags, [](const std::string& fl) { return is_native_arch_flag(fl); });
@@ -1339,7 +1961,8 @@ canonicalize_native_arch_options_impl(const CompileOptions& opts, std::string_vi
         }
         auto replacement =
             resolve_native_flag_cached(compiler, is_gcc, opts.target_triple, flag, runner,
-                                       cpuinfo_loaded, rep_cpus, divergent_cpuinfo_flags);
+                                       cpuinfo_loaded, rep_cpus, divergent_cpuinfo_flags,
+                                       env_overrides);
         if (replacement.empty()) {
             // Preserve the original flag if probing yielded no parseable output
             // (e.g. non-capturing or mocked runner).
@@ -1550,12 +2173,14 @@ void append_clang_pgo_flags(std::vector<std::string>& args, const CompileOptions
     }
 }
 
-// Appends optional `--target=`, `-O<n>`, optional `-g`, `-fPIC`, LTO, and
-// PCM-compatibility / codegen flags. When `include_preprocessor_defines` is
-// false (compiling an already-precompiled `.pcm` to `.o`), preprocessor `-D*`
-// flags are omitted to avoid `-Wunused-command-line-argument`.
+// Appends optional `--target=`, `-O<n>`, optional `-g`, `-fPIC` (non-MSVC ABI),
+// optional `-fms-runtime-lib=...` (MSVC ABI), LTO, and PCM-compatibility / codegen
+// flags. When `include_preprocessor_defines` is false (compiling an already-precompiled
+// `.pcm` to `.o`/`.obj`), preprocessor `-D*` flags are omitted to avoid
+// `-Wunused-command-line-argument`.
 void append_codegen_flags(std::vector<std::string>& args, const CompileOptions& opts,
-                          bool include_pgo, bool include_preprocessor_defines) {
+                          bool include_pgo, bool include_preprocessor_defines,
+                          bool msvc_abi = false) {
     if (!opts.target_triple.empty()) {
         args.push_back("--target=" + opts.target_triple);
     }
@@ -1563,8 +2188,11 @@ void append_codegen_flags(std::vector<std::string>& args, const CompileOptions& 
     if (opts.debug) {
         args.push_back("-g");
     }
-    if (opts.pic) {
+    if (opts.pic && !msvc_abi) {
         args.push_back("-fPIC");
+    }
+    if (msvc_abi && !detail::has_explicit_clang_ms_runtime_flag(opts.flags)) {
+        args.emplace_back(detail::clang_ms_runtime_flag(opts));
     }
     append_clang_lto_flag(args, opts);
     if (include_pgo) {
@@ -1589,10 +2217,11 @@ void append_codegen_flags(std::vector<std::string>& args, const CompileOptions& 
     }
 }
 
-// Appends full user compilation flags (`--target=`, `-O<n>`, `-g`, `-fPIC`,
-// optional LTO/PGO, `-I`, `-isystem`, `-D`, and all custom `opts.flags`).
+// Appends full user compilation flags (`--target=`, `-O<n>`, `-g`, `-fPIC` on POSIX,
+// `-fms-runtime-lib=` on Windows MSVC ABI, optional LTO/PGO, `-I`, `-isystem`, `-D`,
+// and all custom `opts.flags`).
 void append_user_compile_flags(std::vector<std::string>& args, const CompileOptions& opts,
-                               bool include_codegen_opt) {
+                               bool include_codegen_opt, bool msvc_abi = false) {
     if (!opts.target_triple.empty()) {
         args.push_back("--target=" + opts.target_triple);
     }
@@ -1600,8 +2229,11 @@ void append_user_compile_flags(std::vector<std::string>& args, const CompileOpti
     if (opts.debug) {
         args.push_back("-g");
     }
-    if (opts.pic) {
+    if (opts.pic && !msvc_abi) {
         args.push_back("-fPIC");
+    }
+    if (msvc_abi && !detail::has_explicit_clang_ms_runtime_flag(opts.flags)) {
+        args.emplace_back(detail::clang_ms_runtime_flag(opts));
     }
     if (include_codegen_opt) {
         append_clang_lto_flag(args, opts);
@@ -1637,13 +2269,17 @@ void append_module_files(std::vector<std::string>& args,
 
 [[nodiscard]] bool is_dir_usable_for_std_cache(const std::filesystem::path& dir,
                                                std::string_view std_fp) {
-    // Fast read-only cache hit check (works for both Clang std.pcm and GCC std.gcm).
+    // Fast read-only cache hit check (works for Clang std.pcm, GCC std.gcm, MSVC std.ifc
+    // paired with either std.o or std.obj).
     const auto pcm = argo::fs::exists(dir / "std.pcm");
     const auto gcm = argo::fs::exists(dir / "std.gcm");
-    const auto obj = argo::fs::exists(dir / "std.o");
+    const auto ifc = argo::fs::exists(dir / "std.ifc");
+    const auto obj_o = argo::fs::exists(dir / "std.o");
+    const auto obj_win = argo::fs::exists(dir / "std.obj");
     const auto fp = argo::fs::read_text_file(dir / ".fingerprint");
-    const bool has_bmi = (pcm && *pcm) || (gcm && *gcm);
-    if (has_bmi && obj && *obj && fp && *fp == std_fp) {
+    const bool has_bmi = (pcm && *pcm) || (gcm && *gcm) || (ifc && *ifc);
+    const bool has_obj = (obj_o && *obj_o) || (obj_win && *obj_win);
+    if (has_bmi && has_obj && fp && *fp == std_fp) {
         return true;
     }
 
@@ -1669,11 +2305,26 @@ std::filesystem::path resolve_std_cache_dir(const std::filesystem::path& fallbac
             return fallback_dir;
         }
         base = std::filesystem::path(val);
+    }
+#ifdef _WIN32
+    else if (const char* local_app_data = std::getenv("LOCALAPPDATA");
+             local_app_data != nullptr && local_app_data[0] != '\0') {
+        base = std::filesystem::path(local_app_data) / "argo" / "cache";
+    } else if (const char* userprofile = std::getenv("USERPROFILE");
+               userprofile != nullptr && userprofile[0] != '\0') {
+        base = std::filesystem::path(userprofile) / ".argo" / "cache";
     } else if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] != '\0') {
         base = std::filesystem::path(xdg) / "argo";
     } else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
         base = std::filesystem::path(home) / ".cache" / "argo";
     }
+#else
+    else if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] != '\0') {
+        base = std::filesystem::path(xdg) / "argo";
+    } else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+        base = std::filesystem::path(home) / ".cache" / "argo";
+    }
+#endif
 
     if (base.empty()) {
         return fallback_dir;
@@ -1738,6 +2389,12 @@ merge_pgo_profiles(const std::filesystem::path& raw_prof_dir,
             std::format("no .profraw or .profdata files found in '{}'", raw_prof_dir.string()));
     }
 
+    std::string tool_bin = "llvm-profdata";
+#ifdef _WIN32
+    if (const auto win_profdata = discover_windows_llvm_tool("llvm-profdata")) {
+        tool_bin = win_profdata->string();
+    }
+#else
     struct ToolCandidate {
         std::string_view probe_path;
         std::string_view argv0;
@@ -1756,7 +2413,6 @@ merge_pgo_profiles(const std::filesystem::path& raw_prof_dir,
         {"/usr/local/bin/llvm-profdata", "llvm-profdata"},
         {"/usr/bin/llvm-profdata", "llvm-profdata"},
     }};
-    std::string tool_bin = "llvm-profdata";
     for (const auto& cand : kProfdataBins) {
         if (const auto found = argo::fs::exists(std::filesystem::path(cand.probe_path));
             found && *found) {
@@ -1764,6 +2420,7 @@ merge_pgo_profiles(const std::filesystem::path& raw_prof_dir,
             break;
         }
     }
+#endif
 
     if (const auto parent = merged_profdata.parent_path(); !parent.empty()) {
         if (auto mk = argo::fs::create_directories(parent); !mk) {
@@ -1809,6 +2466,7 @@ namespace {
     return found && *found;
 }
 
+#ifndef _WIN32
 [[nodiscard]] bool is_executable_file(const std::filesystem::path& p) {
     std::error_code ec;
     const auto st = std::filesystem::status(p, ec);
@@ -1876,10 +2534,71 @@ namespace {
     }
     return "clang++";
 }
+#endif
 
 } // namespace
 
 std::expected<ClangConfig, std::string> discover_clang_config() {
+#ifdef _WIN32
+    const auto env_cxx = get_nonempty_env("ARGO_CXX");
+    const auto env_std_cppm = get_nonempty_env("ARGO_STD_CPPM");
+
+    argo::process::NativeProcessRunner runner;
+    const auto vs = discover_vs_env(runner);
+    const std::filesystem::path vs_install_dir = vs ? vs->install_dir : std::filesystem::path{};
+    const auto llvm_tools = discover_windows_llvm_tools(vs_install_dir);
+
+    std::string compiler;
+    if (env_cxx) {
+        compiler = *env_cxx;
+    } else if (!llvm_tools.clangxx_exe.empty()) {
+        compiler = llvm_tools.clangxx_exe.string();
+    } else {
+        return std::unexpected(
+            "could not locate clang++.exe on Windows (install LLVM or Visual Studio "
+            "C++ Clang tools, or set ARGO_CXX)");
+    }
+
+    std::filesystem::path std_path;
+    if (env_std_cppm && path_exists(std::filesystem::path(*env_std_cppm))) {
+        std_path = std::filesystem::path(*env_std_cppm);
+    } else if (vs && !vs->std_ixx.empty() && path_exists(vs->std_ixx)) {
+        std_path = vs->std_ixx;
+    } else {
+        return std::unexpected(
+            vs ? std::format("found clang++ at '{}' but MSVC STL 'std.ixx' was not found",
+                             compiler)
+               : std::format("found clang++ at '{}' but Visual Studio / MSVC STL discovery "
+                             "failed: {}",
+                             compiler, vs.error()));
+    }
+
+    std::string linker;
+    if (!llvm_tools.lld_link_exe.empty()) {
+        linker = "lld";
+    }
+
+    std::string archiver;
+    if (!llvm_tools.llvm_lib_exe.empty()) {
+        archiver = llvm_tools.llvm_lib_exe.string();
+    } else if (vs && !vs->lib_exe.empty() && path_exists(vs->lib_exe)) {
+        archiver = vs->lib_exe.string();
+    } else if (!llvm_tools.llvm_ar_exe.empty()) {
+        archiver = llvm_tools.llvm_ar_exe.string();
+    } else {
+        archiver = "llvm-lib";
+    }
+
+    ClangConfig cfg;
+    cfg.compiler = std::move(compiler);
+    cfg.std_cppm = std::move(std_path);
+    cfg.linker = std::move(linker);
+    cfg.use_global_std_cache = true;
+    cfg.msvc_abi = true;
+    cfg.env_overrides = vs ? vs->env_overrides : std::map<std::string, std::string>{};
+    cfg.archiver = std::move(archiver);
+    return cfg;
+#else
     constexpr std::array<std::string_view, 8> kFallbackStdCppm = {
         "/usr/share/libc++/v1/std.cppm",
         "/usr/local/share/libc++/v1/std.cppm",
@@ -1965,6 +2684,7 @@ std::expected<ClangConfig, std::string> discover_clang_config() {
     return std::unexpected(
         "could not locate Clang 19+ and libc++ 'std.cppm' (install Clang 19+ with libc++ "
         "modules, or set ARGO_CXX and ARGO_STD_CPPM)");
+#endif
 }
 
 ClangToolchain::ClangToolchain(ClangConfig config) : config_(std::move(config)) {}
@@ -1973,7 +2693,8 @@ std::expected<CompileOptions, std::string>
 ClangToolchain::canonicalize_compile_options(const CompileOptions& opts,
                                              argo::process::ProcessRunner& runner) const {
     return detail::canonicalize_native_arch_options_impl(opts, config_.compiler,
-                                                         /*is_gcc=*/false, runner);
+                                                         /*is_gcc=*/false, runner,
+                                                         config_.env_overrides);
 }
 
 std::string ClangToolchain::effective_c_compiler() const {
@@ -1998,6 +2719,10 @@ std::string ClangToolchain::fingerprint(const CompileOptions& opts) const {
         config_.linker, config_.std_cppm.string(), std_flag, opts.opt_level, opts.debug ? 1 : 0,
         opts.target_triple, opts.pic ? 1 : 0, detail::normalize_lto_mode(opts.lto),
         opts.pgo_generate ? 1 : 0, opts.pgo_use.string(), pgo_meta);
+    if (config_.msvc_abi) {
+        payload += "|msvc-abi|crt=";
+        payload += detail::crt_fingerprint_token(opts);
+    }
     auto append_list = [&](std::string_view tag, std::span<const std::string> items) {
         payload += '|';
         payload += tag;
@@ -2021,6 +2746,10 @@ std::string ClangToolchain::std_fingerprint(const CompileOptions& opts) const {
     std::string payload =
         std::format("clang-std-v2|{}|{}|O{}|g{}", config_.compiler, config_.std_cppm.string(),
                     opts.opt_level, opts.debug ? 1 : 0);
+    if (config_.msvc_abi) {
+        payload += "\x1f" "msvc-abi" "\x1f" "crt=";
+        payload += detail::crt_fingerprint_token(opts);
+    }
     if (std_flag != "-std=c++23") {
         payload += '\x1f';
         payload += std_flag;
@@ -2029,7 +2758,7 @@ std::string ClangToolchain::std_fingerprint(const CompileOptions& opts) const {
         payload += "\x1f--target=";
         payload += opts.target_triple;
     }
-    if (opts.pic) {
+    if (opts.pic && !config_.msvc_abi) {
         payload += "\x1f-fPIC";
     }
     if (const auto lto = detail::normalize_lto_mode(opts.lto); !lto.empty()) {
@@ -2045,7 +2774,8 @@ std::string ClangToolchain::std_fingerprint(const CompileOptions& opts) const {
             continue;
         }
         const auto& flag = opts.flags[i];
-        if (detail::is_pcm_compat_flag(flag)) {
+        if (detail::is_pcm_compat_flag(flag) ||
+            (config_.msvc_abi && flag.starts_with("-fms-runtime-lib="))) {
             payload += '\x1f';
             payload += flag;
         }
@@ -2056,8 +2786,11 @@ std::string ClangToolchain::std_fingerprint(const CompileOptions& opts) const {
 std::vector<std::string> ClangToolchain::module_compile_args(
     const std::filesystem::path& source_cppm, const std::filesystem::path& output_pcm,
     std::span<const ModuleMapping> module_deps, const CompileOptions& opts) const {
-    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts), "-stdlib=libc++"};
-    append_user_compile_flags(args, opts, /*include_codegen_opt=*/false);
+    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts)};
+    if (!config_.msvc_abi) {
+        args.emplace_back("-stdlib=libc++");
+    }
+    append_user_compile_flags(args, opts, /*include_codegen_opt=*/false, config_.msvc_abi);
     append_module_files(args, module_deps);
     detail::append_depfile_flags(args, opts.depfile);
     args.push_back("--precompile");
@@ -2070,8 +2803,11 @@ std::vector<std::string> ClangToolchain::module_compile_args(
 std::vector<std::string> ClangToolchain::source_compile_args(
     const std::filesystem::path& source, const std::filesystem::path& output_obj,
     std::span<const ModuleMapping> module_deps, const CompileOptions& opts) const {
-    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts), "-stdlib=libc++"};
-    append_user_compile_flags(args, opts, /*include_codegen_opt=*/true);
+    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts)};
+    if (!config_.msvc_abi) {
+        args.emplace_back("-stdlib=libc++");
+    }
+    append_user_compile_flags(args, opts, /*include_codegen_opt=*/true, config_.msvc_abi);
     append_module_files(args, module_deps);
     detail::append_depfile_flags(args, opts.depfile);
     args.push_back("-c");
@@ -2092,8 +2828,11 @@ std::vector<std::string> ClangToolchain::c_source_compile_args(
     if (opts.debug) {
         args.push_back("-g");
     }
-    if (opts.pic) {
+    if (opts.pic && !config_.msvc_abi) {
         args.push_back("-fPIC");
+    }
+    if (config_.msvc_abi && !detail::has_explicit_clang_ms_runtime_flag(opts.flags)) {
+        args.emplace_back(detail::clang_ms_runtime_flag(opts));
     }
     append_clang_lto_flag(args, opts);
     append_clang_pgo_flags(args, opts);
@@ -2141,7 +2880,8 @@ ClangToolchain::ensure_std_module(const std::filesystem::path& out_dir, const Co
     if (auto r = argo::fs::create_directories(out_dir); !r) {
         return std::unexpected(r.error());
     }
-    StdModulePaths paths{out_dir / "std.pcm", out_dir / "std.o"};
+    StdModulePaths paths{out_dir / "std.pcm",
+                         out_dir / (config_.msvc_abi ? "std.obj" : "std.o")};
     const auto fp_file = out_dir / ".fingerprint";
     const auto expected_fp = std_fingerprint(opts);
 
@@ -2161,11 +2901,18 @@ ClangToolchain::ensure_std_module(const std::filesystem::path& out_dir, const Co
     const auto tmp_pcm = detail::make_unique_tmp_path(paths.pcm);
     const auto tmp_obj = detail::make_unique_tmp_path(paths.obj);
 
-    // Single-invocation Reduced BMI + object compilation for `std.cppm` avoids
-    // serializing + deserializing the 33 MB `std.pcm` twice on cold builds.
-    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts), "-stdlib=libc++"};
-    append_codegen_flags(args, opts, /*include_pgo=*/false, /*include_preprocessor_defines=*/true);
+    // Single-invocation Reduced BMI + object compilation for `std.cppm`/`std.ixx`.
+    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts)};
+    if (!config_.msvc_abi) {
+        args.emplace_back("-stdlib=libc++");
+    }
+    append_codegen_flags(args, opts, /*include_pgo=*/false, /*include_preprocessor_defines=*/true,
+                         config_.msvc_abi);
     args.push_back("-Wno-reserved-module-identifier");
+    if (config_.msvc_abi) {
+        args.push_back("-Wno-include-angled-in-module-purview");
+        args.push_back("-Wno-deprecated-declarations");
+    }
     args.push_back("-I" + config_.std_cppm.parent_path().string());
     args.push_back("-fmodules-reduced-bmi");
     args.push_back("-fmodule-output=" + tmp_pcm.string());
@@ -2176,30 +2923,24 @@ ClangToolchain::ensure_std_module(const std::filesystem::path& out_dir, const Co
     args.push_back("-o");
     args.push_back(tmp_obj.string());
     detail::prepend_wrapper(args, opts);
-    if (auto r = detail::run_checked(runner, std::move(args), "compile std module"); !r) {
+    const std::size_t preserve = opts.wrapper.empty() ? 1 : 2;
+    if (auto r = detail::run_checked(runner, std::move(args), "compile std module",
+                                     config_.env_overrides, config_.msvc_abi,
+                                     detail::ResponseFileSyntax::Gnu, preserve);
+        !r) {
         std::error_code ec;
         std::filesystem::remove(tmp_pcm, ec);
         std::filesystem::remove(tmp_obj, ec);
         return std::unexpected(r.error());
     }
 
-    std::error_code ec;
-    if (std::filesystem::exists(tmp_pcm, ec) && !ec) {
-        std::filesystem::rename(tmp_pcm, paths.pcm, ec);
-        if (ec) {
-            std::filesystem::remove(tmp_pcm, ec);
-            std::filesystem::remove(tmp_obj, ec);
-            return std::unexpected(
-                std::format("failed to commit '{}': {}", paths.pcm.string(), ec.message()));
-        }
+    if (auto c_pcm = argo::fs::commit_file_if_changed(tmp_pcm, paths.pcm); !c_pcm) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_obj, ec);
+        return std::unexpected(c_pcm.error());
     }
-    if (std::filesystem::exists(tmp_obj, ec) && !ec) {
-        std::filesystem::rename(tmp_obj, paths.obj, ec);
-        if (ec) {
-            std::filesystem::remove(tmp_obj, ec);
-            return std::unexpected(
-                std::format("failed to commit '{}': {}", paths.obj.string(), ec.message()));
-        }
+    if (auto c_obj = argo::fs::commit_file_if_changed(tmp_obj, paths.obj); !c_obj) {
+        return std::unexpected(c_obj.error());
     }
 
     if (auto r = argo::fs::write_text_file_atomic(fp_file, expected_fp); !r) {
@@ -2215,7 +2956,11 @@ std::expected<bool, std::string> ClangToolchain::precompile_module(
     const auto tmp_pcm = detail::make_unique_tmp_path(output_pcm);
     auto args = module_compile_args(source_cppm, tmp_pcm, module_deps, opts);
     detail::prepend_wrapper(args, opts);
-    if (auto r = detail::run_checked(runner, std::move(args), "precompile module"); !r) {
+    const std::size_t preserve = opts.wrapper.empty() ? 1 : 2;
+    if (auto r = detail::run_checked(runner, std::move(args), "precompile module",
+                                     config_.env_overrides, config_.msvc_abi,
+                                     detail::ResponseFileSyntax::Gnu, preserve);
+        !r) {
         std::error_code ec;
         std::filesystem::remove(tmp_pcm, ec);
         return std::unexpected(r.error());
@@ -2228,8 +2973,11 @@ std::expected<bool, std::string> ClangToolchain::build_module_combined(
     const std::filesystem::path& output_obj, std::span<const ModuleMapping> module_deps,
     const CompileOptions& opts, argo::process::ProcessRunner& runner) const {
     const auto tmp_pcm = detail::make_unique_tmp_path(output_pcm);
-    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts), "-stdlib=libc++"};
-    append_user_compile_flags(args, opts, /*include_codegen_opt=*/true);
+    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts)};
+    if (!config_.msvc_abi) {
+        args.emplace_back("-stdlib=libc++");
+    }
+    append_user_compile_flags(args, opts, /*include_codegen_opt=*/true, config_.msvc_abi);
     append_module_files(args, module_deps);
     detail::append_depfile_flags(args, opts.depfile);
     args.push_back("-fmodules-reduced-bmi");
@@ -2241,7 +2989,11 @@ std::expected<bool, std::string> ClangToolchain::build_module_combined(
     args.push_back("-o");
     args.push_back(output_obj.string());
     detail::prepend_wrapper(args, opts);
-    if (auto r = detail::run_checked(runner, std::move(args), "compile module"); !r) {
+    const std::size_t preserve = opts.wrapper.empty() ? 1 : 2;
+    if (auto r = detail::run_checked(runner, std::move(args), "compile module",
+                                     config_.env_overrides, config_.msvc_abi,
+                                     detail::ResponseFileSyntax::Gnu, preserve);
+        !r) {
         std::error_code ec;
         std::filesystem::remove(tmp_pcm, ec);
         return std::unexpected(r.error());
@@ -2257,14 +3009,18 @@ std::expected<void, std::string> ClangToolchain::compile_pcm_to_obj(
     // (Clang warns on unused flags for `.pcm` input), while forwarding
     // `append_module_files` and codegen-safe PCM/ABI flags.
     std::vector<std::string> args = {config_.compiler};
-    append_codegen_flags(args, opts, /*include_pgo=*/true, /*include_preprocessor_defines=*/false);
+    append_codegen_flags(args, opts, /*include_pgo=*/true, /*include_preprocessor_defines=*/false,
+                         config_.msvc_abi);
     append_module_files(args, module_deps);
     args.push_back("-c");
     args.push_back(input_pcm.string());
     args.push_back("-o");
     args.push_back(output_obj.string());
     detail::prepend_wrapper(args, opts);
-    return detail::run_checked(runner, std::move(args), "compile module object");
+    const std::size_t preserve = opts.wrapper.empty() ? 1 : 2;
+    return detail::run_checked(runner, std::move(args), "compile module object",
+                               config_.env_overrides, config_.msvc_abi,
+                               detail::ResponseFileSyntax::Gnu, preserve);
 }
 
 std::expected<void, std::string> ClangToolchain::compile_source(
@@ -2273,7 +3029,9 @@ std::expected<void, std::string> ClangToolchain::compile_source(
     argo::process::ProcessRunner& runner) const {
     auto args = source_compile_args(source, output_obj, module_deps, opts);
     detail::prepend_wrapper(args, opts);
-    return detail::run_checked(runner, std::move(args), "compile source");
+    const std::size_t preserve = opts.wrapper.empty() ? 1 : 2;
+    return detail::run_checked(runner, std::move(args), "compile source", config_.env_overrides,
+                               config_.msvc_abi, detail::ResponseFileSyntax::Gnu, preserve);
 }
 
 std::expected<void, std::string>
@@ -2283,20 +3041,27 @@ ClangToolchain::compile_c_source(const std::filesystem::path& source_c,
                                  const std::filesystem::path& depfile) const {
     auto args = c_source_compile_args(source_c, output_obj, opts, depfile);
     detail::prepend_wrapper(args, opts);
-    return detail::run_checked(runner, std::move(args), "compile C source");
+    const std::size_t preserve = opts.wrapper.empty() ? 1 : 2;
+    return detail::run_checked(runner, std::move(args), "compile C source", config_.env_overrides,
+                               config_.msvc_abi, detail::ResponseFileSyntax::Gnu, preserve);
 }
 
 std::expected<void, std::string>
 ClangToolchain::check_source(const std::filesystem::path& source,
                              std::span<const ModuleMapping> module_deps, const CompileOptions& opts,
                              argo::process::ProcessRunner& runner) const {
-    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts), "-stdlib=libc++"};
-    append_user_compile_flags(args, opts, /*include_codegen_opt=*/false);
+    std::vector<std::string> args = {config_.compiler, cxx_std_flag(opts)};
+    if (!config_.msvc_abi) {
+        args.emplace_back("-stdlib=libc++");
+    }
+    append_user_compile_flags(args, opts, /*include_codegen_opt=*/false, config_.msvc_abi);
     append_module_files(args, module_deps);
     args.push_back("-fsyntax-only");
     args.push_back(source.string());
     detail::prepend_wrapper(args, opts);
-    return detail::run_checked(runner, std::move(args), "check source");
+    const std::size_t preserve = opts.wrapper.empty() ? 1 : 2;
+    return detail::run_checked(runner, std::move(args), "check source", config_.env_overrides,
+                               config_.msvc_abi, detail::ResponseFileSyntax::Gnu, preserve);
 }
 
 std::expected<void, std::string>
@@ -2306,7 +3071,10 @@ ClangToolchain::link_executable(std::span<const std::filesystem::path> objects,
     if (objects.empty()) {
         return std::unexpected("no object files to link");
     }
-    std::vector<std::string> args = {config_.compiler, "-stdlib=libc++"};
+    std::vector<std::string> args = {config_.compiler};
+    if (!config_.msvc_abi) {
+        args.emplace_back("-stdlib=libc++");
+    }
     if (!opts.target_triple.empty()) {
         args.push_back("--target=" + opts.target_triple);
     }
@@ -2318,8 +3086,12 @@ ClangToolchain::link_executable(std::span<const std::filesystem::path> objects,
     }
     append_clang_lto_flag(args, opts);
     append_clang_pgo_flags(args, opts);
+    if (config_.msvc_abi && !detail::has_explicit_clang_ms_runtime_flag(opts.flags)) {
+        args.emplace_back(detail::clang_ms_runtime_flag(opts));
+    }
     for (const auto& flag : opts.flags) {
-        if (flag.starts_with("-fsanitize=")) {
+        if (flag.starts_with("-fsanitize=") ||
+            (config_.msvc_abi && flag.starts_with("-fms-runtime-lib="))) {
             args.push_back(flag);
         }
     }
@@ -2328,11 +3100,12 @@ ClangToolchain::link_executable(std::span<const std::filesystem::path> objects,
     for (const auto& obj : objects) {
         args.push_back(obj.string());
     }
-    detail::append_link_dirs_and_libs(args, opts);
+    detail::append_link_dirs_and_libs(args, opts, config_.msvc_abi);
     args.push_back("-o");
     args.push_back(output_exe.string());
 
-    return detail::run_checked(runner, std::move(args), "link executable");
+    return detail::run_checked(runner, std::move(args), "link executable", config_.env_overrides,
+                               config_.msvc_abi, detail::ResponseFileSyntax::Gnu, 1);
 }
 
 std::expected<void, std::string>
@@ -2342,8 +3115,16 @@ ClangToolchain::link_shared_lib(std::span<const std::filesystem::path> objects,
     if (objects.empty()) {
         return std::unexpected("no object files to link");
     }
-    std::vector<std::string> args = {config_.compiler, "-stdlib=libc++", "-shared"};
-    if (const auto fname = output_so.filename().string(); !fname.empty()) {
+    std::vector<std::string> args = {config_.compiler};
+    if (!config_.msvc_abi) {
+        args.emplace_back("-stdlib=libc++");
+    }
+    args.emplace_back("-shared");
+    if (config_.msvc_abi) {
+        auto implib = output_so;
+        implib.replace_extension(".lib");
+        args.push_back("-Wl,/IMPLIB:" + implib.string());
+    } else if (const auto fname = output_so.filename().string(); !fname.empty()) {
 #ifdef __APPLE__
         args.push_back("-Wl,-install_name,@rpath/" + fname);
 #else
@@ -2365,8 +3146,12 @@ ClangToolchain::link_shared_lib(std::span<const std::filesystem::path> objects,
     }
     append_clang_lto_flag(args, opts);
     append_clang_pgo_flags(args, opts);
+    if (config_.msvc_abi && !detail::has_explicit_clang_ms_runtime_flag(opts.flags)) {
+        args.emplace_back(detail::clang_ms_runtime_flag(opts));
+    }
     for (const auto& flag : opts.flags) {
-        if (flag.starts_with("-fsanitize=")) {
+        if (flag.starts_with("-fsanitize=") ||
+            (config_.msvc_abi && flag.starts_with("-fms-runtime-lib="))) {
             args.push_back(flag);
         }
     }
@@ -2375,12 +3160,30 @@ ClangToolchain::link_shared_lib(std::span<const std::filesystem::path> objects,
     for (const auto& obj : objects) {
         args.push_back(obj.string());
     }
-    detail::append_link_dirs_and_libs(args, opts);
+    detail::append_link_dirs_and_libs(args, opts, config_.msvc_abi);
     args.push_back("-o");
     args.push_back(output_so.string());
 
-    return detail::run_checked(runner, std::move(args), "link shared library");
+    return detail::run_checked(runner, std::move(args), "link shared library",
+                               config_.env_overrides, config_.msvc_abi,
+                               detail::ResponseFileSyntax::Gnu, 1);
 }
+
+namespace {
+
+[[nodiscard]] bool is_msvc_lib_archiver(std::string_view archiver) noexcept {
+    const auto sep = archiver.find_last_of("/\\");
+    const std::string_view fname =
+        (sep == std::string_view::npos) ? archiver : archiver.substr(sep + 1);
+    std::string low;
+    low.reserve(fname.size());
+    for (const char c : fname) {
+        low.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    }
+    return low == "lib" || low == "lib.exe" || low == "llvm-lib" || low == "llvm-lib.exe";
+}
+
+} // namespace
 
 std::expected<void, std::string>
 ClangToolchain::archive_static_lib(std::span<const std::filesystem::path> objects,
@@ -2390,10 +3193,32 @@ ClangToolchain::archive_static_lib(std::span<const std::filesystem::path> object
         return std::unexpected("no object files to archive");
     }
 
-    // Remove any pre-existing archive before creating a thin archive (`ar rcsT`),
-    // because GNU `ar` refuses to convert a regular archive into a thin archive in-place.
+    // Remove any pre-existing archive before creating a thin/COFF archive.
     std::error_code ec;
     std::filesystem::remove(output_archive, ec);
+
+    if (config_.msvc_abi) {
+        const std::string archiver = config_.archiver.empty() ? "llvm-lib" : config_.archiver;
+        if (is_msvc_lib_archiver(archiver)) {
+            std::vector<std::string> args = {archiver, "/nologo",
+                                             "/OUT:" + output_archive.string()};
+            args.reserve(args.size() + objects.size());
+            for (const auto& obj : objects) {
+                args.push_back(obj.string());
+            }
+            return detail::run_checked(runner, std::move(args), "archive static library",
+                                       config_.env_overrides, /*allow_rsp_spill=*/true,
+                                       detail::ResponseFileSyntax::Windows, 1);
+        }
+        std::vector<std::string> args = {archiver, "rcs", output_archive.string()};
+        args.reserve(args.size() + objects.size());
+        for (const auto& obj : objects) {
+            args.push_back(obj.string());
+        }
+        return detail::run_checked(runner, std::move(args), "archive static library",
+                                   config_.env_overrides, /*allow_rsp_spill=*/true,
+                                   detail::ResponseFileSyntax::Gnu, 1);
+    }
 
     std::vector<std::string> args = {"ar", "rcsT", output_archive.string()};
     args.reserve(args.size() + objects.size());
@@ -2412,9 +3237,33 @@ ClangToolchain::archive_standalone_lib(std::span<const std::filesystem::path> ob
         return std::unexpected("no object files to archive");
     }
 
-    // Remove any pre-existing archive (including thin archives) before creating a standalone `.a`.
+    // Remove any pre-existing archive (including thin archives) before creating a standalone archive.
     std::error_code ec;
     std::filesystem::remove(output_archive, ec);
+
+    if (config_.msvc_abi) {
+        const std::string archiver = config_.archiver.empty() ? "llvm-lib" : config_.archiver;
+        if (is_msvc_lib_archiver(archiver)) {
+            std::vector<std::string> args = {archiver, "/nologo",
+                                             "/OUT:" + output_archive.string()};
+            args.reserve(args.size() + objects.size());
+            for (const auto& obj : objects) {
+                args.push_back(obj.string());
+            }
+            return detail::run_checked(runner, std::move(args),
+                                       "archive standalone static library", config_.env_overrides,
+                                       /*allow_rsp_spill=*/true,
+                                       detail::ResponseFileSyntax::Windows, 1);
+        }
+        std::vector<std::string> args = {archiver, "rcs", output_archive.string()};
+        args.reserve(args.size() + objects.size());
+        for (const auto& obj : objects) {
+            args.push_back(obj.string());
+        }
+        return detail::run_checked(runner, std::move(args), "archive standalone static library",
+                                   config_.env_overrides, /*allow_rsp_spill=*/true,
+                                   detail::ResponseFileSyntax::Gnu, 1);
+    }
 
     std::vector<std::string> args = {"ar", "rcs", output_archive.string()};
     args.reserve(args.size() + objects.size());

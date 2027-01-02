@@ -5,6 +5,8 @@ import argo.process;
 import argo.process.posix;
 import argo.scanner;
 import argo.scan_deps;
+import argo.toolchain;
+import argo.toolchain.vs_env;
 
 namespace {
 
@@ -212,11 +214,20 @@ int main() {
                    "ClangScanDeps mode fails cleanly when clang-scan-deps is missing");
     }
 
-    // 5. Optional live clang-scan-deps-21 integration check (if installed on host)
+    // 5. Optional live clang-scan-deps integration check (if installed on host)
     if (const auto live_bin = argo::scanner::discover_clang_scan_deps(); live_bin) {
         const auto tmp = argo::test::TempDir::create("scan-deps-live");
         ctx.expect(tmp.has_value(), "created temp dir for live clang-scan-deps test");
         if (tmp) {
+            std::string live_compiler = "clang++-21";
+            std::string_view live_stdlib;
+            std::map<std::string, std::string> live_env;
+            if (const auto cfg = argo::toolchain::discover_clang_config()) {
+                live_compiler = cfg->compiler;
+                live_stdlib = cfg->msvc_abi ? "msvc-stl" : "libc++";
+                live_env = cfg->env_overrides;
+            }
+
             const auto file = tmp->path() / "cond.cppm";
             const std::string src = "export module demo.cond:part;\n"
                                     "import std;\n"
@@ -228,7 +239,8 @@ int main() {
             argo::process::PosixProcessRunner posix;
             const std::vector<std::string> with_def = {"-DUSE_EXTRA"};
             const auto r_on = argo::scanner::scan_file_dual_engine(
-                file, src, ScannerMode::Auto, "clang++-21", with_def, *live_bin, posix);
+                file, src, ScannerMode::Auto, live_compiler, with_def, *live_bin, posix, "c++23",
+                live_stdlib, live_env);
             ctx.expect(r_on.has_value() && r_on->used_p1689,
                        "live clang-scan-deps runs on conditional file with -DUSE_EXTRA");
             if (r_on) {
@@ -241,7 +253,8 @@ int main() {
 
             const std::vector<std::string> no_def;
             const auto r_off = argo::scanner::scan_file_dual_engine(
-                file, src, ScannerMode::Auto, "clang++-21", no_def, *live_bin, posix);
+                file, src, ScannerMode::Auto, live_compiler, no_def, *live_bin, posix, "c++23",
+                live_stdlib, live_env);
             ctx.expect(r_off.has_value() && r_off->used_p1689,
                        "live clang-scan-deps runs without -DUSE_EXTRA");
             if (r_off) {
@@ -261,8 +274,8 @@ int main() {
                        "wrote mod20.cppm");
             const std::vector<std::string> use_a = {"-DUSE_A"};
             const auto r_20 = argo::scanner::scan_file_dual_engine(
-                mod20_file, mod20_src, ScannerMode::Auto, "clang++-21", use_a, *live_bin, posix,
-                "c++20");
+                mod20_file, mod20_src, ScannerMode::Auto, live_compiler, use_a, *live_bin, posix,
+                "c++20", live_stdlib, live_env);
             ctx.expect(r_20.has_value() && r_20->used_p1689,
                        "live clang-scan-deps runs cleanly with cxx_standard='c++20'");
             if (r_20) {
@@ -272,7 +285,7 @@ int main() {
             }
 
             const auto r_26 = argo::scanner::scan_file_p1689(
-                mod20_file, "clang++-21", use_a, *live_bin, posix, "c++26");
+                mod20_file, live_compiler, use_a, *live_bin, posix, "c++26", live_stdlib, live_env);
             ctx.expect(r_26.has_value() && r_26->exported_module.has_value() &&
                            *r_26->exported_module == "demo.cpp20",
                        "live scan_file_p1689 runs cleanly with cxx_standard='c++26'");
@@ -332,6 +345,150 @@ int main() {
                        "scan_file_dual_engine with c++26 emits -std=c++26");
         }
     }
+
+    // 7. Windows MSVC ABI scan_file_p1689, clang-cl scan, scan_file_p1689_msvc (mocked),
+    //    and UTF-8 BOM tolerance
+    {
+        auto has_token = [](const std::vector<std::string>& args, std::string_view needle) {
+            return std::ranges::find(args, needle) != args.end();
+        };
+
+        // UTF-8 BOM in P1689R5 JSON
+        const std::string bom_json =
+            "\xEF\xBB\xBF{\"version\":1,\"rules\":[{\"provides\":[{\"logical-name\":\"bom.mod\"}]}]}";
+        const auto bom_parsed = argo::scanner::parse_p1689_json(bom_json);
+        ctx.expect(bom_parsed.has_value() && bom_parsed->exported_module == "bom.mod",
+                   "parse_p1689_json strips optional UTF-8 BOM");
+
+        MockScanDepsRunner runner;
+        runner.scan_stdout = R"({
+            "version": 1,
+            "rules": [{
+                "provides": [{"logical-name": "win.mod", "is-interface": true}],
+                "requires": [{"logical-name": "mod_win"}]
+            }]
+        })";
+
+        const std::vector<std::string> win_flags = {"/DWIN_MODE"};
+        const std::map<std::string, std::string> env_ov = {{"INCLUDE", R"(C:\VS\include)"}};
+
+        // Windows Clang MSVC ABI omits -stdlib=libc++ and uses NUL + forwards env_overrides
+        ctx.expect(argo::scanner::scan_file_p1689("src/w.cppm", "clang++.exe", win_flags,
+                                                  "clang-scan-deps.exe", runner, "c++23",
+                                                  "msvc-stl", env_ov)
+                       .has_value(),
+                   "scan_file_p1689 with msvc-stl succeeds");
+        // clang-cl driver uses /nologo /std:c++23preview /c /FoNUL
+        ctx.expect(argo::scanner::scan_file_p1689("src/w.cppm", "clang-cl.exe", win_flags,
+                                                  "clang-scan-deps.exe", runner, "c++23",
+                                                  "msvc-stl", env_ov)
+                       .has_value(),
+                   "scan_file_p1689 with clang-cl succeeds");
+        // MSVC cl /scanDependencies
+        ctx.expect(argo::scanner::scan_file_p1689_msvc("src/w.cppm", R"(C:\VS\cl.exe)", win_flags,
+                                                       runner, "c++23", env_ov, true)
+                       .has_value(),
+                   "scan_file_p1689_msvc succeeds");
+        // scan_file_dual_engine auto-routes cl.exe to /scanDependencies without clang-scan-deps
+        const std::string cond_src =
+            "export module win.mod;\n#ifdef WIN_MODE\nimport mod_win;\n#endif\n";
+        const auto msvc_dual = argo::scanner::scan_file_dual_engine(
+            "src/w.cppm", cond_src, ScannerMode::Auto, R"(C:\VS\cl.exe)", win_flags, "", runner,
+            "c++23", "msvc-stl", env_ov);
+        ctx.expect(msvc_dual.has_value() && msvc_dual->used_p1689 && !msvc_dual->warning,
+                   "scan_file_dual_engine auto-routes cl.exe to /scanDependencies");
+
+        ctx.expect_eq(runner.recorded.size(), std::size_t{4}, "4 Windows scan commands recorded");
+        if (runner.recorded.size() == 4) {
+            const auto& win_clang = runner.recorded[0];
+            ctx.expect(!has_token(win_clang.args, "-stdlib=libc++"),
+                       "msvc-stl scan_file_p1689 omits -stdlib=libc++");
+            ctx.expect(has_token(win_clang.args, "NUL"),
+                       "msvc-stl scan_file_p1689 uses NUL instead of /dev/null");
+            ctx.expect(win_clang.env_overrides.contains("INCLUDE"),
+                       "scan_file_p1689 forwards env_overrides");
+
+            const auto& win_ccl = runner.recorded[1];
+            ctx.expect(has_token(win_ccl.args, "/std:c++23preview") &&
+                           has_token(win_ccl.args, "/FoNUL"),
+                       "clang-cl scan_file_p1689 uses MSVC flags and /FoNUL");
+
+            const auto& msvc_cmd = runner.recorded[2];
+            ctx.expect(has_token(msvc_cmd.args, "/scanDependencies") &&
+                           has_token(msvc_cmd.args, "/TP") &&
+                           has_token(msvc_cmd.args, "/std:c++23preview") &&
+                           has_token(msvc_cmd.args, "/FoNUL"),
+                       "scan_file_p1689_msvc emits /TP /std:c++23preview /scanDependencies /FoNUL");
+            ctx.expect(msvc_cmd.env_overrides.contains("INCLUDE"),
+                       "scan_file_p1689_msvc forwards env_overrides");
+
+            const auto& dual_msvc = runner.recorded[3];
+            ctx.expect(has_token(dual_msvc.args, "/scanDependencies"),
+                       "dual-engine cl.exe invoked /scanDependencies directly");
+        }
+    }
+
+#ifdef _WIN32
+    // 8. Live VS 18 MSVC `cl.exe /scanDependencies` and `clang-cl` P1689R5 scanning
+    {
+        argo::process::PosixProcessRunner live;
+        if (const auto vs = argo::toolchain::discover_vs_env(live)) {
+            const auto tmp = argo::test::TempDir::create("scan-deps-msvc-live");
+            ctx.expect(tmp.has_value(), "created temp dir for live MSVC /scanDependencies test");
+            if (tmp) {
+                const auto file = tmp->path() / "msvc_cond.cppm";
+                const std::string src = "export module msvc.cond:part;\n"
+                                        "import std;\n"
+                                        "#ifdef USE_EXTRA\n"
+                                        "import extra.mod;\n"
+                                        "#endif\n";
+                ctx.expect(argo::fs::write_text_file(file, src).has_value(),
+                           "wrote msvc_cond.cppm");
+
+                const std::vector<std::string> with_def = {"/DUSE_EXTRA"};
+                const auto on_res = argo::scanner::scan_file_dual_engine(
+                    file, src, ScannerMode::Auto, vs->cl_exe.string(), with_def, "", live, "c++23",
+                    "msvc-stl", vs->env_overrides);
+                ctx.expect(on_res.has_value() && on_res->used_p1689,
+                           "live MSVC /scanDependencies runs with /DUSE_EXTRA");
+                if (on_res) {
+                    ctx.expect(on_res->deps.is_partition &&
+                                   on_res->deps.primary_module == "msvc.cond",
+                               "live MSVC P1689R5 detects partition");
+                    const bool has_extra = std::ranges::find(on_res->deps.imports, "extra.mod") !=
+                                           on_res->deps.imports.end();
+                    ctx.expect(has_extra,
+                               "live MSVC P1689R5 includes extra.mod when /DUSE_EXTRA is defined");
+                }
+
+                const std::vector<std::string> no_def;
+                const auto off_res = argo::scanner::scan_file_p1689_msvc(
+                    file, vs->cl_exe.string(), no_def, live, "c++23", vs->env_overrides);
+                ctx.expect(off_res.has_value(),
+                           "live MSVC /scanDependencies runs without /DUSE_EXTRA");
+                if (off_res) {
+                    const bool has_extra = std::ranges::find(off_res->imports, "extra.mod") !=
+                                           off_res->imports.end();
+                    ctx.expect(!has_extra,
+                               "live MSVC P1689R5 excludes extra.mod when /DUSE_EXTRA is absent");
+                }
+
+                // Also live-verify clang-scan-deps with clang-cl.exe
+                const auto llvm = argo::toolchain::discover_windows_llvm_tools(vs->install_dir);
+                if (!llvm.clang_cl_exe.empty() && !llvm.clang_scan_deps_exe.empty()) {
+                    const auto ccl_scan = argo::scanner::scan_file_p1689(
+                        file, llvm.clang_cl_exe.string(), with_def,
+                        llvm.clang_scan_deps_exe.string(), live, "c++23", "msvc-stl",
+                        vs->env_overrides);
+                    ctx.expect(ccl_scan.has_value() && ccl_scan->is_partition &&
+                                   std::ranges::find(ccl_scan->imports, "extra.mod") !=
+                                       ccl_scan->imports.end(),
+                               "live clang-scan-deps with clang-cl resolves conditional import");
+                }
+            }
+        }
+    }
+#endif
 
     return ctx.summary();
 }

@@ -33,6 +33,10 @@ class GccToolchain final : public Toolchain {
   public:
     explicit GccToolchain(GccConfig config);
 
+    [[nodiscard]] std::string_view toolchain_id() const noexcept override {
+        return "gcc";
+    }
+
     [[nodiscard]] std::string_view module_extension() const noexcept override {
         return ".gcm";
     }

@@ -107,10 +107,24 @@ int main() {
     const auto debug_opts = CompileOptions::for_profile(BuildProfile::Debug);
     const auto release_opts = CompileOptions::for_profile(BuildProfile::Release);
 
-    // 1. module_extension() & deterministic fingerprints
+    // 1. Extended Toolchain virtual methods, module_extension() & deterministic fingerprints
     {
+        ctx.expect_eq(tc.toolchain_id(), std::string_view("gcc"),
+                      "GccToolchain::toolchain_id() returns gcc");
         ctx.expect_eq(tc.module_extension(), std::string_view(".gcm"),
                       "GccToolchain::module_extension() returns .gcm");
+        ctx.expect_eq(tc.object_extension(), std::string_view(".o"),
+                      "GccToolchain::object_extension() returns .o");
+        ctx.expect_eq(tc.exe_extension(), std::string_view(""),
+                      "GccToolchain::exe_extension() returns empty");
+        ctx.expect_eq(tc.static_lib_filename("demo"), std::string("libdemo.a"),
+                      "GccToolchain::static_lib_filename() returns libdemo.a");
+        ctx.expect_eq(tc.import_lib_filename("demo"), std::string(""),
+                      "GccToolchain::import_lib_filename() returns empty");
+        ctx.expect(tc.depfile_format() == argo::toolchain::DepfileFormat::Makefile,
+                   "GccToolchain::depfile_format() returns Makefile");
+        ctx.expect(!tc.uses_msvc_flags(), "GccToolchain::uses_msvc_flags() returns false");
+        ctx.expect(tc.env_overrides().empty(), "GccToolchain::env_overrides() is empty");
 
         const auto fp_debug = tc.fingerprint(debug_opts);
         const auto fp_release = tc.fingerprint(release_opts);

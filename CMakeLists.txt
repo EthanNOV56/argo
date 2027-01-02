@@ -195,14 +195,17 @@ target_link_libraries(argo_mod_toml
     PRIVATE argo_options
 )
 
-# Layer 1: argo-compiler (module scanner, P1689R5 scan-deps, Clang/GCC toolchains, compdb)
+# Layer 1: argo-compiler (module scanner, P1689R5 scan-deps, VS env, Clang/GCC/MSVC/Clang-cl toolchains, compdb)
 add_library(argo_mod_compiler STATIC)
 target_sources(argo_mod_compiler
     PUBLIC FILE_SET CXX_MODULES FILES
         crates/argo-compiler/src/scanner.cppm
+        crates/argo-compiler/src/vs_env.cppm
         crates/argo-compiler/src/scan_deps.cppm
         crates/argo-compiler/src/toolchain.cppm
         crates/argo-compiler/src/gcc_toolchain.cppm
+        crates/argo-compiler/src/msvc_toolchain.cppm
+        crates/argo-compiler/src/clang_cl_toolchain.cppm
         crates/argo-compiler/src/compdb.cppm
 )
 target_link_libraries(argo_mod_compiler

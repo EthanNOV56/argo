@@ -6,6 +6,7 @@ import argo.fs;
 import argo.process;
 import argo.test;
 import argo.toolchain;
+import argo.toolchain.msvc;
 
 namespace {
 
@@ -213,8 +214,163 @@ int main() {
                            content_after_build->contains("main.cpp") &&
                            content_after_build->contains("unit_t.cpp") &&
                            content_after_build->contains("bench_b.cpp") &&
-                           content_after_build->contains("-I" + (proj / "src").string()),
+                           content_after_build->contains(
+                               argo::compdb::json_quote("-I" + (proj / "src").string())),
                        "build_project compdb includes tests/, benches/, and -I<proj>/src");
+        }
+    }
+
+    // 6. MSVC clangd BMI flag sanitization (unit tests + MsvcToolchain compdb integration)
+    {
+        auto has_arg = [](const std::vector<std::string>& v, std::string_view needle) {
+            return std::ranges::find(v, needle) != v.end();
+        };
+
+        const std::vector<std::string> raw_msvc_args = {
+            R"(C:\VS\bin\cl.exe)",
+            "/nologo",
+            "/c",
+            "/TP",
+            "/std:c++23preview",
+            "/utf-8",
+            "/EHsc",
+            "/permissive-",
+            "/Iinclude",
+            "/external:W0",
+            "/external:I",
+            R"(C:\ext\inc)",
+            "/DENABLE_LOG=1",
+            "/interface",
+            "/internalPartition",
+            "/ifcOnly",
+            "/ifcOutput",
+            R"(target\debug\ifc\math.ifc)",
+            "/ifcOutput:target/debug/ifc/alt.ifc",
+            "/reference",
+            R"(std=target\debug\std\std.ifc)",
+            "-reference:math=target/debug/ifc/math.ifc",
+            "/ifcSearchDir",
+            "target/debug/ifc",
+            "/ifcSearchDir:target/debug/ifc2",
+            "/sourceDependencies",
+            R"(target\debug\obj\math.dep.json)",
+            "/sourceDependencies:target/debug/obj/alt.dep.json",
+            "/Fo" R"(target\debug\obj\math.obj)",
+            R"(src\math.cppm)",
+        };
+
+        const auto cleaned = argo::compdb::sanitize_msvc_args_for_clangd(raw_msvc_args);
+        ctx.expect(has_arg(cleaned, R"(C:\VS\bin\cl.exe)"), "preserves cl.exe");
+        ctx.expect(has_arg(cleaned, "/std:c++23preview"), "preserves /std:c++23preview");
+        ctx.expect(has_arg(cleaned, "/utf-8") && has_arg(cleaned, "/EHsc") &&
+                       has_arg(cleaned, "/permissive-"),
+                   "preserves baseline MSVC flags");
+        ctx.expect(has_arg(cleaned, "/Iinclude") && has_arg(cleaned, "/external:I") &&
+                       has_arg(cleaned, R"(C:\ext\inc)") && has_arg(cleaned, "/DENABLE_LOG=1"),
+                   "preserves includes, external includes, and defines");
+        ctx.expect(has_arg(cleaned, R"(src\math.cppm)"), "preserves source file");
+
+        ctx.expect(!has_arg(cleaned, "/interface"), "strips /interface");
+        ctx.expect(!has_arg(cleaned, "/internalPartition"), "strips /internalPartition");
+        ctx.expect(!has_arg(cleaned, "/ifcOnly"), "strips /ifcOnly");
+        ctx.expect(!has_arg(cleaned, "/ifcOutput") &&
+                       !has_arg(cleaned, R"(target\debug\ifc\math.ifc)") &&
+                       !has_arg(cleaned, "/ifcOutput:target/debug/ifc/alt.ifc"),
+                   "strips /ifcOutput forms and argument");
+        ctx.expect(!has_arg(cleaned, "/reference") &&
+                       !has_arg(cleaned, R"(std=target\debug\std\std.ifc)") &&
+                       !has_arg(cleaned, "-reference:math=target/debug/ifc/math.ifc"),
+                   "strips /reference forms and argument");
+        ctx.expect(!has_arg(cleaned, "/ifcSearchDir") &&
+                       !has_arg(cleaned, "target/debug/ifc") &&
+                       !has_arg(cleaned, "/ifcSearchDir:target/debug/ifc2"),
+                   "strips /ifcSearchDir forms and argument");
+        ctx.expect(!has_arg(cleaned, "/sourceDependencies") &&
+                       !has_arg(cleaned, R"(target\debug\obj\math.dep.json)") &&
+                       !has_arg(cleaned, "/sourceDependencies:target/debug/obj/alt.dep.json"),
+                   "strips /sourceDependencies forms and argument");
+
+        // `format_compile_commands` automatically sanitizes MSVC `cl.exe` entries
+        // while keeping `clang++` / `clang-cl` module flags intact
+        const std::vector<argo::compdb::CompileCommand> mixed_entries = {
+            argo::compdb::CompileCommand{
+                .directory = R"(C:\repo)",
+                .file = R"(C:\repo\src\math.cppm)",
+                .arguments = raw_msvc_args,
+            },
+            argo::compdb::CompileCommand{
+                .directory = R"(C:\repo)",
+                .file = R"(C:\repo\src\main.cpp)",
+                .arguments = {R"(C:\LLVM\bin\clang-cl.exe)", "/std:c++23preview", "-Xclang",
+                              "-fmodule-file=math=math.pcm", "/c", "src/main.cpp"},
+            },
+        };
+        const auto formatted = argo::compdb::format_compile_commands(mixed_entries);
+        ctx.expect(!formatted.contains("\"/interface\""),
+                   "format_compile_commands strips /interface from cl.exe entry");
+        ctx.expect(!formatted.contains("\"/ifcOutput\""),
+                   "format_compile_commands strips /ifcOutput from cl.exe entry");
+        ctx.expect(!formatted.contains("\"/reference\""),
+                   "format_compile_commands strips /reference from cl.exe entry");
+        ctx.expect(!formatted.contains("\"/sourceDependencies\""),
+                   "format_compile_commands strips /sourceDependencies from cl.exe entry");
+        ctx.expect(formatted.contains("\"/std:c++23preview\""),
+                   "format_compile_commands keeps /std:c++23preview");
+        ctx.expect(formatted.contains("-fmodule-file=math=math.pcm"),
+                   "format_compile_commands leaves clang-cl module flags untouched");
+
+        // End-to-end `generate_compdb` using MsvcToolchain
+        auto tmp = argo::test::TempDir::create("compdb_msvc_test");
+        ctx.expect(tmp.has_value(), "TempDir created for compdb_msvc_test");
+        if (tmp) {
+            const auto proj = tmp->path() / "msvc_ide_app";
+            ctx.expect(argo::cmd::new_project(proj, argo::cmd::ProjectKind::Bin).has_value(),
+                       "scaffold msvc_ide_app");
+            ctx.expect(argo::fs::write_text_file(
+                           proj / "Argo.toml",
+                           "[package]\nname = \"msvc_ide_app\"\nversion = \"0.1.0\"\n"
+                           "[build]\ndefines = [\"MSVC_IDE=1\"]\n")
+                           .has_value(),
+                       "write Argo.toml for MSVC compdb");
+            ctx.expect(argo::fs::write_text_file(
+                           proj / "src" / "math.cppm",
+                           "export module msvc.math;\nexport int sq(int x) { return x * x; }\n")
+                           .has_value(),
+                       "write math.cppm");
+            ctx.expect(argo::fs::write_text_file(
+                           proj / "src" / "main.cpp",
+                           "import std;\nimport msvc.math;\nint main() { return sq(0); }\n")
+                           .has_value(),
+                       "write main.cpp");
+
+            argo::toolchain::MsvcConfig msvc_cfg;
+            msvc_cfg.compiler = R"(C:\VS\bin\cl.exe)";
+            msvc_cfg.linker = R"(C:\VS\bin\link.exe)";
+            msvc_cfg.archiver = R"(C:\VS\bin\lib.exe)";
+            msvc_cfg.std_ixx = R"(C:\VS\modules\std.ixx)";
+            msvc_cfg.msvc_version = "14.50.35717";
+            const argo::toolchain::MsvcToolchain msvc_tc(msvc_cfg);
+
+            ThreadSafeFakeRunner fake;
+            const auto out_json = proj / "compile_commands.json";
+            const auto res = argo::build::generate_compdb(
+                proj, argo::toolchain::BuildProfile::Debug, out_json, msvc_tc, fake, 2);
+            ctx.expect(res.has_value(), "generate_compdb with MsvcToolchain succeeds");
+
+            const auto content = argo::fs::read_text_file(out_json);
+            ctx.expect(content.has_value(), "MSVC compile_commands.json written");
+            if (content) {
+                ctx.expect(content->contains("math.cppm") && content->contains("main.cpp"),
+                           "MSVC compdb includes math.cppm and main.cpp");
+                ctx.expect(content->contains("/std:c++23preview") &&
+                               content->contains("/DMSVC_IDE=1"),
+                           "MSVC compdb retains /std:c++23preview and defines");
+                ctx.expect(!content->contains("\"/interface\"") &&
+                               !content->contains("\"/ifcOutput\"") &&
+                               !content->contains("\"/reference\"") &&
+                               !content->contains("\"/sourceDependencies\""),
+                           "MSVC compdb strips clangd-incompatible MSVC BMI flags");
+            }
         }
     }
 
