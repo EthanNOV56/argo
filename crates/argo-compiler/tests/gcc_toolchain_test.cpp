@@ -1,5 +1,6 @@
 import std;
 import argo.test;
+import argo.test.support;
 import argo.fs;
 import argo.process;
 import argo.process.native;
@@ -67,24 +68,9 @@ class FakeProcessRunner final : public argo::process::ProcessRunner {
     }
 };
 
-[[nodiscard]] bool has_arg(const std::vector<std::string>& args, std::string_view target) {
-    return std::ranges::find(args, target) != args.end();
-}
-
-[[nodiscard]] bool has_arg_prefix(const std::vector<std::string>& args, std::string_view prefix) {
-    return std::ranges::any_of(args,
-                               [prefix](const std::string& a) { return a.starts_with(prefix); });
-}
-
-[[nodiscard]] bool has_arg_pair(const std::vector<std::string>& args, std::string_view first,
-                                std::string_view second) {
-    for (std::size_t i = 0; i + 1 < args.size(); ++i) {
-        if (args[i] == first && args[i + 1] == second) {
-            return true;
-        }
-    }
-    return false;
-}
+using argo::test::has_arg;
+using argo::test::has_arg_pair;
+using argo::test::has_arg_prefix;
 
 } // namespace
 

@@ -49,6 +49,9 @@ dependencies = [
 [[package]]
 name = "argo-semver"
 version = "0.1.0"
+dependencies = [
+    "argo-core 0.1.0",
+]
 
 [[package]]
 name = "argo-toml"

@@ -1,5 +1,6 @@
 import std;
 import argo.test;
+import argo.test.support;
 import argo.fs;
 import argo.process;
 import argo.process.native;
@@ -479,16 +480,13 @@ void test_deterministic_tarball_and_adversarial_extraction(argo::test::Context& 
         const auto sym_stage = tmp->path() / "evil_sym";
         ctx.expect(argo::fs::create_directories(sym_stage / "pkg-1.0.0").has_value(),
                    "mkdir sym_stage");
-        std::error_code sym_ec;
-        std::filesystem::create_symlink("../../etc/passwd", sym_stage / "pkg-1.0.0" / "badlink",
-                                        sym_ec);
-        if (sym_ec) {
-#ifdef _WIN32
+        const auto sym_res =
+            argo::test::try_create_symlink("../../etc/passwd", sym_stage / "pkg-1.0.0" / "badlink");
+        if (sym_res.skipped()) {
             std::println("[SKIP] filesystem create_symlink test skipped on Windows: {}",
-                         sym_ec.message());
-#else
-            ctx.expect(!sym_ec, "created test symlink");
-#endif
+                         sym_res.detail);
+        } else if (!sym_res.created()) {
+            ctx.expect(false, std::format("created test symlink: {}", sym_res.detail));
         } else {
             const auto sym_tar = tmp->path() / "evil_symlink.tar.gz";
             run_cmd_ok(sym_stage, {"tar", "-czf", sym_tar.string(), "pkg-1.0.0"}, runner);

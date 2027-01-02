@@ -21,3 +21,6 @@ defines = ["_CRT_SECURE_NO_WARNINGS"]
 
 [target.'cfg(msvc)'.build]
 flags = ["/bigobj"]
+
+[dev-dependencies]
+argo-core = { workspace = true }

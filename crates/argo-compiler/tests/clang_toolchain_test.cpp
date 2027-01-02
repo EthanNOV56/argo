@@ -1,0 +1,1044 @@
+import std;
+import argo.test;
+import argo.test.support;
+import argo.toolchain.test_support;
+import argo.fs;
+import argo.process;
+import argo.process.native;
+import argo.toolchain;
+
+int main() {
+    argo::test::Context ctx;
+    using argo::test::FakeProcessRunner;
+    using argo::test::has_arg;
+    using argo::test::has_arg_pair;
+    using argo::test::has_arg_prefix;
+    using argo::toolchain::BuildProfile;
+    using argo::toolchain::ClangConfig;
+    using argo::toolchain::ClangToolchain;
+    using argo::toolchain::CompileOptions;
+    using argo::toolchain::ModuleMapping;
+
+    auto tmp = argo::test::TempDir::create("clang_toolchain");
+    ctx.expect(tmp.has_value(), "TempDir created for clang_toolchain");
+    if (!tmp) {
+        return ctx.summary();
+    }
+
+    const ClangToolchain tc = argo::test::make_fake_clang_toolchain();
+    const auto debug_opts = CompileOptions::for_profile(BuildProfile::Debug);
+    const auto release_opts = CompileOptions::for_profile(BuildProfile::Release);
+    const std::array<ModuleMapping, 1> std_only{ModuleMapping{"std", "/cache/std.pcm"}};
+
+    // 0. FNV-1a 64-bit hash & toolchain fingerprints
+    {
+        ctx.expect_eq(argo::toolchain::fnv1a_64(""), std::uint64_t{0xcbf29ce484222325ULL},
+                      "fnv1a_64 empty string matches offset basis");
+        ctx.expect_eq(argo::toolchain::fnv1a_64("foobar"), std::uint64_t{0x85944171f73967e8ULL},
+                      "fnv1a_64('foobar') matches official test vector");
+
+        const auto fp_debug = tc.fingerprint(debug_opts);
+        const auto fp_release = tc.fingerprint(release_opts);
+        ctx.expect_eq(fp_debug.size(), std::size_t{16}, "fingerprint is 16 hex chars");
+        ctx.expect(fp_debug != fp_release, "different CompileOptions yield different fingerprints");
+        ctx.expect_eq(tc.fingerprint(debug_opts), fp_debug, "fingerprint is deterministic");
+
+        // Default Release profile defines NDEBUG, while Debug does not
+        ctx.expect(has_arg(release_opts.defines, "NDEBUG"),
+                   "CompileOptions::for_profile(Release) defines NDEBUG by default");
+        ctx.expect(!has_arg(debug_opts.defines, "NDEBUG"),
+                   "CompileOptions::for_profile(Debug) does not define NDEBUG");
+        const auto rel_src_args =
+            tc.source_compile_args("src/main.cpp", "target/release/main.o", std_only, release_opts);
+        const auto dbg_src_args =
+            tc.source_compile_args("src/main.cpp", "target/debug/main.o", std_only, debug_opts);
+        ctx.expect(has_arg(rel_src_args, "-DNDEBUG"),
+                   "Release compile args include -DNDEBUG by default");
+        ctx.expect(!has_arg(dbg_src_args, "-DNDEBUG"),
+                   "Debug compile args omit -DNDEBUG by default");
+
+        // std_fingerprint ignores warning/include/define/link flags so projects share std.pcm!
+        auto warn_opts = debug_opts;
+        warn_opts.flags = {"-Wall", "-Wextra"};
+        warn_opts.include_dirs = {"include"};
+        warn_opts.defines = {"FOO=1"};
+        warn_opts.links = {"m"};
+        ctx.expect_eq(tc.std_fingerprint(warn_opts), tc.std_fingerprint(debug_opts),
+                      "std_fingerprint ignores non-ABI flags for cross-project sharing");
+
+        auto asan_opts = debug_opts;
+        asan_opts.flags = {"-fsanitize=address"};
+        ctx.expect(tc.std_fingerprint(asan_opts) != tc.std_fingerprint(debug_opts),
+                   "std_fingerprint invalidates on ABI/sanitizer flags");
+    }
+
+    // 1. ensure_std_module builds std.pcm and std.o in a SINGLE invocation when cache is missing
+    {
+        FakeProcessRunner fake;
+        const auto std_dir = tmp->path() / "std_cache";
+        const auto res = tc.ensure_std_module(std_dir, debug_opts, fake);
+        ctx.expect(res.has_value(), "ensure_std_module succeeds");
+        ctx.expect_eq(fake.recorded.size(), std::size_t{1},
+                      "ensure_std_module runs 1 combined command (Reduced BMI + obj)");
+
+        if (res && fake.recorded.size() == 1) {
+            ctx.expect_eq(res->pcm.string(), (std_dir / "std.pcm").string(), "std.pcm path");
+            ctx.expect_eq(res->obj.string(), (std_dir / "std.o").string(), "std.o path");
+
+            const auto& cmd = fake.recorded[0].args;
+            ctx.expect(has_arg(cmd, "clang++-21"), "uses configured compiler");
+            ctx.expect(has_arg(cmd, "-std=c++23"), "passes -std=c++23");
+            ctx.expect(has_arg(cmd, "-stdlib=libc++"), "passes -stdlib=libc++");
+            ctx.expect(has_arg(cmd, "-O0"), "Debug profile passes -O0");
+            ctx.expect(has_arg(cmd, "-g"), "Debug profile passes -g");
+            ctx.expect(has_arg(cmd, "-fmodules-reduced-bmi"), "passes -fmodules-reduced-bmi");
+            ctx.expect(has_arg(cmd, "-c"), "passes -c for combined obj codegen");
+            ctx.expect(has_arg(cmd, "c++-module"), "passes -x c++-module");
+            ctx.expect(has_arg(cmd, "-Wno-reserved-module-identifier"),
+                       "passes -Wno-reserved-module-identifier");
+            ctx.expect(has_arg(cmd, "-I/usr/lib/llvm-21/share/libc++/v1"),
+                       "passes -I<std.cppm parent>");
+        }
+    }
+
+    // 2. ensure_std_module skips commands if std.pcm, std.o, and matching .fingerprint exist
+    {
+        FakeProcessRunner fake;
+        const auto cached_dir = tmp->path() / "pre_cached";
+        ctx.expect(argo::fs::create_directories(cached_dir).has_value(), "create cache dir");
+        ctx.expect(argo::fs::write_text_file(cached_dir / "std.pcm", "fake").has_value(),
+                   "seed fake std.pcm");
+        ctx.expect(argo::fs::write_text_file(cached_dir / "std.o", "fake").has_value(),
+                   "seed fake std.o");
+        ctx.expect(
+            argo::fs::write_text_file(cached_dir / ".fingerprint", tc.std_fingerprint(release_opts))
+                .has_value(),
+            "seed matching std .fingerprint");
+
+        const auto res = tc.ensure_std_module(cached_dir, release_opts, fake);
+        ctx.expect(res.has_value(), "cached ensure_std_module succeeds");
+        ctx.expect_eq(fake.recorded.size(), std::size_t{0},
+                      "cached ensure_std_module invokes 0 commands");
+
+        const auto res_changed = tc.ensure_std_module(cached_dir, debug_opts, fake);
+        ctx.expect(res_changed.has_value(), "changed opts ensure_std_module succeeds");
+        ctx.expect_eq(fake.recorded.size(), std::size_t{1},
+                      "mismatched std fingerprint rebuilds std.pcm + std.o in 1 command");
+    }
+
+    // 3. precompile_module, compile_pcm_to_obj, and build_module_combined
+    {
+        FakeProcessRunner fake;
+        const std::array<ModuleMapping, 2> deps{
+            ModuleMapping{"std", "/cache/std.pcm"},
+            ModuleMapping{"math", "/cache/math.pcm"},
+        };
+
+        const auto pcm_res = tc.precompile_module("src/greet.cppm", "target/debug/pcm/greet.pcm",
+                                                  deps, debug_opts, fake);
+        ctx.expect(pcm_res.has_value(), "precompile_module succeeds");
+
+        const auto obj_res = tc.compile_pcm_to_obj(
+            "target/debug/pcm/greet.pcm", "target/debug/obj/greet.o", deps, debug_opts, fake);
+        ctx.expect(obj_res.has_value(), "compile_pcm_to_obj succeeds");
+
+        const auto comb_res =
+            tc.build_module_combined("src/leaf.cppm", "target/debug/pcm/leaf.pcm",
+                                     "target/debug/obj/leaf.o", deps, debug_opts, fake);
+        ctx.expect(comb_res.has_value(), "build_module_combined succeeds");
+
+        ctx.expect_eq(fake.recorded.size(), std::size_t{3}, "3 module commands recorded");
+        if (fake.recorded.size() == 3) {
+            const auto& pcm_cmd = fake.recorded[0].args;
+            ctx.expect(has_arg(pcm_cmd, "--precompile"), "precompile_module passes --precompile");
+            ctx.expect(has_arg(pcm_cmd, "-fmodule-file=std=/cache/std.pcm"),
+                       "precompile_module forwards std pcm");
+            ctx.expect(has_arg(pcm_cmd, "-fmodule-file=math=/cache/math.pcm"),
+                       "precompile_module forwards math pcm");
+
+            const auto& obj_cmd = fake.recorded[1].args;
+            ctx.expect(has_arg(obj_cmd, "-c"), "compile_pcm_to_obj passes -c");
+            ctx.expect(!has_arg(obj_cmd, "-stdlib=libc++"),
+                       "compile_pcm_to_obj omits -stdlib=libc++");
+            ctx.expect(has_arg(obj_cmd, "-fmodule-file=math=/cache/math.pcm"),
+                       "compile_pcm_to_obj forwards imported module pcms");
+
+            const auto& comb_cmd = fake.recorded[2].args;
+            ctx.expect(has_arg(comb_cmd, "-fmodules-reduced-bmi"),
+                       "build_module_combined passes -fmodules-reduced-bmi");
+            ctx.expect(has_arg(comb_cmd, "-c"), "build_module_combined passes -c");
+            ctx.expect(has_arg(comb_cmd, "c++-module"),
+                       "build_module_combined passes -x c++-module");
+        }
+    }
+
+    // 4. compile_source passes -fmodule-file=std=<pcm> and custom opt/debug flags
+    {
+        FakeProcessRunner fake;
+        CompileOptions custom_opts = CompileOptions::for_profile(BuildProfile::Release);
+        custom_opts.opt_level = 2;
+        custom_opts.debug = true;
+        const auto res =
+            tc.compile_source("src/main.cpp", "target/release/main.o", std_only, custom_opts, fake);
+        ctx.expect(res.has_value(), "compile_source succeeds");
+        ctx.expect_eq(fake.recorded.size(), std::size_t{1}, "compile_source runs 1 command");
+        if (fake.recorded.size() == 1) {
+            const auto& cmd = fake.recorded[0].args;
+            ctx.expect(has_arg(cmd, "-O2"), "passes custom -O2");
+            ctx.expect(has_arg(cmd, "-g"), "passes -g when debug == true");
+            ctx.expect(has_arg(cmd, "-DNDEBUG"), "Release base passes -DNDEBUG");
+            ctx.expect(has_arg(cmd, "-fmodule-file=std=/cache/std.pcm"),
+                       "passes -fmodule-file=std=<pcm>");
+            ctx.expect(has_arg(cmd, "-c"), "passes -c");
+            ctx.expect(has_arg(cmd, "src/main.cpp"), "passes source path");
+            ctx.expect(has_arg(cmd, "target/release/main.o"), "passes output obj path");
+        }
+    }
+
+    // 5. check_source passes -fsyntax-only and no -c / -o
+    {
+        FakeProcessRunner fake;
+        const auto res = tc.check_source("src/main.cpp", std_only, debug_opts, fake);
+        ctx.expect(res.has_value(), "check_source succeeds");
+        ctx.expect_eq(fake.recorded.size(), std::size_t{1}, "check_source runs 1 command");
+        if (fake.recorded.size() == 1) {
+            const auto& cmd = fake.recorded[0].args;
+            ctx.expect(has_arg(cmd, "-fsyntax-only"), "check_source passes -fsyntax-only");
+            ctx.expect(has_arg(cmd, "-fmodule-file=std=/cache/std.pcm"),
+                       "check_source passes -fmodule-file=std=<pcm>");
+            ctx.expect(has_arg(cmd, "src/main.cpp"), "check_source passes source path");
+            ctx.expect(!has_arg(cmd, "-c"), "check_source omits -c");
+            ctx.expect(!has_arg(cmd, "-o"), "check_source omits -o");
+        }
+    }
+
+    // 6. link_executable passes all objects, optional fast linker, and rejects empty list
+    {
+        FakeProcessRunner fake;
+        const std::vector<std::filesystem::path> empty_objs;
+        ctx.expect(
+            !tc.link_executable(empty_objs, "target/debug/app", debug_opts, fake).has_value(),
+            "link_executable rejects empty object list");
+
+        const std::vector<std::filesystem::path> objs = {"target/debug/main.o", "/cache/std.o"};
+        const auto res = tc.link_executable(objs, "target/debug/app", release_opts, fake);
+        ctx.expect(res.has_value(), "link_executable succeeds");
+        ctx.expect_eq(fake.recorded.size(), std::size_t{1}, "link_executable runs 1 command");
+        if (fake.recorded.size() == 1) {
+            const auto& cmd = fake.recorded[0].args;
+            ctx.expect(has_arg(cmd, "-stdlib=libc++"), "link passes -stdlib=libc++");
+            ctx.expect(!has_arg(cmd, "-g"), "Release link omits -g when debug == false");
+            ctx.expect(has_arg(cmd, "target/debug/main.o"), "link includes main.o");
+            ctx.expect(has_arg(cmd, "/cache/std.o"), "link includes std.o");
+            ctx.expect(has_arg(cmd, "target/debug/app"), "link includes output exe");
+        }
+
+        const ClangToolchain lld_tc(
+            ClangConfig{"clang++-21", "/usr/lib/llvm-21/share/libc++/v1/std.cppm", "lld", false});
+        ctx.expect(lld_tc.fingerprint(release_opts) != tc.fingerprint(release_opts),
+                   "configured fast linker changes toolchain fingerprint");
+        FakeProcessRunner lld_fake;
+        ctx.expect(
+            lld_tc.link_executable(objs, "target/debug/app", release_opts, lld_fake).has_value(),
+            "link_executable with lld succeeds");
+        if (lld_fake.recorded.size() == 1) {
+            ctx.expect(has_arg(lld_fake.recorded[0].args, "-fuse-ld=lld"),
+                       "fast linker passes -fuse-ld=lld");
+        }
+    }
+
+    // 7. archive_static_lib invokes thin archive `ar rcsT <archive> <objs...>` and rejects empty
+    {
+        FakeProcessRunner fake;
+        const std::vector<std::filesystem::path> empty_objs;
+        ctx.expect(
+            !tc.archive_static_lib(empty_objs, "target/debug/deps/libfoo.a", fake).has_value(),
+            "archive_static_lib rejects empty object list");
+
+        const std::vector<std::filesystem::path> objs = {"target/debug/deps/foo/obj/a.o",
+                                                         "target/debug/deps/foo/obj/b.o"};
+        const auto res = tc.archive_static_lib(objs, "target/debug/deps/libfoo.a", fake);
+        ctx.expect(res.has_value(), "archive_static_lib succeeds");
+        ctx.expect_eq(fake.recorded.size(), std::size_t{1}, "archive_static_lib runs 1 command");
+        if (fake.recorded.size() == 1) {
+            const auto& cmd = fake.recorded[0].args;
+            ctx.expect_eq(cmd.size(), std::size_t{5}, "ar command has 5 tokens");
+            if (cmd.size() == 5) {
+                ctx.expect_eq(cmd[0], std::string("ar"), "invokes ar");
+                ctx.expect_eq(cmd[1], std::string("rcsT"), "passes thin-archive rcsT flags");
+                ctx.expect_eq(cmd[2], std::string("target/debug/deps/libfoo.a"),
+                              "passes output archive path");
+                ctx.expect_eq(cmd[3], std::string("target/debug/deps/foo/obj/a.o"),
+                              "includes first object");
+                ctx.expect_eq(cmd[4], std::string("target/debug/deps/foo/obj/b.o"),
+                              "includes second object");
+            }
+        }
+    }
+
+    // 8. Non-zero compiler exit code propagates as std::unexpected
+    {
+        FakeProcessRunner fake;
+        fake.next_exit_code = 1;
+        const auto res =
+            tc.compile_source("src/main.cpp", "target/debug/main.o", std_only, debug_opts, fake);
+        ctx.expect(!res.has_value(), "non-zero compiler exit code fails compile_source");
+    }
+
+    // 9. Custom flags, includes, defines, links, and fingerprint invalidation
+    {
+        auto custom_opts = debug_opts;
+        custom_opts.flags = {"-Wall", "-fsanitize=address"};
+        custom_opts.include_dirs = {"include"};
+        custom_opts.defines = {"FOO=1"};
+        custom_opts.links = {"m", "-Wl,--as-needed"};
+
+        ctx.expect(tc.fingerprint(custom_opts) != tc.fingerprint(debug_opts),
+                   "custom flags change toolchain fingerprint");
+
+        const auto src_args =
+            tc.source_compile_args("src/main.cpp", "target/debug/main.o", std_only, custom_opts);
+        const auto has_arg = [](const std::vector<std::string>& v, std::string_view needle) {
+            return std::ranges::find(v, needle) != v.end();
+        };
+        ctx.expect(has_arg(src_args, "-Wall"), "source args include -Wall");
+        ctx.expect(has_arg(src_args, "-fsanitize=address"), "source args include -fsanitize");
+        ctx.expect(has_arg(src_args, "-Iinclude"), "source args include -Iinclude");
+        ctx.expect(has_arg(src_args, "-DFOO=1"), "source args include -DFOO=1");
+
+        FakeProcessRunner fake;
+        const std::vector<std::filesystem::path> objs = {"target/debug/main.o"};
+        ctx.expect(tc.link_executable(objs, "target/debug/app", custom_opts, fake).has_value(),
+                   "link_executable succeeds with custom links/sanitizers");
+        if (fake.recorded.size() == 1) {
+            const auto& lcmd = fake.recorded[0].args;
+            ctx.expect(has_arg(lcmd, "-fsanitize=address"), "link args include -fsanitize");
+            ctx.expect(has_arg(lcmd, "-lm"), "link args prefix bare lib with -l");
+            ctx.expect(has_arg(lcmd, "-Wl,--as-needed"), "link args preserve -Wl, flag");
+            ctx.expect(!has_arg(lcmd, "-Wall"), "link args omit compile-only warning flags");
+        }
+    }
+
+    // 10. module_extension, link_dirs, target_triple, and compiler wrapper
+    {
+        ctx.expect_eq(tc.module_extension(), std::string_view(".pcm"),
+                      "ClangToolchain::module_extension() returns .pcm");
+
+        // link_dirs emits -L<dir> at link time and changes fingerprint (not std_fingerprint)
+        auto ld_opts = debug_opts;
+        ld_opts.link_dirs = {"/opt/custom/lib", "-L/usr/local/lib"};
+        ld_opts.links = {"z"};
+        ctx.expect(tc.fingerprint(ld_opts) != tc.fingerprint(debug_opts),
+                   "link_dirs changes toolchain fingerprint");
+        ctx.expect_eq(tc.std_fingerprint(ld_opts), tc.std_fingerprint(debug_opts),
+                      "link_dirs does not invalidate std_fingerprint");
+
+        FakeProcessRunner ld_fake;
+        const std::vector<std::filesystem::path> objs = {"target/debug/main.o"};
+        ctx.expect(tc.link_executable(objs, "target/debug/app", ld_opts, ld_fake).has_value(),
+                   "link_executable succeeds with link_dirs");
+        if (ld_fake.recorded.size() == 1) {
+            const auto& cmd = ld_fake.recorded[0].args;
+            ctx.expect(has_arg(cmd, "-L/opt/custom/lib"), "link prefixes bare link_dir with -L");
+            ctx.expect(has_arg(cmd, "-L/usr/local/lib"), "link preserves existing -L prefix");
+            ctx.expect(has_arg(cmd, "-lz"), "link emits -lz alongside -L");
+        }
+
+        // target_triple emits --target=<triple> on compile & link and hashes into both fingerprints
+        auto cross_opts = debug_opts;
+        cross_opts.target_triple = "aarch64-linux-gnu";
+        ctx.expect(tc.fingerprint(cross_opts) != tc.fingerprint(debug_opts),
+                   "target_triple changes toolchain fingerprint");
+        ctx.expect(tc.std_fingerprint(cross_opts) != tc.std_fingerprint(debug_opts),
+                   "target_triple changes std_fingerprint");
+
+        FakeProcessRunner cross_fake;
+        const auto cross_std_dir = tmp->path() / "cross_std";
+        ctx.expect(tc.ensure_std_module(cross_std_dir, cross_opts, cross_fake).has_value(),
+                   "ensure_std_module succeeds with target_triple");
+        ctx.expect(tc.compile_source("src/main.cpp", "target/aarch64/main.o", std_only, cross_opts,
+                                     cross_fake)
+                       .has_value(),
+                   "compile_source succeeds with target_triple");
+        ctx.expect(
+            tc.link_executable(objs, "target/aarch64/app", cross_opts, cross_fake).has_value(),
+            "link_executable succeeds with target_triple");
+        ctx.expect_eq(cross_fake.recorded.size(), std::size_t{3}, "3 cross commands recorded");
+        if (cross_fake.recorded.size() == 3) {
+            ctx.expect(has_arg(cross_fake.recorded[0].args, "--target=aarch64-linux-gnu"),
+                       "std build passes --target=<triple>");
+            ctx.expect(has_arg(cross_fake.recorded[1].args, "--target=aarch64-linux-gnu"),
+                       "compile_source passes --target=<triple>");
+            ctx.expect(has_arg(cross_fake.recorded[2].args, "--target=aarch64-linux-gnu"),
+                       "link_executable passes --target=<triple>");
+        }
+
+        // wrapper prepends argv[0] on compile invocations ONLY, NEVER on link or ar
+        auto wrap_opts = debug_opts;
+        wrap_opts.wrapper = "sccache";
+        ctx.expect_eq(tc.fingerprint(wrap_opts), tc.fingerprint(debug_opts),
+                      "compiler wrapper does not invalidate fingerprint");
+
+        // compdb args stay wrapper-free so clangd/clang-tidy see the real compiler
+        const auto compdb_args =
+            tc.source_compile_args("src/main.cpp", "target/debug/main.o", std_only, wrap_opts);
+        ctx.expect(!compdb_args.empty() && compdb_args[0] == "clang++-21",
+                   "source_compile_args omits wrapper for compdb cleanliness");
+
+        FakeProcessRunner wrap_fake;
+        ctx.expect(
+            tc.compile_source("src/main.cpp", "target/debug/main.o", std_only, wrap_opts, wrap_fake)
+                .has_value(),
+            "compile_source with wrapper succeeds");
+        ctx.expect(tc.precompile_module("src/a.cppm", "target/debug/pcm/a.pcm", std_only, wrap_opts,
+                                        wrap_fake)
+                       .has_value(),
+                   "precompile_module with wrapper succeeds");
+        ctx.expect(tc.build_module_combined("src/b.cppm", "target/debug/pcm/b.pcm",
+                                            "target/debug/obj/b.o", std_only, wrap_opts, wrap_fake)
+                       .has_value(),
+                   "build_module_combined with wrapper succeeds");
+        ctx.expect(tc.check_source("src/main.cpp", std_only, wrap_opts, wrap_fake).has_value(),
+                   "check_source with wrapper succeeds");
+        ctx.expect(tc.link_executable(objs, "target/debug/app", wrap_opts, wrap_fake).has_value(),
+                   "link_executable with wrapper succeeds");
+        ctx.expect(tc.archive_static_lib(objs, "target/debug/liba.a", wrap_fake).has_value(),
+                   "archive_static_lib succeeds");
+
+        ctx.expect_eq(wrap_fake.recorded.size(), std::size_t{6}, "6 wrapped/unwrapped commands");
+        if (wrap_fake.recorded.size() == 6) {
+            ctx.expect_eq(wrap_fake.recorded[0].args[0], std::string("sccache"),
+                          "compile_source prepends wrapper");
+            ctx.expect_eq(wrap_fake.recorded[0].args[1], std::string("clang++-21"),
+                          "compile_source compiler follows wrapper");
+            ctx.expect_eq(wrap_fake.recorded[1].args[0], std::string("sccache"),
+                          "precompile_module prepends wrapper");
+            ctx.expect_eq(wrap_fake.recorded[2].args[0], std::string("sccache"),
+                          "build_module_combined prepends wrapper");
+            ctx.expect_eq(wrap_fake.recorded[3].args[0], std::string("sccache"),
+                          "check_source prepends wrapper");
+            ctx.expect_eq(wrap_fake.recorded[4].args[0], std::string("clang++-21"),
+                          "link_executable NEVER prepends wrapper");
+            ctx.expect_eq(wrap_fake.recorded[5].args[0], std::string("ar"),
+                          "archive_static_lib NEVER prepends wrapper");
+        }
+    }
+
+    // 11. v0.4/v0.5 extensions: pic, lto, pgo, compile_c_source, link_shared_lib,
+    //     archive_standalone_lib, and merge_pgo_profiles
+    {
+        // 11a. pic, lto, pgo_generate, pgo_use flags + fingerprint sensitivity
+        auto pic_opts = release_opts;
+        pic_opts.pic = true;
+        ctx.expect(tc.fingerprint(pic_opts) != tc.fingerprint(release_opts),
+                   "pic invalidates fingerprint");
+        ctx.expect(tc.std_fingerprint(pic_opts) != tc.std_fingerprint(release_opts),
+                   "pic invalidates std_fingerprint");
+
+        auto thin_opts = release_opts;
+        thin_opts.lto = "thin";
+        auto fat_opts = release_opts;
+        fat_opts.lto = "fat";
+        auto off_opts = release_opts;
+        off_opts.lto = "off";
+        ctx.expect(tc.fingerprint(thin_opts) != tc.fingerprint(release_opts),
+                   "lto=thin invalidates fingerprint");
+        ctx.expect(tc.fingerprint(fat_opts) != tc.fingerprint(thin_opts),
+                   "lto=fat differs from lto=thin fingerprint");
+        ctx.expect_eq(tc.fingerprint(off_opts), tc.fingerprint(release_opts),
+                      "lto=off matches default empty lto fingerprint");
+        ctx.expect(tc.std_fingerprint(thin_opts) != tc.std_fingerprint(release_opts),
+                   "lto=thin invalidates std_fingerprint");
+
+        auto pgo_gen_opts = release_opts;
+        pgo_gen_opts.pgo_generate = true;
+        auto pgo_use_opts = release_opts;
+        pgo_use_opts.pgo_use = "/tmp/merged.profdata";
+        ctx.expect(tc.fingerprint(pgo_gen_opts) != tc.fingerprint(release_opts),
+                   "pgo_generate invalidates fingerprint");
+        ctx.expect(tc.fingerprint(pgo_use_opts) != tc.fingerprint(release_opts),
+                   "pgo_use invalidates fingerprint");
+        ctx.expect(tc.fingerprint(pgo_gen_opts) != tc.fingerprint(pgo_use_opts),
+                   "switching pgo_generate -> pgo_use changes fingerprint");
+        ctx.expect_eq(tc.std_fingerprint(pgo_gen_opts), tc.std_fingerprint(release_opts),
+                      "pgo_generate does not invalidate std_fingerprint");
+
+        // Issue #8: Modifying pgo_use file contents or mtime at the SAME path invalidates
+        // toolchain.fingerprint(opts) automatically.
+        const auto prof_file = tmp->path() / "merged.profdata";
+        ctx.expect(argo::fs::write_text_file(prof_file, "PROF_DATA_V1").has_value(),
+                   "write initial merged.profdata");
+        auto real_pgo_opts = release_opts;
+        real_pgo_opts.pgo_use = prof_file;
+        const auto fp_pgo_v1 = tc.fingerprint(real_pgo_opts);
+        ctx.expect(fp_pgo_v1 != tc.fingerprint(pgo_gen_opts),
+                   "real pgo_use fingerprint differs from pgo_generate");
+
+        // Overwrite with same byte length at the exact same path
+        ctx.expect(argo::fs::write_text_file(prof_file, "PROF_DATA_V2").has_value(),
+                   "overwrite merged.profdata with different contents");
+        const auto fp_pgo_v2 = tc.fingerprint(real_pgo_opts);
+        ctx.expect(fp_pgo_v2 != fp_pgo_v1,
+                   "modifying pgo_use file contents at same path changes fingerprint");
+
+        // Bump mtime without changing file contents
+        {
+            std::error_code ec;
+            const auto old_t = std::filesystem::last_write_time(prof_file, ec);
+            ctx.expect(!ec, "read profdata mtime");
+            std::filesystem::last_write_time(prof_file, old_t + std::chrono::seconds(5), ec);
+            ctx.expect(!ec, "bump profdata mtime");
+            const auto fp_pgo_v2_touched = tc.fingerprint(real_pgo_opts);
+            ctx.expect(fp_pgo_v2_touched != fp_pgo_v2,
+                       "modifying pgo_use file mtime at same path changes fingerprint");
+        }
+
+        // Directory-based PGO profile (GCC .gcda dir) also invalidates on content changes
+        const auto gcda_dir = tmp->path() / "gcda_dir";
+        ctx.expect(argo::fs::create_directories(gcda_dir).has_value(), "create gcda_dir");
+        ctx.expect(argo::fs::write_text_file(gcda_dir / "a.gcda", "GCDA_1").has_value(),
+                   "write a.gcda v1");
+        const auto dir_tok_1 = argo::toolchain::detail::pgo_profile_fingerprint_token(gcda_dir);
+        ctx.expect(argo::fs::write_text_file(gcda_dir / "a.gcda", "GCDA_2").has_value(),
+                   "write a.gcda v2");
+        const auto dir_tok_2 = argo::toolchain::detail::pgo_profile_fingerprint_token(gcda_dir);
+        ctx.expect(dir_tok_1 != dir_tok_2,
+                   "modifying file inside PGO profile directory changes fingerprint token");
+
+        // Verify exact emitted flags on compile_source, link_executable, link_shared_lib
+        auto full_opts = release_opts;
+        full_opts.pic = true;
+        full_opts.lto = "thin";
+        full_opts.pgo_generate = true;
+        full_opts.include_dirs = {"inc"};
+        full_opts.defines = {"ARGO_FEATURE_SIMD=1"};
+        full_opts.flags = {"-Wall", "-std=c++23", "-stdlib=libc++"};
+        full_opts.link_dirs = {"/opt/lib"};
+        full_opts.links = {"m"};
+        full_opts.target_triple = "x86_64-linux-gnu";
+        full_opts.wrapper = "sccache";
+
+        FakeProcessRunner fake;
+        ctx.expect(
+            tc.compile_source("src/main.cpp", "obj/main.o", std_only, full_opts, fake).has_value(),
+            "compile_source with pic+lto+pgo succeeds");
+        ctx.expect(
+            tc.compile_c_source("src/helper.c", "obj/helper.o", full_opts, fake, "obj/helper.d")
+                .has_value(),
+            "compile_c_source with pic+lto+pgo+depfile succeeds");
+        const std::vector<std::filesystem::path> objs = {"obj/main.o", "obj/helper.o"};
+        ctx.expect(
+            tc.link_shared_lib(objs, "target/release/libdemo.so", full_opts, fake).has_value(),
+            "link_shared_lib succeeds");
+        ctx.expect(tc.archive_standalone_lib(objs, "target/release/libdemo.a", fake).has_value(),
+                   "archive_standalone_lib succeeds");
+
+        ctx.expect_eq(fake.recorded.size(), std::size_t{4}, "4 v0.4/v0.5 commands recorded");
+        if (fake.recorded.size() == 4) {
+            const auto& cpp_cmd = fake.recorded[0].args;
+            ctx.expect(has_arg(cpp_cmd, "-fPIC"), "compile_source passes -fPIC");
+            ctx.expect(has_arg(cpp_cmd, "-flto=thin"), "compile_source passes -flto=thin");
+            ctx.expect(has_arg(cpp_cmd, "-fprofile-instr-generate"),
+                       "compile_source passes -fprofile-instr-generate");
+
+            const auto& c_cmd = fake.recorded[1].args;
+            ctx.expect_eq(c_cmd[0], std::string("sccache"), "compile_c_source prepends wrapper");
+            ctx.expect_eq(c_cmd[1], std::string("clang-21"),
+                          "compile_c_source selects clang-21 C driver");
+            ctx.expect(has_arg(c_cmd, "-std=c17"), "compile_c_source passes -std=c17");
+            ctx.expect(!has_arg(c_cmd, "-std=c++23"), "compile_c_source strips -std=c++23");
+            ctx.expect(!has_arg(c_cmd, "-stdlib=libc++"), "compile_c_source strips -stdlib=libc++");
+            ctx.expect(has_arg(c_cmd, "-Wall"), "compile_c_source preserves -Wall");
+            ctx.expect(has_arg(c_cmd, "-fPIC"), "compile_c_source passes -fPIC");
+            ctx.expect(has_arg(c_cmd, "-flto=thin"), "compile_c_source passes -flto=thin");
+            ctx.expect(has_arg(c_cmd, "-fprofile-instr-generate"),
+                       "compile_c_source passes -fprofile-instr-generate");
+            ctx.expect(has_arg(c_cmd, "--target=x86_64-linux-gnu"),
+                       "compile_c_source passes --target=");
+            ctx.expect(has_arg(c_cmd, "-Iinc"), "compile_c_source passes -I");
+            ctx.expect(has_arg(c_cmd, "-DARGO_FEATURE_SIMD=1"), "compile_c_source passes -D");
+            ctx.expect(has_arg(c_cmd, "-MMD") && has_arg(c_cmd, "-MF") &&
+                           has_arg(c_cmd, "obj/helper.d"),
+                       "compile_c_source passes -MMD -MF <depfile>");
+
+            const auto& so_cmd = fake.recorded[2].args;
+            ctx.expect_eq(so_cmd[0], std::string("clang++-21"),
+                          "link_shared_lib NEVER prepends wrapper");
+            ctx.expect(has_arg(so_cmd, "-shared"), "link_shared_lib passes -shared");
+            ctx.expect(has_arg(so_cmd, "-Wl,-soname,libdemo.so"),
+                       "link_shared_lib passes -Wl,-soname");
+            ctx.expect(has_arg(so_cmd, "-flto=thin"), "link_shared_lib passes -flto=thin");
+            ctx.expect(has_arg(so_cmd, "-fprofile-instr-generate"),
+                       "link_shared_lib passes -fprofile-instr-generate");
+            ctx.expect(has_arg(so_cmd, "-L/opt/lib") && has_arg(so_cmd, "-lm"),
+                       "link_shared_lib passes -L and -l");
+
+            const auto& ar_cmd = fake.recorded[3].args;
+            ctx.expect_eq(ar_cmd[0], std::string("ar"), "archive_standalone_lib invokes ar");
+            ctx.expect_eq(ar_cmd[1], std::string("rcs"),
+                          "archive_standalone_lib uses non-thin rcs (NOT rcsT)");
+        }
+
+        // Verify fat LTO & pgo_use flags
+        FakeProcessRunner pgo_fake;
+        auto use_fat = release_opts;
+        use_fat.lto = "fat";
+        use_fat.pgo_use = "/tmp/app.profdata";
+        ctx.expect(tc.compile_source("src/main.cpp", "obj/main.o", std_only, use_fat, pgo_fake)
+                       .has_value(),
+                   "compile_source with fat LTO + pgo_use succeeds");
+        ctx.expect(tc.link_executable(objs, "target/release/app", use_fat, pgo_fake).has_value(),
+                   "link_executable with fat LTO + pgo_use succeeds");
+        if (pgo_fake.recorded.size() == 2) {
+            ctx.expect(has_arg(pgo_fake.recorded[0].args, "-flto"), "fat LTO emits -flto");
+            ctx.expect(has_arg(pgo_fake.recorded[0].args, "-fprofile-instr-use=/tmp/app.profdata"),
+                       "pgo_use emits -fprofile-instr-use=");
+            ctx.expect(has_arg(pgo_fake.recorded[1].args, "-flto"), "link fat LTO emits -flto");
+            ctx.expect(has_arg(pgo_fake.recorded[1].args, "-fprofile-instr-use=/tmp/app.profdata"),
+                       "link pgo_use emits -fprofile-instr-use=");
+        }
+
+        // Reject empty objects on link_shared_lib and archive_standalone_lib
+        const std::vector<std::filesystem::path> empty_objs;
+        ctx.expect(!tc.link_shared_lib(empty_objs, "libx.so", release_opts, fake).has_value(),
+                   "link_shared_lib rejects empty object list");
+        ctx.expect(!tc.archive_standalone_lib(empty_objs, "libx.a", fake).has_value(),
+                   "archive_standalone_lib rejects empty object list");
+
+        // 11b. merge_pgo_profiles helper (mocked runner + error paths)
+        const auto pgo_dir = tmp->path() / "pgo_raw";
+        ctx.expect(argo::fs::create_directories(pgo_dir).has_value(), "create pgo_raw dir");
+        ctx.expect(!argo::toolchain::merge_pgo_profiles(pgo_dir, tmp->path() / "out.profdata", fake)
+                        .has_value(),
+                   "merge_pgo_profiles fails on empty directory");
+        ctx.expect(!argo::toolchain::merge_pgo_profiles(tmp->path() / "no_such_pgo",
+                                                        tmp->path() / "out.profdata", fake)
+                        .has_value(),
+                   "merge_pgo_profiles fails on nonexistent path");
+        ctx.expect(argo::fs::write_text_file(pgo_dir / "run1.profraw", "RAW1").has_value(),
+                   "write run1.profraw");
+        ctx.expect(argo::fs::write_text_file(pgo_dir / "run2.profraw", "RAW2").has_value(),
+                   "write run2.profraw");
+        FakeProcessRunner merge_fake;
+        const auto merged_out = tmp->path() / "merged" / "app.profdata";
+        const auto mres = argo::toolchain::merge_pgo_profiles(pgo_dir, merged_out, merge_fake);
+        ctx.expect(mres.has_value() && *mres == merged_out,
+                   "merge_pgo_profiles succeeds with .profraw files");
+        if (merge_fake.recorded.size() == 1) {
+            const auto& mcmd = merge_fake.recorded[0].args;
+            ctx.expect(has_arg(mcmd, "merge"), "merge_pgo_profiles passes 'merge'");
+            ctx.expect(has_arg(mcmd, (pgo_dir / "run1.profraw").string()) &&
+                           has_arg(mcmd, (pgo_dir / "run2.profraw").string()),
+                       "merge_pgo_profiles passes sorted .profraw inputs");
+        }
+    }
+
+    // 12. Real Clang end-to-end smoke test: `.c` C17 + `-shared` `.so` + `ar rcs` staticlib
+    //     + `-flto=thin` compile/link/run
+    {
+        const auto discovered = argo::toolchain::discover_clang_config();
+        ctx.expect(discovered.has_value(), "discover_clang_config locates local libc++ std.cppm");
+        if (discovered) {
+            auto real_cfg = *discovered;
+            real_cfg.use_global_std_cache = false;
+            const ClangToolchain real_tc(real_cfg);
+            argo::process::NativeProcessRunner real_runner;
+
+            const auto smoke = tmp->path() / "real_clang_v04_v05";
+            ctx.expect(argo::fs::create_directories(smoke).has_value(), "create real smoke dir");
+
+            const auto hdr = smoke / "c_math.h";
+            const auto c_src = smoke / "c_math.c";
+            const auto main_c = smoke / "driver.c";
+            ctx.expect(argo::fs::write_text_file(hdr, "int c_add(int a, int b);\n").has_value(),
+                       "write c_math.h");
+            ctx.expect(argo::fs::write_text_file(c_src,
+                                                 "#include \"c_math.h\"\n"
+                                                 "int c_add(int a, int b) { return a + b; }\n")
+                           .has_value(),
+                       "write c_math.c");
+            ctx.expect(argo::fs::write_text_file(main_c, "#include \"c_math.h\"\n"
+                                                         "int main(void) {\n"
+                                                         "    return c_add(19, 23) == 42 ? 0 : 1;\n"
+                                                         "}\n")
+                           .has_value(),
+                       "write driver.c");
+
+            // 12a. Real .c compile with -fPIC + depfile -> -shared .so + ar rcs staticlib
+            auto pic_c_opts = release_opts;
+            pic_c_opts.pic = true;
+            pic_c_opts.include_dirs = {smoke.string()};
+
+            const auto c_obj = smoke / ("c_math" + std::string(real_tc.object_extension()));
+            const auto c_dep = smoke / "c_math.d";
+            ctx.expect(
+                real_tc.compile_c_source(c_src, c_obj, pic_c_opts, real_runner, c_dep).has_value(),
+                "real clang compile_c_source succeeds");
+            const auto dep_txt = argo::fs::read_text_file(c_dep);
+            ctx.expect(dep_txt.has_value() && dep_txt->find("c_math.h") != std::string::npos,
+                       "real clang emitted depfile containing c_math.h");
+
+            const std::array<std::filesystem::path, 1> c_objs{c_obj};
+            const auto so_path = smoke / real_tc.shared_lib_filename("c_math");
+            ctx.expect(
+                real_tc.link_shared_lib(c_objs, so_path, pic_c_opts, real_runner).has_value(),
+                "real clang++ link_shared_lib produces shared library");
+            const auto so_exists = argo::fs::exists(so_path);
+            ctx.expect(so_exists && *so_exists, "shared library exists on disk");
+
+            const auto a_path = smoke / real_tc.static_lib_filename("c_math_static");
+            ctx.expect(real_tc.archive_standalone_lib(c_objs, a_path, real_runner).has_value(),
+                       "real archiver archive_standalone_lib produces standalone archive");
+            const auto a_bytes = argo::fs::read_text_file(a_path);
+            ctx.expect(a_bytes.has_value() && a_bytes->starts_with("!<arch>\n"),
+                       "standalone archive has !<arch> header (non-thin)");
+
+            // 12b. Real -flto=thin compile + link + execute smoke test
+            auto lto_opts = release_opts;
+            lto_opts.lto = "thin";
+            lto_opts.include_dirs = {smoke.string()};
+            const auto c_lto_o = smoke / ("c_math_lto" + std::string(real_tc.object_extension()));
+            const auto main_lto_o =
+                smoke / ("driver_lto" + std::string(real_tc.object_extension()));
+            const auto lto_exe = smoke / ("lto_smoke" + std::string(real_tc.exe_extension()));
+
+            ctx.expect(real_tc.compile_c_source(c_src, c_lto_o, lto_opts, real_runner).has_value(),
+                       "real clang-21 -flto=thin compile c_math.c succeeds");
+            ctx.expect(
+                real_tc.compile_c_source(main_c, main_lto_o, lto_opts, real_runner).has_value(),
+                "real clang-21 -flto=thin compile driver.c succeeds");
+            const std::array<std::filesystem::path, 2> lto_objs{main_lto_o, c_lto_o};
+            ctx.expect(
+                real_tc.link_executable(lto_objs, lto_exe, lto_opts, real_runner).has_value(),
+                "real clang++-21 -flto=thin link_executable succeeds");
+            const auto lto_run =
+                real_runner.run(argo::process::CommandSpec{{lto_exe.string()}, std::nullopt, true});
+            ctx.expect(lto_run.has_value() && lto_run->exit_code == 0,
+                       "real -flto=thin compiled binary runs and exits 0");
+        }
+    }
+
+    // 13. link_flags, third-party links formats, and run_checked command diagnostics
+    {
+        auto lf_opts = debug_opts;
+        lf_opts.link_flags = {"-Wl,-rpath,$ORIGIN/lib", "-rdynamic"};
+
+        ctx.expect(tc.fingerprint(lf_opts) != tc.fingerprint(debug_opts),
+                   "link_flags invalidates Clang fingerprint");
+        ctx.expect_eq(tc.std_fingerprint(lf_opts), tc.std_fingerprint(debug_opts),
+                      "link_flags does not invalidate Clang std_fingerprint");
+
+        const auto mod_args = tc.module_compile_args("src/a.cppm", "pcm/a.pcm", std_only, lf_opts);
+        ctx.expect(!has_arg(mod_args, "-Wl,-rpath,$ORIGIN/lib") && !has_arg(mod_args, "-rdynamic"),
+                   "module_compile_args omits link_flags");
+
+        FakeProcessRunner lf_fake;
+        ctx.expect(
+            tc.compile_source("src/main.cpp", "obj/main.o", std_only, lf_opts, lf_fake).has_value(),
+            "compile_source with link_flags succeeds");
+        const std::vector<std::filesystem::path> objs = {"obj/main.o"};
+        ctx.expect(tc.link_executable(objs, "target/debug/app", lf_opts, lf_fake).has_value(),
+                   "link_executable with link_flags succeeds");
+        ctx.expect(tc.link_shared_lib(objs, "target/debug/libapp.so", lf_opts, lf_fake).has_value(),
+                   "link_shared_lib with link_flags succeeds");
+
+        ctx.expect_eq(lf_fake.recorded.size(), std::size_t{3}, "3 link_flags commands recorded");
+        if (lf_fake.recorded.size() == 3) {
+            const auto& compile_cmd = lf_fake.recorded[0].args;
+            ctx.expect(!has_arg(compile_cmd, "-Wl,-rpath,$ORIGIN/lib") &&
+                           !has_arg(compile_cmd, "-rdynamic"),
+                       "compile_source omits link_flags");
+
+            const auto& exe_cmd = lf_fake.recorded[1].args;
+            ctx.expect(has_arg(exe_cmd, "-Wl,-rpath,$ORIGIN/lib") &&
+                           has_arg(exe_cmd, "-rdynamic"),
+                       "link_executable passes link_flags");
+
+            const auto& so_cmd = lf_fake.recorded[2].args;
+            ctx.expect(has_arg(so_cmd, "-Wl,-rpath,$ORIGIN/lib") &&
+                           has_arg(so_cmd, "-rdynamic"),
+                       "link_shared_lib passes link_flags");
+        }
+
+        // Third-party links formatting
+        auto links_opts = debug_opts;
+        links_opts.link_dirs = {"/opt/ctp/lib"};
+        links_opts.links = {
+            ":thostmduserapi_se.so",
+            "dylib=:thostmduserapi_se.so",
+            "thostmduserapi_se.so",
+            "libfoo.so.1",
+            "/opt/ctp/thostmduserapi_se.so",
+            "static=myarchive",
+            "static=:custom.a",
+            "pthread",
+        };
+        FakeProcessRunner links_fake;
+        ctx.expect(tc.link_executable(objs, "target/debug/ctp_app", links_opts, links_fake)
+                       .has_value(),
+                   "link_executable with third-party links succeeds");
+        if (links_fake.recorded.size() == 1) {
+            const auto& cmd = links_fake.recorded[0].args;
+            ctx.expect_eq(std::ranges::count(cmd, std::string("-l:thostmduserapi_se.so")),
+                          std::ptrdiff_t{3},
+                          "colon, dylib=colon, and bare .so all emit -l:thostmduserapi_se.so");
+            ctx.expect(has_arg(cmd, "-l:libfoo.so.1"), "versioned .so.1 emits -l:libfoo.so.1");
+            ctx.expect(has_arg(cmd, "/opt/ctp/thostmduserapi_se.so"),
+                       "path library emitted verbatim");
+            ctx.expect(has_arg(cmd, "-l:libmyarchive.a"),
+                       "static=myarchive emits -l:libmyarchive.a");
+            ctx.expect(has_arg(cmd, "-l:custom.a"), "static=:custom.a emits -l:custom.a");
+            ctx.expect(has_arg(cmd, "-lpthread"), "bare pthread emits -lpthread");
+        }
+
+        // Failing link_executable includes formatted command in error string
+        FakeProcessRunner fail_fake;
+        fail_fake.next_exit_code = 1;
+        auto fail_opts = debug_opts;
+        fail_opts.link_dirs = {"/opt/ctp/lib"};
+        fail_opts.links = {"pthread", ":thostmduserapi_se.so"};
+        const auto fail_res = tc.link_executable(objs, "target/debug/fail_app", fail_opts, fail_fake);
+        ctx.expect(!fail_res.has_value(), "failing link_executable returns unexpected");
+        if (!fail_res) {
+            ctx.expect(fail_res.error().find("command:") != std::string::npos,
+                       "link error includes 'command:'");
+            ctx.expect(fail_res.error().find("-L/opt/ctp/lib") != std::string::npos,
+                       "link error includes -L dir");
+            ctx.expect(fail_res.error().find("-lpthread") != std::string::npos,
+                       "link error includes -lpthread");
+            ctx.expect(fail_res.error().find("-l:thostmduserapi_se.so") != std::string::npos,
+                       "link error includes -l:thostmduserapi_se.so");
+        }
+    }
+
+    // 14. Issue #9: PCM-compatibility flags in std_fingerprint, ensure_std_module,
+    //     compile_pcm_to_obj, and real Clang 21 E2E (`import std;` with -march=native -fno-math-errno)
+    {
+        const auto base_std_fp = tc.std_fingerprint(release_opts);
+        const std::array<std::string_view, 11> pcm_flags = {
+            "-fno-math-errno",
+            "-ffast-math",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-march=native",
+            "-ffp-contract=fast",
+            "-fsigned-char",
+            "-mavx2",
+            "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST",
+            "-D_GLIBCXX_DEBUG",
+            "-D_GLIBCXX_ASSERTIONS",
+        };
+        for (const auto flag : pcm_flags) {
+            auto opts = release_opts;
+            opts.flags = {std::string(flag)};
+            ctx.expect(tc.std_fingerprint(opts) != base_std_fp,
+                       std::format("Clang std_fingerprint invalidates on {}", flag));
+        }
+
+        auto combined_opts = release_opts;
+        combined_opts.flags = {
+            "-Wall",
+            "-march=native",
+            "-fno-math-errno",
+            "-ffast-math",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-fsanitize=address",
+            "-fno-omit-frame-pointer",
+            "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST",
+        };
+
+        FakeProcessRunner fake;
+        const auto std_dir = tmp->path() / "std_pcm_compat";
+        ctx.expect(tc.ensure_std_module(std_dir, combined_opts, fake).has_value(),
+                   "ensure_std_module succeeds with PCM-compat flags");
+        ctx.expect(tc.compile_pcm_to_obj("pcm/u.pcm", "obj/u.o", std_only, combined_opts, fake)
+                       .has_value(),
+                   "compile_pcm_to_obj succeeds with PCM-compat flags");
+        ctx.expect_eq(fake.recorded.size(), std::size_t{2}, "2 PCM-compat commands recorded");
+        if (fake.recorded.size() == 2) {
+            const auto& std_cmd = fake.recorded[0].args;
+            ctx.expect(has_arg(std_cmd, "-march=native"), "ensure_std_module passes -march=native");
+            ctx.expect(has_arg(std_cmd, "-fno-math-errno"),
+                       "ensure_std_module passes -fno-math-errno");
+            ctx.expect(has_arg(std_cmd, "-ffast-math"), "ensure_std_module passes -ffast-math");
+            ctx.expect(has_arg(std_cmd, "-fno-exceptions"),
+                       "ensure_std_module passes -fno-exceptions");
+            ctx.expect(has_arg(std_cmd, "-fno-rtti"), "ensure_std_module passes -fno-rtti");
+            ctx.expect(has_arg(std_cmd, "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST"),
+                       "ensure_std_module passes -D_LIBCPP_HARDENING_MODE*");
+            ctx.expect(!has_arg(std_cmd, "-Wall"),
+                       "ensure_std_module omits non-PCM warning flags like -Wall");
+
+            const auto& obj_cmd = fake.recorded[1].args;
+            ctx.expect(has_arg(obj_cmd, "-march=native"),
+                       "compile_pcm_to_obj passes -march=native");
+            ctx.expect(has_arg(obj_cmd, "-fno-math-errno"),
+                       "compile_pcm_to_obj passes -fno-math-errno");
+            ctx.expect(has_arg(obj_cmd, "-ffast-math"), "compile_pcm_to_obj passes -ffast-math");
+            ctx.expect(has_arg(obj_cmd, "-fsanitize=address"),
+                       "compile_pcm_to_obj passes -fsanitize=address");
+            ctx.expect(has_arg(obj_cmd, "-fno-omit-frame-pointer"),
+                       "compile_pcm_to_obj passes -fno-omit-frame-pointer");
+            ctx.expect(!has_arg(obj_cmd, "-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST"),
+                       "compile_pcm_to_obj omits preprocessor -D* flags on .pcm input");
+            ctx.expect(!has_arg(obj_cmd, "-Wall"), "compile_pcm_to_obj omits -Wall");
+        }
+
+        // Real Clang 21 E2E: build std.pcm + consumer `.cpp` doing `import std;`
+        // with `-O3 -march=native -fno-math-errno` -> ZERO config-mismatch errors and ZERO warnings
+        if (const auto discovered = argo::toolchain::discover_clang_config()) {
+            auto real_cfg = *discovered;
+            real_cfg.use_global_std_cache = false;
+            const ClangToolchain real_tc(real_cfg);
+            argo::test::RecordingNativeRunner cap_runner;
+
+            const auto e2e_dir = tmp->path() / "real_clang_pcm_flags_e2e";
+            const auto e2e_std_dir = e2e_dir / "std";
+            ctx.expect(argo::fs::create_directories(e2e_dir).has_value(),
+                       "create real PCM flags E2E dir");
+
+            CompileOptions pcm_opts = CompileOptions::for_profile(BuildProfile::Release);
+            pcm_opts.opt_level = 3;
+            pcm_opts.flags = {"-march=native", "-fno-math-errno"};
+            {
+                argo::process::NativeProcessRunner probe_runner;
+                const auto canon = argo::toolchain::canonicalize_native_arch_options(
+                    pcm_opts, real_tc, probe_runner);
+                ctx.expect(canon.has_value(),
+                           "canonicalize_native_arch_options succeeds for real Clang");
+                if (canon) {
+                    pcm_opts = *canon;
+                }
+            }
+
+            const auto std_paths = real_tc.ensure_std_module(e2e_std_dir, pcm_opts, cap_runner);
+            ctx.expect(std_paths.has_value(),
+                       "real Clang ensure_std_module with -O3 -march=native -fno-math-errno "
+                       "succeeds");
+            if (std_paths) {
+                ctx.expect(!cap_runner.outputs.empty() && cap_runner.outputs.back().empty(),
+                           "real Clang ensure_std_module produces ZERO warnings");
+
+                const auto consumer_cpp = e2e_dir / "consumer.cpp";
+                const auto consumer_o =
+                    e2e_dir / ("consumer" + std::string(real_tc.object_extension()));
+                const auto consumer_exe =
+                    e2e_dir / ("consumer" + std::string(real_tc.exe_extension()));
+                ctx.expect(argo::fs::write_text_file(
+                               consumer_cpp,
+                               "import std;\n"
+                               "int main() {\n"
+                               "    return std::sqrt(16.0) == 4.0 ? 0 : 1;\n"
+                               "}\n")
+                               .has_value(),
+                           "write import std consumer.cpp");
+
+                const std::array<ModuleMapping, 1> std_dep{ModuleMapping{"std", std_paths->pcm}};
+                const auto comp_res = real_tc.compile_source(consumer_cpp, consumer_o, std_dep,
+                                                             pcm_opts, cap_runner);
+                ctx.expect(comp_res.has_value(),
+                           "real Clang compile_source(import std;) with -O3 -march=native "
+                           "-fno-math-errno has ZERO -Wmodule-file-config-mismatch errors");
+                ctx.expect(cap_runner.outputs.size() >= 2 && cap_runner.outputs.back().empty(),
+                           "real Clang compile_source produces ZERO warnings");
+
+                const std::array<std::filesystem::path, 2> link_objs{consumer_o, std_paths->obj};
+                ctx.expect(
+                    real_tc.link_executable(link_objs, consumer_exe, pcm_opts, cap_runner)
+                        .has_value(),
+                    "real Clang link_executable with -march=native -fno-math-errno succeeds");
+
+                const auto run_res = cap_runner.inner.run(argo::process::CommandSpec{
+                    {consumer_exe.string()}, std::nullopt, /*capture_output=*/true});
+                ctx.expect(run_res.has_value() && run_res->exit_code == 0,
+                           "real Clang import std binary runs and exits 0");
+
+                // Also verify user module .cppm -> .pcm -> .o with codegen + -D hardening flag
+                // produces ZERO unused-argument warnings on compile_pcm_to_obj
+                auto harden_opts = pcm_opts;
+                harden_opts.flags.push_back("-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST");
+                const auto harden_std =
+                    real_tc.ensure_std_module(e2e_dir / "std_harden", harden_opts, cap_runner);
+                ctx.expect(harden_std.has_value(),
+                           "real Clang ensure_std_module with hardening define succeeds");
+                if (harden_std) {
+                    const auto u_cppm = e2e_dir / "u.cppm";
+                    const auto u_pcm = e2e_dir / "u.pcm";
+                    const auto u_o = e2e_dir / "u.o";
+                    ctx.expect(argo::fs::write_text_file(
+                                   u_cppm,
+                                   "export module u;\n"
+                                   "import std;\n"
+                                   "export double root4() { return std::sqrt(16.0); }\n")
+                                   .has_value(),
+                               "write u.cppm");
+                    const std::array<ModuleMapping, 1> h_dep{
+                        ModuleMapping{"std", harden_std->pcm}};
+                    ctx.expect(real_tc.precompile_module(u_cppm, u_pcm, h_dep, harden_opts,
+                                                         cap_runner)
+                                   .has_value(),
+                               "real Clang precompile_module with hardening + PCM flags succeeds");
+                    const std::size_t before_obj_idx = cap_runner.outputs.size();
+                    ctx.expect(real_tc.compile_pcm_to_obj(u_pcm, u_o, h_dep, harden_opts,
+                                                          cap_runner)
+                                   .has_value(),
+                               "real Clang compile_pcm_to_obj succeeds");
+                    ctx.expect(cap_runner.outputs.size() > before_obj_idx &&
+                                   cap_runner.outputs.back().empty(),
+                               "real Clang compile_pcm_to_obj produces ZERO warnings");
+                }
+            }
+        }
+    }
+
+    // 15. Issue #10.3: CompileOptions::system_include_dirs -> `-isystem <dir>` + fingerprint
+    {
+        auto sys_opts = debug_opts;
+        sys_opts.system_include_dirs = {"/third_party/include", "", "/opt/sdk/inc"};
+
+        auto reg_opts = debug_opts;
+        reg_opts.include_dirs = {"/third_party/include", "/opt/sdk/inc"};
+
+        ctx.expect(tc.fingerprint(sys_opts) != tc.fingerprint(debug_opts),
+                   "Clang fingerprint invalidates on system_include_dirs");
+        ctx.expect(tc.fingerprint(sys_opts) != tc.fingerprint(reg_opts),
+                   "Clang fingerprint distinguishes system_include_dirs from include_dirs");
+        ctx.expect_eq(tc.std_fingerprint(sys_opts), tc.std_fingerprint(debug_opts),
+                      "Clang std_fingerprint ignores system_include_dirs");
+
+        const auto src_args =
+            tc.source_compile_args("src/main.cpp", "obj/main.o", std_only, sys_opts);
+        const auto mod_args =
+            tc.module_compile_args("src/a.cppm", "pcm/a.pcm", std_only, sys_opts);
+        const auto c_args = tc.c_source_compile_args("src/c.c", "obj/c.o", sys_opts);
+
+        ctx.expect(has_arg_pair(src_args, "-isystem", "/third_party/include") &&
+                       has_arg_pair(src_args, "-isystem", "/opt/sdk/inc"),
+                   "Clang source_compile_args emits -isystem <dir>");
+        ctx.expect(!has_arg_pair(src_args, "-isystem", ""),
+                   "Clang source_compile_args skips empty system_include_dirs entries");
+        ctx.expect(has_arg_pair(mod_args, "-isystem", "/third_party/include") &&
+                       has_arg_pair(mod_args, "-isystem", "/opt/sdk/inc"),
+                   "Clang module_compile_args emits -isystem <dir>");
+        ctx.expect(has_arg_pair(c_args, "-isystem", "/third_party/include") &&
+                       has_arg_pair(c_args, "-isystem", "/opt/sdk/inc"),
+                   "Clang c_source_compile_args emits -isystem <dir>");
+
+        FakeProcessRunner sys_fake;
+        ctx.expect(tc.build_module_combined("src/b.cppm", "pcm/b.pcm", "obj/b.o", std_only,
+                                            sys_opts, sys_fake)
+                       .has_value(),
+                   "Clang build_module_combined with system_include_dirs succeeds");
+        ctx.expect(tc.check_source("src/main.cpp", std_only, sys_opts, sys_fake).has_value(),
+                   "Clang check_source with system_include_dirs succeeds");
+        if (sys_fake.recorded.size() == 2) {
+            ctx.expect(has_arg_pair(sys_fake.recorded[0].args, "-isystem", "/third_party/include"),
+                       "Clang build_module_combined emits -isystem <dir>");
+            ctx.expect(has_arg_pair(sys_fake.recorded[1].args, "-isystem", "/third_party/include"),
+                       "Clang check_source emits -isystem <dir>");
+        }
+    }
+
+    return ctx.summary();
+}

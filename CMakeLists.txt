@@ -190,7 +190,7 @@ target_sources(argo_mod_toml
         crates/argo-toml/src/global_config.cppm
 )
 target_link_libraries(argo_mod_toml
-    PUBLIC argo_mod_core argo_mod_semver
+    PUBLIC argo_mod_core
     PRIVATE argo_options
 )
 
@@ -309,6 +309,28 @@ target_sources(argo_test
 )
 target_link_libraries(argo_test PRIVATE argo_options)
 
+# Layer 0 shared test support module (FakeProcessRunner, RecordingNativeRunner, fixtures, etc.)
+add_library(argo_test_support STATIC)
+target_sources(argo_test_support
+    PUBLIC FILE_SET CXX_MODULES FILES
+        crates/argo-core/src/test_support.cppm
+)
+target_link_libraries(argo_test_support
+    PUBLIC argo_mod_core argo_test
+    PRIVATE argo_options
+)
+
+# Layer 1 shared toolchain test support module (discover_test_toolchain, make_fake_clang_toolchain)
+add_library(argo_toolchain_test_support STATIC)
+target_sources(argo_toolchain_test_support
+    PUBLIC FILE_SET CXX_MODULES FILES
+        crates/argo-compiler/src/toolchain_test_support.cppm
+)
+target_link_libraries(argo_toolchain_test_support
+    PUBLIC argo_mod_compiler argo_test_support
+    PRIVATE argo_options
+)
+
 # Main executable
 add_executable(argo crates/argo-cli/src/main.cpp)
 target_link_libraries(argo PRIVATE argo_core argo_options)
@@ -325,36 +347,87 @@ if(ARGO_STATIC_LIBCXX)
     target_link_libraries(argo PRIVATE "${_argo_libcxx_a}" "${_argo_libcxxabi_a}" pthread m)
 endif()
 
-# Tests (run via `ctest --preset debug`)
+# Tests (run via `ctest --preset debug`, or per-crate `ctest -L argo-core`)
 enable_testing()
 
-add_executable(smoke_test tests/smoke_test.cpp)
+# Pure stdlib + argo.test canary (intentionally links zero crate libraries)
+add_executable(smoke_test crates/argo-core/tests/smoke_test.cpp)
 target_link_libraries(smoke_test PRIVATE argo_test argo_options)
 add_test(NAME smoke_test COMMAND smoke_test)
+set_tests_properties(smoke_test PROPERTIES LABELS "argo-core")
 
+function(argo_add_crate_tests CRATE_NAME)
+    cmake_parse_arguments(ARG "" "" "LIBS;TESTS" ${ARGN})
+    foreach(test_name IN LISTS ARG_TESTS)
+        add_executable(${test_name} crates/${CRATE_NAME}/tests/${test_name}.cpp)
+        target_link_libraries(${test_name} PRIVATE ${ARG_LIBS} argo_test argo_options)
+        add_test(NAME ${test_name} COMMAND ${test_name})
+        set_tests_properties(${test_name} PROPERTIES LABELS "${CRATE_NAME}")
+    endforeach()
+endfunction()
+
+# Layer 0: argo-core (9 + smoke_test = 10)
+argo_add_crate_tests(argo-core
+    LIBS argo_mod_core argo_test_support
+    TESTS
+        cas_test
+        fs_test
+        graph_test
+        json_test
+        pool_test
+        process_test
+        sha256_test
+        ui_test
+        watch_test
+)
+
+# Layer 0: argo-semver (1)
+argo_add_crate_tests(argo-semver
+    LIBS argo_mod_semver
+    TESTS
+        semver_test
+)
+
+# Layer 1: argo-toml (6)
+argo_add_crate_tests(argo-toml
+    LIBS argo_mod_toml argo_test_support
+    TESTS
+        toml_test
+        lockfile_test
+        global_config_test
+        manifest_core_test
+        manifest_lints_targets_test
+        manifest_cfg_test
+)
+
+# Layer 1: argo-compiler (6)
+argo_add_crate_tests(argo-compiler
+    LIBS argo_mod_compiler argo_toolchain_test_support
+    TESTS
+        scanner_test
+        scan_deps_test
+        gcc_toolchain_test
+        clang_toolchain_test
+        toolchain_editions_arch_test
+        windows_toolchain_test
+)
+
+# Layer 2: argo-resolver (6)
+argo_add_crate_tests(argo-resolver
+    LIBS argo_mod_resolver argo_test_support
+    TESTS
+        features_test
+        git_source_test
+        pubgrub_test
+        registry_test
+        resolver_test
+        sparse_registry_test
+)
+
+# Layers 3-5 tests (remaining in root tests/ until Step 2 migration)
 set(ARGO_CORE_TESTS
     new_cmd_test
     cli_test
-    fs_test
-    toml_test
-    manifest_test
-    lockfile_test
-    global_config_test
-    process_test
-    sha256_test
-    json_test
-    ui_test
-    semver_test
-    pubgrub_test
-    git_source_test
-    registry_test
-    resolver_test
-    toolchain_test
-    gcc_toolchain_test
-    scanner_test
-    scan_deps_test
-    graph_test
-    pool_test
     compdb_test
     fmt_test
     pkg_config_test
@@ -372,17 +445,13 @@ set(ARGO_CORE_TESTS
     test_cmd_test
     deps_test
     e2e_cargo_parity_test
-    watch_test
     doctor_test
     ide_test
     fix_test
     timings_test
     completions_test
-    features_test
     cc_helper_test
     doc_test
-    cas_test
-    sparse_registry_test
     fuzz_cmd_test
     metadata_test
     bench_baseline_test
